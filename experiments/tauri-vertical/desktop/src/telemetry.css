@@ -29,6 +29,7 @@
 .telemetry-note, .telemetry-status { color: var(--muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .telemetry-note { margin-top: 6px !important; }
 .telemetry-warning { color: var(--warning); }
+.telemetry-history-line { font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .telemetry-meter { display: block; width: 100%; height: 6px; margin: 4px 0 0; border: 0; border-radius: var(--radius-control); background: var(--border); appearance: none; }
 .telemetry-meter::-webkit-meter-bar { height: 6px; border: 0; border-radius: var(--radius-control); background: var(--border); box-shadow: none; }
 .telemetry-meter::-webkit-meter-optimum-value { background: var(--dim); border-radius: var(--radius-control); }

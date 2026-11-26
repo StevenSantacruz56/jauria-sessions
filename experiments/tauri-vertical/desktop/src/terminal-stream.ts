@@ -61,6 +61,8 @@ export class TerminalStreamCursor {
   readonly generation: string;
   lastFrame = 0;
   desynchronized = false;
+  /** Holes met so far; a closed gap notice reappears only for a later one. */
+  gaps = 0;
   constructor(generation: string) {
     if (!generation) throw new Error('Missing terminal generation');
     this.generation = generation;
@@ -76,14 +78,14 @@ export class TerminalStreamCursor {
     const missingThrough = gap && gap.firstFrame <= this.lastFrame + 1 ? gap.lastFrame : 0;
     if (missingThrough > this.lastFrame) {
       await consumer.gap(terminalGapNotice);
-      this.desynchronized = true;
+      this.desynchronized = true; this.gaps++;
       this.lastFrame = missingThrough;
     }
     for (const frame of frames) {
       if (frame.index <= this.lastFrame) continue;
       if (frame.index > this.lastFrame + 1) {
         await consumer.gap(terminalGapNotice);
-        this.desynchronized = true;
+        this.desynchronized = true; this.gaps++;
       }
       await consumer.frame(frame);
       this.lastFrame = frame.index;
@@ -116,6 +118,8 @@ export function historyReasonLabel(reason?: string): string {
 }
 
 export type HistoryRetention = { outputEncodedBytes: number; maxOutputEncodedBytes: number; eventRows: number; outputRowLimit?: number };
+/** Header label of a view that missed part of its output (the gap notice can be closed; this stays). */
+export const terminalGapLabel = 'Historial incompleto';
 export function historyUsage(retention?: HistoryRetention): number {
   if (!retention) return 0;
   const ratio = (used: number, limit?: number) => Number.isFinite(used) && limit !== undefined && Number.isFinite(limit) && limit > 0 ? used / limit : 0;

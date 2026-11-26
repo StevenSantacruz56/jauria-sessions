@@ -29,6 +29,10 @@ export type WorkbenchOptions = {
   history?: { sessionId: string; kind: string; data: string }[];
   /** `telemetry` result («Uso y recursos»); `workbench.setTelemetry` replaces it later. Default `{}`. */
   telemetry?: any;
+  /** `status.retention` (1.4.1 history space); `workbench.setRetention` replaces it later. Absent by default. */
+  retention?: any;
+  /** `confirm_history` acts as if macOS confirmed it: the session's output/provider events become one `purged` marker. */
+  purgeConfirms?: boolean;
 };
 
 export async function installWorkbench(page: Page, options: WorkbenchOptions = {}) {
@@ -50,12 +54,13 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
     const status = () => structuredClone({ pid: 77, generation: 'workbench', ...(options.runnerVersion === null ? {} : { runnerVersion: options.runnerVersion ?? '1.4.0' }),
       pulsoVersion: 1, pulsoBoardVersion: 1, pulsoAvailable: true, pulsoSummaryVersion: 1, pulsoRevisionVersion: 1, pulsoRevision: 1,
       normalTerminalVersion: 1, sessionRenameVersion: 1, ...(options.nativeResume ? { nativeResumeVersion: 1, pulsoBoardCardsVersion: 1 } : {}), telemetryVersion: 1, codexVersion: 1, terminalSessionVersion: 1, claudeNativeConfigVersion: 1, terminalStreamVersion: undefined, nativePermissionsVersion: 1,
-      ...(options.settingsVersion === null ? {} : { settingsVersion: options.settingsVersion ?? 2, settings }), sessions, lastSeq: events.length });
+      ...(options.settingsVersion === null ? {} : { settingsVersion: options.settingsVersion ?? 2, settings }), ...(retention ? { retention } : {}), sessions, lastSeq: events.length });
+    let retention: any = options.retention;
     let failNextStart: string | false = false; let stopMode: 'stopped' | 'needs_attention' | 'hang' | 'reject' = 'stopped';
     let telemetry: any = options.telemetry ?? {};
     let tools: any[] = [{ tool: 'claude', available: true, version: '2.1.325 (Claude Code)', path: '/synthetic/bin/claude' }, { tool: 'codex', available: false }];
     w.workbench = { out, resizes, inputs, calls, native, sessions, links, resumeMode(mode: typeof resumeMode) { resumeMode = mode; },
-      setTelemetry(value: any) { telemetry = value; },
+      setTelemetry(value: any) { telemetry = value; }, setRetention(value: any) { retention = value; }, get retention() { return retention; },
       remove(id: string) { const index = sessions.findIndex(s => s.id === id); if (index >= 0) sessions.splice(index, 1); }, get settings() { return settings; },
       setStatus(id: string, value: string) { sessions.find(s => s.id === id).status = value; }, failStart(error = 'No se pudo abrir la carpeta sintética.') { failNextStart = error; },
       /** Nueva sesión: CLI probe result, the folder «Elegir otra carpeta…» returns, links that fail. */
@@ -75,7 +80,18 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
       if (cmd === 'preview_diagnostic') { native.push(cmd); return { previewId: 'preview-1', content: '{"product":"Jauria","sessions":{"open":2}}' }; }
       if (cmd === 'export_diagnostic') { native.push([cmd, a.previewId]); return true; }
       if (cmd === 'restart_runner') { native.push(cmd); return !!options.restartConfirms; }
-      if (cmd === 'confirm_history') { native.push([cmd, a.op]); return { ok: false, error: 'Cancelado' }; }
+      if (cmd === 'confirm_history') {
+        native.push([cmd, a.op, a.args.id]);
+        if (!options.purgeConfirms) return { ok: false, error: 'Cancelado' };
+        const removed = events.filter(e => e.sessionId === a.args.id && (e.kind === 'output' || e.kind === 'provider'));
+        const freedBytes = removed.reduce((n: number, e: any) => n + e.data.length, 0);
+        if (removed.length) {
+          for (const e of removed.slice(0, -1)) { e.kind = 'state'; e.data = JSON.stringify({ id: e.sessionId }); }
+          Object.assign(removed.at(-1), { kind: 'purged', data: JSON.stringify({ firstSeq: removed[0].seq, lastSeq: removed.at(-1).seq, reason: 'explicit_history_purge' }) });
+        }
+        if (retention) retention = { ...retention, eventRows: retention.eventRows - removed.length, outputEncodedBytes: Math.max(0, retention.outputEncodedBytes - freedBytes), outputRejected: false, atCapacity: false };
+        return { ok: true, result: { freedRetainedEventRows: removed.length } };
+      }
       if (cmd === 'pulso_request') {
         calls.push(a.op);
         if (a.op === 'sidebar_summary') return { ok: true, result: a.args.ifRevision === 1 ? { revision: 1, unchanged: true } : { revision: 1, projects: structuredClone(projects), hasMore: !!options.summaryHasMore, pendingOpen: 2, links: structuredClone(options.pulsoLinks ?? []), linksTruncated: false } };
