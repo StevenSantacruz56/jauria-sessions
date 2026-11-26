@@ -204,6 +204,43 @@ impl Drop for Instance {
 }
 
 #[test]
+fn session_events_reads_one_session_with_the_ui_credential_only() {
+    let app=Instance::new();
+    assert_eq!(app.rpc("status",json!({}))["sessionEventsVersion"],1);
+    app.start("history-a");app.start("history-b");
+    app.wait_for(||app.contains("history-a","READY history-a") && app.contains("history-b","READY history-b"));
+    assert_eq!(app.rpc("stop",json!({"id":"history-a"}))["status"],"stopped");
+    app.closed_archive("history-a");
+    let mut cursor=0;let mut own=Vec::new();
+    loop {
+        let page=app.rpc("session_events",json!({"id":"history-a","after":cursor,"limit":2}));
+        let events=page["events"].as_array().unwrap();
+        assert!(events.len()<=2);
+        for event in events { assert_eq!(event["sessionId"],"history-a"); assert!(event["seq"].as_i64().unwrap()>cursor); cursor=event["seq"].as_i64().unwrap(); own.push(event.clone()); }
+        assert_eq!(page["lastSeq"],cursor);
+        if page["hasMore"]==false {break;}
+    }
+    let mut global=Vec::new();let mut after=0;
+    loop {
+        let page=app.rpc("events",json!({"after":after,"limit":256}));
+        global.extend(page["events"].as_array().unwrap().iter().filter(|e|e["sessionId"]=="history-a").cloned());
+        after=page["lastSeq"].as_i64().unwrap();
+        if page["hasMore"]==false {break;}
+    }
+    assert!(own.iter().any(|e|e["kind"]=="provider"));
+    assert_eq!(own,global);
+    app.reject("session_events",json!({"id":"missing","after":0,"limit":64}));
+    app.reject("session_events",json!({"id":"../history-a","after":0,"limit":64}));
+    app.reject("session_events",json!({"after":0,"limit":64}));
+    app.reject("session_events",json!({"id":"history-a","after":-1,"limit":64}));
+    app.reject("session_events",json!({"id":"history-a","after":0,"limit":0}));
+    app.reject("session_events",json!({"id":"history-a","after":0,"limit":257}));
+    app.reject("session_events",json!({"id":"history-a","after":0,"limit":64,"kind":"output"}));
+    assert_eq!(app.raw(json!({"version":1,"token":"wrong","op":"session_events","args":{"id":"history-a","after":0,"limit":64}})).unwrap()["ok"],false);
+    assert_eq!(app.rpc("stop",json!({"id":"history-b"}))["status"],"stopped");
+}
+
+#[test]
 fn authenticated_bounded_rpc_and_singleton() {
     let app=Instance::new();
     let status=app.rpc("status",json!({}));

@@ -639,9 +639,22 @@ impl Store {
 
     pub fn events(&self, after: i64, limit: usize) -> Result<Value> {
         if after < 0 || limit == 0 { bail!("invalid events cursor/limit"); }
-        let limit = limit.min(PAGE_ROWS);
         let mut stmt = self.0.prepare("SELECT seq,session_id,kind,data FROM events WHERE seq>? ORDER BY seq LIMIT ?")?;
-        let mut rows = stmt.query(params![after,(limit + 1) as i64])?;
+        Self::event_page(stmt.query(params![after,(limit.min(PAGE_ROWS) + 1) as i64])?, after, limit)
+    }
+
+    /// The same page shape and limits as `events`, restricted to one session.
+    /// `+session_id` keeps the scan on the primary key: the session_states
+    /// index would sort every row of the session on each page.
+    pub fn session_events(&self, id: &str, after: i64, limit: usize) -> Result<Value> {
+        if after < 0 || limit == 0 { bail!("invalid events cursor/limit"); }
+        ensure!(self.0.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?)",[id],|r|r.get::<_,bool>(0))?, "Unknown session");
+        let mut stmt = self.0.prepare("SELECT seq,session_id,kind,data FROM events WHERE seq>?1 AND +session_id=?2 ORDER BY seq LIMIT ?3")?;
+        Self::event_page(stmt.query(params![after,id,(limit.min(PAGE_ROWS) + 1) as i64])?, after, limit)
+    }
+
+    fn event_page(mut rows: rusqlite::Rows<'_>, after: i64, limit: usize) -> Result<Value> {
+        let limit = limit.min(PAGE_ROWS);
         let mut events = Vec::new();
         let mut event_bytes = 0;
         let mut cursor = after;
@@ -707,6 +720,68 @@ mod tests {
         assert_eq!(db.last_seq()?, 41);
         assert!(db.events(-1, 1).is_err());
         assert!(db.events(0, 0).is_err());
+        Ok(())
+    }
+
+    fn all_session_events(db: &Store, id: &str, limit: usize) -> Result<(Vec<Value>, usize)> {
+        let (mut cursor, mut out, mut pages) = (0, Vec::new(), 0);
+        loop {
+            let page = db.session_events(id, cursor, limit)?;
+            pages += 1;
+            assert!(serde_json::to_vec(&page)?.len() <= PAGE_BYTES);
+            let events = page["events"].as_array().unwrap();
+            assert!(events.len() <= limit.min(PAGE_ROWS));
+            for event in events { assert!(event["seq"].as_i64().unwrap() > cursor); cursor = event["seq"].as_i64().unwrap(); out.push(event.clone()); }
+            assert_eq!(page["lastSeq"], cursor);
+            if page["hasMore"] == false { break; }
+            assert!(!events.is_empty());
+        }
+        Ok((out, pages))
+    }
+
+    #[test]
+    fn session_events_pages_one_session_in_global_order_with_every_format() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(&dir.path().join("db"))?;
+        for id in ["old", "native", "other"] { db.insert(&json!({"id":id,"title":id,"kind":"fixture","status":"running","rows":24,"cols":80}))?; }
+        let frames = |from: u64| json!({"method":"jauria/terminalFrames","params":{"generation":"g","frames":[{"index":from,"kind":"output","data":"QQ=="}]}});
+        for i in 0..300u64 {
+            db.output("old", "QUJD")?;
+            db.provider_event("native", &frames(i + 1))?;
+            db.output("other", "Tk8=")?;
+            if i % 100 == 0 { db.resize("old", 30, 100)?; }
+        }
+        db.provider_event("native", &json!({"method":"turn/completed","params":{}}))?;
+        db.state("old", "exited", json!({"exitCode":0}))?;
+        let everything = db.events(0, PAGE_ROWS)?;
+        assert_eq!(everything["hasMore"], true);
+        for (id, limit) in [("old", 64), ("native", 256), ("native", 1000), ("other", 1)] {
+            let (events, pages) = all_session_events(&db, id, limit)?;
+            assert!(events.iter().all(|e| e["sessionId"] == id));
+            let mut expected = Vec::new(); let mut cursor = 0;
+            loop { let page = db.events(cursor, PAGE_ROWS)?; for e in page["events"].as_array().unwrap() { if e["sessionId"] == id { expected.push(e.clone()); } } cursor = page["lastSeq"].as_i64().unwrap(); if page["hasMore"] == false { break; } }
+            assert_eq!(events, expected, "{id}");
+            let per_page = limit.min(PAGE_ROWS);
+            assert!(pages >= expected.len().div_ceil(per_page) && pages <= expected.len().div_ceil(per_page) + 1, "{id} {limit}: {pages}");
+        }
+        let (old, _) = all_session_events(&db, "old", 64)?;
+        assert!(old.iter().any(|e| e["kind"] == "output") && old.iter().any(|e| e["kind"] == "resize") && old.iter().any(|e| e["kind"] == "state"));
+        let (native, _) = all_session_events(&db, "native", 256)?;
+        assert!(native.iter().filter(|e| e["kind"] == "provider").count() == 301);
+        let middle = old[100]["seq"].as_i64().unwrap();
+        assert_eq!(db.session_events("old", middle, 1)?["events"][0], old[101]);
+        let last = db.last_seq()?;
+        assert_eq!(db.session_events("old", last, 64)?, json!({"events":[],"lastSeq":last,"hasMore":false}));
+        assert!(db.session_events("missing", 0, 64).is_err());
+        assert!(db.session_events("old", -1, 64).is_err());
+        assert!(db.session_events("old", 0, 0).is_err());
+        db.state("native", "exited", json!({}))?;
+        db.purge_history(&["native".to_owned()])?;
+        let (purged, _) = all_session_events(&db, "native", 64)?;
+        assert!(purged.iter().any(|e| e["kind"] == "purged"));
+        assert!(purged.iter().all(|e| e["kind"] != "provider"));
+        let plan: String = db.0.query_row("EXPLAIN QUERY PLAN SELECT seq,session_id,kind,data FROM events WHERE seq>?1 AND +session_id=?2 ORDER BY seq LIMIT ?3", params![0, "old", 65], |r| r.get(3))?;
+        assert!(plan.contains("INTEGER PRIMARY KEY") && !plan.contains("TEMP B-TREE"), "{plan}");
         Ok(())
     }
 }
