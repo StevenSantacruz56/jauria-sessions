@@ -54,6 +54,8 @@ Un consumidor lento puede perder frames del ring. Si los frames siguen pendiente
 
 La admisión nativa requiere metadatos durables y reserva de ciclo de vida, aunque la cuota de salida esté llena. Una base que no permite la inserción inicial sigue bloqueando nuevas sesiones. La purga permanece explícita y limitada a sesiones finales: espera a que no haya bloques de archivo en vuelo, sella temporalmente los checkpoints, registra la pérdida de forma atómica con la eliminación, elimina también la copia del ring y permite archivar sesiones nuevas si vuelve a haber capacidad. Las sesiones cuyo archivo ya quedó incompleto conservan esa condición. Tras una caída no se recupera autoridad sobre PIDs persistidos ni se reenvían instrucciones.
 
+Con un runner que anuncia `sessionEventsVersion: 1`, la ventana ya no reproduce todo el historial al conectar. El cursor global empieza en el `lastSeq` de la conexión y solo trae filas nuevas. Las sesiones vivas con terminal nativo se leen de `terminal_live` desde el primer ciclo; si a su anillo le falta el principio, lo guardado se lee con `session_events` de esa sesión y se pinta antes que lo vivo (el índice de frame descarta duplicados). Las sesiones vivas sin anillo (estructuradas o de otra generación) leen su historial al conectar, con la entrada suspendida y el aviso «Conectado. Recuperando historial…» mientras tanto. Una sesión que ya estaba cerrada no recibe terminal ni lectura hasta que se muestra (Historial o un panel), con su propio aviso de progreso. Las filas nuevas de una sesión cuya lectura sigue en curso se recogen en la página siguiente, nunca fuera de orden. Con un runner 1.3.x o 1.4.0 la ventana conserva la reproducción global.
+
 Validación adicional:
 
 ```sh
@@ -172,6 +174,7 @@ Matriz completa del runner de esta rama (`runner.rs`, `agent_attention.rs`) fren
 | `pulsoRevision`, `pulsoRevisionVersion: 1` | 1.4 | Revisión de Pulso confirmada, leída de memoria tras cada `COMMIT` (UI y MCP). Se inyecta después de la caché de `status`, así que sigue al día con la base de sesiones ocupada. Ausentes si Pulso no está disponible. |
 | `pulsoSummaryVersion: 1` | 1.4 | Operación de Pulso `sidebar_summary {ifRevision?}`, solo UI. |
 | `pulsoBoardCardsVersion: 1` | 1.4 | Tarjetas de `board` con `session` y `checkpointCount`. `pulsoBoardVersion` sigue en 1. |
+| `sessionEventsVersion: 1` | 1.4.1 | Operación `session_events {id, after, limit}` (límite 1 a 256): la página de `events` restringida a una sesión, mismo formato y límites de bytes; sesión desconocida responde error. Solo con la credencial de la interfaz. Con ella la ventana sigue las sesiones vivas al conectar y lee el historial de cada sesión por separado (ver [Historial y continuidad](#historial-y-continuidad-de-las-terminales)). |
 | `agentAttentionVersion: 1`, `agentAttention` | 1.4 | Estado declarado y avisos del runner: `agent` por sesión en `status` y `terminal_live`, y la operación `mark_seen {items:[{id, epoch, through}]}`. Se inyecta desde memoria después de la caché de `status`. Ver [Atención de agentes en el runner](#atención-de-agentes-en-el-runner-14-e). |
 
 Las pruebas de `pulso_store.rs` comprueban con `EXPLAIN QUERY PLAN` que `sidebar_summary` y el pie de tarjeta usan los índices existentes. Dos mediciones son opt-in, sobre bases en memoria sintéticas, desde `experiments/tauri-vertical/runner`:

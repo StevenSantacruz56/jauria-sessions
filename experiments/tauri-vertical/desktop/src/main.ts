@@ -45,7 +45,7 @@ import { readTerminalFont, saveTerminalFont, terminalFontSize } from './terminal
 import { category, categoryLabel, continuation, interruptionDetail, isClosed, isLiveStatus, orderRecent, readDismissed, saveDismissed, withDismissed, readSeenIncidents, saveSeenIncidents, type DismissedSessions } from './session-lifecycle';
 
 type Session = { agent?: unknown; programState?:ProgramState|null; programFinishedUnseen?:boolean; terminalStream?: TerminalStream; detail?: {terminalStream?: TerminalStream; [key:string]:unknown}; transport?:string; codex?:{generation:number;status:string;nativeThreadId:string|null}; id: string; title: string; kind: string; cwd: string | null; workspace?: string | null; status: string; pid?: number; rows: number; cols: number };
-type RunnerStatus = { agentAttentionVersion?: number; agentAttention?: object; settings?: AppSettings; settingsVersion?: number; pulsoVersion?:number; pulsoBoardVersion?:number; pulsoAvailable?:boolean; pulsoRevision?: number; pulsoRevisionVersion?: number; pulsoSummaryVersion?: number; pulsoBoardCardsVersion?: number; nativeResumeVersion?:number; sessionRenameVersion?: number; terminalStreamVersion?: number; nativePermissionsVersion?: number; runnerVersion?: string; claudeNativeConfigVersion?: number; normalTerminalVersion?: number; pid: number; generation: string; statusVersion?:number; sessions: Session[]; lastSeq: number; retention?:{outputEncodedBytes:number;eventRows:number;outputRowLimit?:number;maxOutputEncodedBytes:number;atCapacity:boolean} };
+type RunnerStatus = { agentAttentionVersion?: number; agentAttention?: object; settings?: AppSettings; settingsVersion?: number; pulsoVersion?:number; pulsoBoardVersion?:number; pulsoAvailable?:boolean; pulsoRevision?: number; pulsoRevisionVersion?: number; pulsoSummaryVersion?: number; pulsoBoardCardsVersion?: number; nativeResumeVersion?:number; sessionRenameVersion?: number; terminalStreamVersion?: number; sessionEventsVersion?: number; nativePermissionsVersion?: number; runnerVersion?: string; claudeNativeConfigVersion?: number; normalTerminalVersion?: number; pid: number; generation: string; statusVersion?:number; sessions: Session[]; lastSeq: number; retention?:{outputEncodedBytes:number;eventRows:number;outputRowLimit?:number;maxOutputEncodedBytes:number;atCapacity:boolean} };
 type Event = { seq: number; sessionId: string; kind: string; data: string };
 type View = { catchup?: boolean; catchupThrough?: number; archivedOnly?: boolean; stream?: TerminalStreamCursor; streamReplay?: boolean; liveReplayThrough?: number; liveReady?: boolean; session: Session; term: Terminal; fit: FitAddon; host: HTMLDivElement; sentSize: string; lastAttemptSize: string; resizeBusy: boolean; resizeAgain: boolean; input: OrderedInput; disposal: () => void; chat?:ReturnType<typeof mountCodexConversation> };
 type Pane = { root: HTMLElement; host: HTMLElement; trigger: HTMLButtonElement; picker: SessionPicker; id: string | null };
@@ -991,7 +991,7 @@ function assign(pane: Pane, id: string | null) {
   if (pane.id) views.get(pane.id)?.host.remove();
   pane.id = id;
   const empty = pane.host.querySelector<HTMLElement>('.empty'); if (empty) empty.hidden = !!id;
-  if (id) { const view = views.get(id)!; pane.host.append(view.host); syncTerminalViewport(view.term); scheduleResize(view); }
+  if (id) { const view = views.get(id)!; openTerminal(view); pane.host.append(view.host); syncTerminalViewport(view.term); scheduleResize(view); }
 }
 /**
  * The recovery overlay of an Interrumpida shown in a pane (plan C.4). It floats
@@ -1082,13 +1082,20 @@ function ensure(session: Session): View {
   }
   if (current) { const metadata = streamMetadata(session); if (current.stream && metadata && current.stream.generation !== metadata.generation) throw new Error('Terminal generation changed'); if (current.session.status !== session.status) current.lastAttemptSize = ''; current.session = session; configureConversation(current); return current; }
   const host = document.createElement('div'); host.className = 'terminal-view';
-  // Open in a real document element, including sessions not selected in a pane.
-  host.style.visibility = 'hidden'; host.style.position = 'absolute'; host.style.width = '550px'; host.style.height = '340px';
-  document.body.append(host);
   const term = new Terminal({ allowProposedApi: true, screenReaderMode: false, convertEol: false, scrollback: 8000, rows: session.rows || 24, cols: session.cols || 80, fontSize: terminalFont, ...terminalTypography, cursorBlink: true, theme: terminalTheme });
-  const fit = new FitAddon(); term.loadAddon(fit); if(session.transport!=='app-server')term.open(host);
-  const keyboard = attachTerminalKeyboard(term);
-  host.remove(); host.removeAttribute('style');
+  const fit = new FitAddon(); term.loadAddon(fit);
+  let keyboard = { dispose() {} };
+  const open = () => {
+    // Opened-terminal counter for test harnesses only.
+    $('#workbench').dataset.terminalsOpened = String(++terminalsOpened);
+    if (host.isConnected) { term.open(host); keyboard = attachTerminalKeyboard(term); return; }
+    // Open in a real document element, including sessions not selected in a pane.
+    host.style.visibility = 'hidden'; host.style.position = 'absolute'; host.style.width = '550px'; host.style.height = '340px';
+    document.body.append(host); term.open(host); keyboard = attachTerminalKeyboard(term);
+    host.remove(); host.removeAttribute('style');
+  };
+  // With per-session history, a session already closed at connect opens its terminal when it is first shown.
+  if (session.transport !== 'app-server') { if (lazyHistory && connecting && isClosed(session.status)) deferredOpen.set(session.id, open); else open(); }
   term.attachCustomKeyEventHandler(event => !handleAppShortcut(event));
   const inputVersion = loopVersion;
   const input = new OrderedInput(async data => {
@@ -1189,6 +1196,156 @@ async function evidence(force = false) {
   lastEvidence = Date.now();
   await invoke('record_ui_evidence', { payload: { ready: true, streamMetrics:smoke?streamMetrics:undefined, renderedSeq, connection: connected ? 'connected' : 'disconnected', runnerPid: runner?.pid, generation: runner?.generation, sessions: [...views].map(([id, view]) => ({ id, rows: view.term.rows, cols: view.term.cols, status: view.session.status, lastLines: lines(view) })) } });
 }
+// Runner sessionEventsVersion 1: history is read per session instead of replaying every session at connect.
+// Sessions known at connect start `idle`: their rows up to then are read only when needed (a live one
+// without a terminal ring, a catch-up, or a closed one being shown). A session without an entry
+// takes every new row from the global cursor.
+let lazyHistory = false;
+type SessionArchive = { state: 'idle' | 'loading' | 'done'; seq: number; missed: boolean; promise?: Promise<void> };
+const archives = new Map<string, SessionArchive>();
+const deferredOpen = new Map<string, () => void>();
+let terminalsOpened = 0;
+type ArchivePage = { events: Event[]; lastSeq: number; hasMore: boolean };
+type ArchiveBatch = { writes: Promise<void>[]; historical: Set<View> };
+/** Live output that has no terminal ring of this runner: it comes only from the archive. */
+function needsArchive(session: Session, generation = runner?.generation) {
+  return session.transport === 'app-server' || session.terminalStream?.generation !== generation;
+}
+/** A view is about to be shown: open its terminal if it was deferred, and read its history if it depends on the archive. */
+function openTerminal(view: View) {
+  const open = deferredOpen.get(view.session.id);
+  if (open) { deferredOpen.delete(view.session.id); open(); }
+  if (lazyHistory && archives.get(view.session.id)?.state === 'idle' && needsArchive(view.session)) void loadSessionHistory(view.session.id);
+}
+/** Global cursor (sessionEventsVersion 1): whether a new row goes to its view now. */
+function globalEventApplies(event: Event) {
+  const archive = archives.get(event.sessionId);
+  if (!archive) return true;
+  if (archive.state === 'done') { if (event.seq <= archive.seq) return false; archive.seq = event.seq; return true; }
+  // A read in progress picks this row up on its next page; until then nothing newer reaches the view.
+  if (archive.state === 'loading') { if (event.seq > archive.seq) archive.missed = true; return false; }
+  // Not read yet: lifecycle and geometry only; output waits for its own history.
+  return event.kind === 'state' || event.kind === 'resize';
+}
+async function flushArchive(batch: ArchiveBatch) {
+  try { await Promise.all(batch.writes); }
+  finally { for (const view of batch.historical) view.streamReplay = false; batch.historical.clear(); batch.writes = []; }
+}
+/**
+ * One stored row into its view. `historical` keeps lifecycle side effects (alerts, status) quiet;
+ * `historicalOutput` marks legacy output as replay so its terminal queries get no answer.
+ * Returns false when the connection changed meanwhile.
+ */
+async function applyArchiveEvent(event: Event, batch: ArchiveBatch, historical: boolean, historicalOutput: boolean, version: number): Promise<boolean> {
+  if(event.kind==='provider'){
+    const payload = terminalFramesPayload(event.data, views.get(event.sessionId)?.session.transport);
+    if (payload) {
+      await flushArchive(batch);
+      const view = views.get(event.sessionId) ?? ensure({ id:event.sessionId, title:event.sessionId, kind:'unknown', cwd:null, status:'recuperando', rows:24, cols:80 });
+      await consumeNative(view, payload.generation, payload.frames, true);
+    } else views.get(event.sessionId)?.chat?.applyEvent(event);
+  } else if (event.kind === 'output') {
+    const view = views.get(event.sessionId) ?? ensure({ id: event.sessionId, title: event.sessionId, kind: 'unknown', cwd: null, status: 'recuperando', rows: 24, cols: 80 });
+    if (historicalOutput) { view.streamReplay = true; batch.historical.add(view); }
+    else if (!historical) interactivePoll.output();
+    const binary = atob(event.data);
+    const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
+    // Queue one bounded page so xterm can coalesce parser work. Awaiting
+    // every small write individually incurs WebKit timer clamping.
+    batch.writes.push(new Promise<void>(resolve => view.term.write(bytes, resolve)));
+  } else if (event.kind === 'purged') {
+    views.get(event.sessionId)?.chat?.applyEvent(event);
+    await flushArchive(batch);
+    const view=views.get(event.sessionId);
+    if (view && view.session.transport!=='app-server') batch.writes.push(new Promise<void>(resolve=>view.term.write('\r\n[Historial eliminado explícitamente; este tramo ya no está disponible.]\r\n',resolve)));
+  } else if (event.kind === 'resize' || event.kind === 'state') {
+    // Geometry/state is an ordering barrier for preceding output.
+    await flushArchive(batch);
+    if (version !== loopVersion) return false;
+    // Preserve the historical terminal geometry during replay without sending ioctl.
+    const data = JSON.parse(event.data) as Partial<Session>;
+    let view = views.get(event.sessionId);
+    const checkpoint = streamMetadata(data as Session);
+    if (view && (view.stream || streamMetadata(view.session) || checkpoint)) {
+      if (checkpoint && view.stream && checkpoint.generation !== view.stream.generation) throw new Error('Terminal generation changed');
+      if (checkpoint && !streamMetadata(view.session)) view.session.detail = {...view.session.detail, terminalStream:checkpoint};
+      return true;
+    }
+    if (!view && typeof data.id === 'string' && typeof data.kind === 'string') {
+      view = ensure(data as Session);
+    }
+    // PTY ids never restart. Structured conversations can reconnect under
+    // a new generation: their historical states cannot retire today's one.
+    if(view && event.kind==='state' && typeof data.status==='string'){
+      if(view.session.transport==='app-server'){
+        if(!historical)view.session.status=data.status;
+      }else if(!['running','starting'].includes(data.status)){if (!historical) attention.observeEnd(event.sessionId, view.session.status, data.status); view.session.status=data.status;}
+    }
+    if (view && Number.isInteger(data.cols) && Number.isInteger(data.rows) && data.cols! >= 2 && data.rows! >= 2 && (data.cols !== view.term.cols || data.rows !== view.term.rows)) {
+      preserveTerminalViewport(view.term, () => view.term.resize(data.cols!, data.rows!));
+    }
+    if (!historical) refresh();
+  }
+  return true;
+}
+/**
+ * Paints the saved history of one session from the runner's archive (sessionEventsVersion 1),
+ * oldest first and before anything newer reaches its view, without waiting for other sessions.
+ * One read at a time per session; resolves once the archive is caught up. Rows stored meanwhile
+ * are read again here, never applied out of order. Writes nothing to the session.
+ */
+function loadSessionHistory(id: string, connectGroup = false): Promise<void> {
+  const archive = archives.get(id);
+  if (!lazyHistory || !archive || archive.state === 'done') return Promise.resolve();
+  if (archive.promise) return archive.promise;
+  const version = loopVersion;
+  const title = views.get(id)?.session.title ?? id;
+  const progress = `Recuperando el historial de «${title}»…`;
+  let shown = false;
+  archive.state = 'loading';
+  const run = async () => {
+    try {
+      for (;;) {
+        archive.missed = false;
+        const page = await request<ArchivePage>('session_events', { id, after: archive.seq, limit: 128 });
+        if (version !== loopVersion || disposed || !views.has(id)) return;
+        if (!Array.isArray(page?.events) || typeof page.hasMore !== 'boolean') throw new Error('Respuesta de historial inválida.');
+        if (page.hasMore && !shown && !connectGroup) { shown = true; notice(progress, 'progress'); }
+        // Serialized with terminal_live for the same view: one response at a time enters its parser.
+        const previous = nativeApplying.get(id);
+        if (previous) await previous.catch(() => undefined);
+        if (version !== loopVersion) return;
+        const applying = (async () => {
+          const batch: ArchiveBatch = { writes: [], historical: new Set() };
+          let seq = archive.seq;
+          try {
+            for (const event of page.events) {
+              if (!Number.isSafeInteger(event.seq) || event.seq <= seq || event.sessionId !== id) throw new Error('Secuencia inválida del runner.');
+              if (!await applyArchiveEvent(event, batch, true, true, version)) return { more: false, changed: false };
+              seq = event.seq;
+            }
+          } finally { await flushArchive(batch); }
+          archive.seq = seq;
+          return { more: false, changed: true };
+        })();
+        nativeApplying.set(id, applying);
+        try { await applying; } finally { if (nativeApplying.get(id) === applying) nativeApplying.delete(id); }
+        if (version !== loopVersion) return;
+        if (!page.hasMore && !archive.missed) { archive.state = 'done'; break; }
+      }
+      refresh();
+    } catch (e) {
+      if (version !== loopVersion) return;
+      archive.state = 'idle';
+      if (connectGroup) { backgroundNativeError = e; interactivePoll.wakeUp(); }
+      else { archiveUnavailable = true; notice(`No se pudo recuperar el historial de «${title}»: ${message(e)}`, true); }
+    } finally {
+      archive.promise = undefined;
+      if (shown && $('#notice').dataset.kind === 'progress' && $('#notice-text').textContent === progress) dismissNotice();
+    }
+  };
+  return archive.promise = run();
+}
 type TerminalArchivedOnly = { archivedOnly: true; sessionId: string; generation: string; agent?: unknown };
 type TerminalLive = { archivedOnly?: false; generation: string; frames: TerminalFrame[]; gap: TerminalGap | null; firstFrame: number; lastFrame: number; durableFrame: number; hasMore: boolean; session: Session; history: TerminalHistory; agent?: unknown };
 async function consumeNative(view: View, generation: string, frames: TerminalFrame[], historical: boolean, gap: TerminalGap | null = null) {
@@ -1258,6 +1415,7 @@ async function pollNativeView(view: View, version: number, stale = () => false):
       ? {...page.session, status:view.session.status} : page.session;
     if (deferTerminalGap(after, page.gap, page.durableFrame, page.history, !archiveUnavailable)) {
       if (!view.catchup) { $('#notice').hidden = true; $('#notice').dataset.persistent = 'true'; }
+      if (lazyHistory) void loadSessionHistory(view.session.id);
       view.catchup = true;
       view.catchupThrough = page.gap!.lastFrame;
       ensure({...session, terminalStream:{generation:page.generation, history:page.history}});
@@ -1307,7 +1465,7 @@ async function pollNative(version: number): Promise<boolean> {
   if (version !== loopVersion || disposed) return false;
   for (const view of views.values()) {
     const id = view.session.id;
-    if (id === focused || backgroundNative.has(id)) continue;
+    if (id === focused || backgroundNative.has(id) || deferredOpen.has(id)) continue;
     const visible = panes.some((pane, index) => pane.id === id && (index === 0 || split));
     const minimumInterval = visible ? 50 : 150;
     const now = performance.now();
@@ -1349,7 +1507,7 @@ async function poll(version: number) {
         void attention.poll(snapshot, readAttention, () => connected && version === loopVersion && !disposed)
           .finally(() => { attentionReading = false; if (version === loopVersion && !disposed) refresh(); });
       }
-      const polledNative = !replaying && runner?.terminalStreamVersion === 1;
+      const polledNative = (lazyHistory || !replaying) && runner?.terminalStreamVersion === 1;
       let nativeMore = polledNative ? await pollNative(version) : false;
       if (version !== loopVersion) return;
       const pageStarted=performance.now();
@@ -1374,81 +1532,31 @@ async function poll(version: number) {
         archiveUnavailable = true;
         // Keep the DB cursor: if archives recover they still deduplicate by frame.
         // An unavailable archive must not indefinitely disable live/control.
-        endReplay();
+        if (!lazyHistory) endReplay();
         page = {events:[], lastSeq:renderedSeq, hasMore:false};
       }
       const transferred=performance.now();
       if (version !== loopVersion) return;
       let pageSeq = renderedSeq;
-      let pendingWrites: Promise<void>[] = [];
-      const historicalWrites = new Set<View>();
-      const flushWrites = async () => {
-        try { await Promise.all(pendingWrites); }
-        finally { for (const view of historicalWrites) view.streamReplay = false; historicalWrites.clear(); pendingWrites = []; }
-      };
+      const batch: ArchiveBatch = { writes: [], historical: new Set() };
       for (const event of page.events) {
         if (event.seq <= pageSeq) continue;
-        if (replaying && event.seq > replayThrough) { await flushWrites(); endReplay(); }
+        if (!lazyHistory && replaying && event.seq > replayThrough) { await flushArchive(batch); endReplay(); }
         validateSequence(pageSeq,event);
-        if(event.kind==='provider'){
-          const payload = terminalFramesPayload(event.data, views.get(event.sessionId)?.session.transport);
-          if (payload) {
-            await flushWrites();
-            const view = views.get(event.sessionId) ?? ensure({ id:event.sessionId, title:event.sessionId, kind:'unknown', cwd:null, status:'recuperando', rows:24, cols:80 });
-            await consumeNative(view, payload.generation, payload.frames, true);
-          } else views.get(event.sessionId)?.chat?.applyEvent(event);
-        } else if (event.kind === 'output') {
-          const view = views.get(event.sessionId) ?? ensure({ id: event.sessionId, title: event.sessionId, kind: 'unknown', cwd: null, status: 'recuperando', rows: 24, cols: 80 });
-          if (event.seq <= replayThrough) { view.streamReplay = true; historicalWrites.add(view); }
-          else if (!replaying) interactivePoll.output();
-          const binary = atob(event.data);
-          const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
-          // Queue one bounded page so xterm can coalesce parser work. Awaiting
-          // every small write individually incurs WebKit timer clamping.
-          pendingWrites.push(new Promise<void>(resolve => view.term.write(bytes, resolve)));
-        } else if (event.kind === 'purged') {
-          views.get(event.sessionId)?.chat?.applyEvent(event);
-          await flushWrites();
-          const view=views.get(event.sessionId);
-          if (view && view.session.transport!=='app-server') pendingWrites.push(new Promise<void>(resolve=>view.term.write('\r\n[Historial eliminado explícitamente; este tramo ya no está disponible.]\r\n',resolve)));
-        } else if (event.kind === 'resize' || event.kind === 'state') {
-          // Geometry/state is an ordering barrier for preceding output.
-          await flushWrites();
-          if (version !== loopVersion) return;
-          // Preserve the historical terminal geometry during replay without sending ioctl.
-          const data = JSON.parse(event.data) as Partial<Session>;
-          let view = views.get(event.sessionId);
-          const checkpoint = streamMetadata(data as Session);
-          if (view && (view.stream || streamMetadata(view.session) || checkpoint)) {
-            if (checkpoint && view.stream && checkpoint.generation !== view.stream.generation) throw new Error('Terminal generation changed');
-            if (checkpoint && !streamMetadata(view.session)) view.session.detail = {...view.session.detail, terminalStream:checkpoint};
-            pageSeq = event.seq; continue;
-          }
-          if (!view && typeof data.id === 'string' && typeof data.kind === 'string') {
-            view = ensure(data as Session);
-          }
-          // PTY ids never restart. Structured conversations can reconnect under
-          // a new generation: their historical states cannot retire today's one.
-          if(view && event.kind==='state' && typeof data.status==='string'){
-            if(view.session.transport==='app-server'){
-              if(!replaying)view.session.status=data.status;
-            }else if(!['running','starting'].includes(data.status)){if (!replaying) attention.observeEnd(event.sessionId, view.session.status, data.status); view.session.status=data.status;}
-          }
-          if (view && Number.isInteger(data.cols) && Number.isInteger(data.rows) && data.cols! >= 2 && data.rows! >= 2 && (data.cols !== view.term.cols || data.rows !== view.term.rows)) {
-            preserveTerminalViewport(view.term, () => view.term.resize(data.cols!, data.rows!));
-          }
-          if (!replaying) refresh();
+        // Rows after the connect cursor are new; each session's earlier rows are read on their own.
+        if (!lazyHistory || globalEventApplies(event)) {
+          if (!await applyArchiveEvent(event, batch, !lazyHistory && replaying, !lazyHistory && event.seq <= replayThrough, version)) return;
         }
         // Output is acknowledged only after xterm has parsed and painted its buffer.
         pageSeq = event.seq;
-        if (replaying && pageSeq >= replayThrough) {
+        if (!lazyHistory && replaying && pageSeq >= replayThrough) {
           // Flush old queries while responses are still suppressed, then allow
           // live queries/keyboard from the next event onward.
-          await flushWrites();
+          await flushArchive(batch);
           endReplay();
         }
       }
-      await flushWrites();
+      await flushArchive(batch);
       if (version !== loopVersion) return;
       // xterm callbacks confirm buffer consumption. Never await a display frame:
       // WebKit suspends requestAnimationFrame for an occluded desktop window.
@@ -1462,7 +1570,7 @@ async function poll(version: number) {
         streamMetrics.visibility=document.visibilityState;streamMetrics.pageBytes=page.events.reduce((sum,event)=>sum+event.data.length,0);
       }
       // A page can end on a stream checkpoint (which skips the per-event check) or bring nothing new.
-      if (replaying && pageSeq >= replayThrough) endReplay();
+      if (!lazyHistory && replaying && pageSeq >= replayThrough) endReplay();
       if (!polledNative && !replaying && runner?.terminalStreamVersion === 1) nativeMore = await pollNative(version);
       if (version !== loopVersion) return;
       if (!page.hasMore && page.events.length) for (const pane of panes) if (pane.id) scheduleResize(views.get(pane.id)!);
@@ -1493,11 +1601,16 @@ async function connect() {
     const previousSelection = panes.map(p => p.id);
     for (const pane of panes) assign(pane, null);
     for (const view of views.values()) { if(view.chat)codexDrafts.set(view.session.id,view.chat.saveDraft(view.session.id)); view.chat?.dispose(); view.disposal(); view.term.dispose(); view.host.remove(); }
-    views.clear();windowAttention.reset();runnerAttention.reset();source=windowAttention;programSeen.clear();if(programRefresh!==undefined){clearTimeout(programRefresh);programRefresh=undefined;} stopping.clear(); stopFlights.clear(); stopUncertain.clear(); bindingKnown.clear(); bindingReads.clear(); archiveUnavailable = false; archivePollAt = 0; archiveHasMore = false; announcedAlerts = new Set(); sidebarKey = ''; renderedSeq = 0; runner = null; statusAt = 0;
+    views.clear();windowAttention.reset();runnerAttention.reset();source=windowAttention;programSeen.clear();if(programRefresh!==undefined){clearTimeout(programRefresh);programRefresh=undefined;} stopping.clear(); stopFlights.clear(); stopUncertain.clear(); bindingKnown.clear(); bindingReads.clear(); archiveUnavailable = false; archivePollAt = 0; archiveHasMore = false; announcedAlerts = new Set(); sidebarKey = ''; renderedSeq = 0; runner = null; statusAt = 0; archives.clear(); deferredOpen.clear();
     const config = await invoke<{ dataDir: string; socket: string; status: RunnerStatus; smoke: boolean }>('connect_runner');
     smoke = config.smoke; connected = true;
-    replayThrough = config.status.lastSeq;
-    replaying = replayThrough > 0;
+    // Per-session history: only live sessions without a terminal ring wait for theirs (input stays
+    // suspended meanwhile); everything else follows the connect cursor at once.
+    lazyHistory = config.status.sessionEventsVersion === 1;
+    const backfill = lazyHistory ? config.status.sessions.filter(s => isLive(s) && needsArchive(s, config.status.generation)) : [];
+    if (lazyHistory) { renderedSeq = config.status.lastSeq; for (const s of config.status.sessions) archives.set(s.id, { state: 'idle', seq: 0, missed: false }); }
+    replayThrough = lazyHistory ? 0 : config.status.lastSeq;
+    replaying = lazyHistory ? backfill.length > 0 : replayThrough > 0;
     profileDataDir = config.dataDir;
     if (groupingProfile !== profileDataDir) {
       groupingProfile = profileDataDir; sidebarProjects.reset(); sidebarAsked = null; sidebarRetryAt = 0; projectListKey = '';
@@ -1514,6 +1627,7 @@ async function connect() {
       if (filter === 'open' || filter === 'activity') filter = openFilter();
     }
     updateStatus(config.status);
+    if (backfill.length) { const version = loopVersion; void Promise.allSettled(backfill.map(s => loadSessionHistory(s.id, true))).then(() => { if (version === loopVersion) endReplay(); }); }
     if (previousSelection.some(Boolean)) {
       for (const pane of panes) assign(pane, null);
       previousSelection.forEach((id, i) => { if (id && views.has(id)) assign(panes[i], id); });
@@ -1527,7 +1641,8 @@ async function connect() {
       if (preferred) { assign(panes[0], preferred.id); if (filter !== 'open' && filter !== 'activity') filter = openFilter(); }
     }
     if (!split) assign(panes[1], null);
-    $('#notice').hidden = replayThrough === 0; syncNotice();
+    if (stageView === 'history' && historyId && views.has(historyId)) openTerminal(views.get(historyId)!);
+    $('#notice').hidden = lazyHistory ? !replaying : replayThrough === 0; syncNotice();
     for (const pane of panes) if (pane.id) scheduleResize(views.get(pane.id)!);
     if (replaying) notice('Conectado. Recuperando historial…', 'progress');
     const version = loopVersion;
@@ -2287,6 +2402,7 @@ function showHistory(id: string) {
   const session = views.get(id)?.session; if (!session || !pulsoNavigationAllowed(() => showHistory(id))) return;
   source.select(id, attentionSessions());
   historyId = id; stageView = 'history'; historySearch = { query: '', index: -1 };
+  openTerminal(views.get(id)!);
   $<HTMLInputElement>('#history-search').value = ''; text('#history-search-count', '');
   learnBinding(session);
   closeSidebar(); refresh();
