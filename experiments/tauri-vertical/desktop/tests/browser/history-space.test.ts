@@ -74,8 +74,8 @@ try {
         assert.match(await page.locator('#free-space-fill').textContent() ?? '', /^Historial local: lleno \(1004 de 1000 registros/);
         await page.locator('#free-space-list button[data-session-id="closed-0"]').click();
         await page.waitForFunction(() => (window as any).workbench.native.some((n: any) => Array.isArray(n) && n[0] === 'confirm_history' && n[1] === 'purge_history' && n[2] === 'closed-0'));
-        await page.waitForFunction(() => document.querySelector('#free-space-fill')?.textContent === 'Historial local: 100 % lleno (1001 de 1000 registros · 3 MiB de 128 MiB).'
-          || /^Historial local: \d+ % lleno \(1001 de 1000/.test(document.querySelector('#free-space-fill')?.textContent ?? ''));
+        // 1001 of 1000 records is still over the limit: the next output would be rejected, so it stays «lleno».
+        await page.waitForFunction(() => /^Historial local: lleno \(1001 de 1000 registros/.test(document.querySelector('#free-space-fill')?.textContent ?? ''));
         await page.waitForFunction(() => document.querySelector('#free-space-list li[data-session-id="closed-0"] .free-space-amount')?.textContent === 'Sin salida guardada');
         assert.equal(await page.locator('#free-space-list button[data-session-id="closed-0"]').isDisabled(), true);
         assert.equal(await page.locator('#free-space-list button[data-session-id="closed-1"]').isDisabled(), false);
