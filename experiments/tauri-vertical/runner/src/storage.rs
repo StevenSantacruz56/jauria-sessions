@@ -653,6 +653,16 @@ impl Store {
         Self::event_page(stmt.query(params![after,id,(limit.min(PAGE_ROWS) + 1) as i64])?, after, limit)
     }
 
+    /// What purging each session's saved output would free: its `output` and
+    /// `provider` rows and their encoded bytes, the same rows purge removes.
+    /// One scan of the table, read-only; sessions without saved output are omitted.
+    pub fn history_usage(&self) -> Result<Value> {
+        let mut stmt = self.0.prepare("SELECT session_id,COUNT(*),COALESCE(SUM(length(CAST(data AS BLOB))),0) FROM events WHERE kind IN('output','provider') GROUP BY session_id")?;
+        let sessions = stmt.query_map([], |r| Ok(json!({"id":r.get::<_,String>(0)?,"rows":r.get::<_,i64>(1)?,"bytes":r.get::<_,i64>(2)?})))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({"sessions":sessions}))
+    }
+
     fn event_page(mut rows: rusqlite::Rows<'_>, after: i64, limit: usize) -> Result<Value> {
         let limit = limit.min(PAGE_ROWS);
         let mut events = Vec::new();
@@ -737,6 +747,26 @@ mod tests {
             assert!(!events.is_empty());
         }
         Ok((out, pages))
+    }
+
+    #[test]
+    fn history_usage_counts_what_a_purge_would_free_per_session() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(&dir.path().join("db"))?;
+        for id in ["old", "native", "quiet"] { db.insert(&json!({"id":id,"title":id,"kind":"fixture","status":"running","rows":24,"cols":80}))?; }
+        for _ in 0..5 { db.output("old", "QUJD")?; }
+        let batch = json!({"method":"jauria/terminalFrames","params":{"generation":"g","frames":[{"index":1,"kind":"output","data":"QQ=="}]}});
+        db.provider_event("native", &batch)?;
+        db.resize("old", 30, 100)?;
+        db.state("quiet", "exited", json!({"exitCode":0}))?;
+        let usage = db.history_usage()?;
+        let mut rows: Vec<(String, i64, i64)> = usage["sessions"].as_array().unwrap().iter()
+            .map(|s| (s["id"].as_str().unwrap().to_owned(), s["rows"].as_i64().unwrap(), s["bytes"].as_i64().unwrap())).collect();
+        rows.sort();
+        assert_eq!(rows, [("native".to_owned(), 1, batch.to_string().len() as i64), ("old".to_owned(), 5, 20)]);
+        let total: i64 = rows.iter().map(|r| r.2).sum();
+        assert_eq!(db.retention()?["outputEncodedBytes"], total, "same bytes the quota counts");
+        Ok(())
     }
 
     #[test]

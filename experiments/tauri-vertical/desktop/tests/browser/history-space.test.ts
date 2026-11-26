@@ -86,6 +86,24 @@ try {
         assert.deepEqual(errors, []);
       });
 
+      await t.test('a runner with historyUsageVersion: the list is filled from one read, not by paging the whole history', async () => {
+        const out = (sessionId: string) => ({ sessionId, kind: 'output', data: btoa('x'.repeat(30)) });
+        const { page, errors } = await open({ open: 1, closed: 2, historyUsage: true, retention: full(),
+          history: [...Array.from({ length: 600 }, () => out('closed-0')), out('closed-1'), out('open-0')] });
+        await page.waitForFunction(() => document.querySelector('#notice-text')?.textContent?.startsWith('El historial local está lleno'));
+        const before = await page.evaluate(() => (window as any).workbench.calls.filter((op: string) => op === 'events').length);
+        await page.locator('#notice-actions button', { hasText: 'Liberar espacio…' }).click();
+        await page.locator('#free-space-dialog[open]').waitFor();
+        await page.waitForFunction(() => /^Libera 600 registros/.test(document.querySelector('#free-space-list li[data-session-id="closed-0"] .free-space-amount')?.textContent ?? ''));
+        assert.match(await page.locator('#free-space-list li[data-session-id="closed-1"] .free-space-amount').textContent() ?? '', /^Libera 1 registro/);
+        assert.equal(await page.locator('#free-space-list li').first().getAttribute('data-session-id'), 'closed-0', 'the biggest first');
+        const calls = await page.evaluate(() => (window as any).workbench.calls as string[]);
+        assert.equal(calls.filter(op => op === 'history_usage').length, 1);
+        // The window's own cursor may read a page while the dialog is open; counting 600 rows would need three more.
+        assert.ok(calls.filter(op => op === 'events').length - before <= 1, 'no paging of the stored history');
+        assert.deepEqual(errors, []);
+      });
+
       await t.test('Configuración and Uso y recursos show the level and open «Liberar espacio…»', async () => {
         const { page, errors } = await open({ open: 1, closed: 1, retention: at(500, { outputEncodedBytes: 22.6 * MiB }) });
         await page.locator('#open-settings').click();

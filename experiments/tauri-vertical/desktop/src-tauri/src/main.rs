@@ -110,6 +110,7 @@ fn bridge_fields(op: &str) -> Option<&'static [&'static str]> {
         "stop" => &["id","generation"], "interrupt" => &["id"], "events" => &["after","limit"],
         "terminal_live" => &["id","after","limit"],
         "session_events" => &["id","after","limit"],
+        "history_usage" => &[],
         "mark_seen" => &["items"],
         _ => return None,
     })
@@ -762,7 +763,7 @@ mod rpc_contract_tests {
     #[test]
     fn bridge_never_accepts_a_key_the_runner_rejects() {
         let ops = ["status","telemetry","refresh_quotas","get_settings","set_settings","rename_session","native_binding","resume_native","purge_history","compact_history",
-            "start_codex","codex_state","codex_request","codex_resume","codex_turn","codex_command","codex_interrupt","codex_permission","start","input","resize","stop","interrupt","events","session_events","terminal_live","mark_seen"];
+            "start_codex","codex_state","codex_request","codex_resume","codex_turn","codex_command","codex_interrupt","codex_permission","start","input","resize","stop","interrupt","events","session_events","history_usage","terminal_live","mark_seen"];
         for op in ops {
             let runner = rpc_contract::allowed_args(op).unwrap_or_else(|| panic!("runner does not know {op}"));
             for key in bridge_fields(op).unwrap() { assert!(runner.contains(key), "bridge lets {op}.{key} through, the runner rejects it"); }

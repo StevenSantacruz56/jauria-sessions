@@ -512,6 +512,7 @@ impl Runner {
             result["pulsoSummaryVersion"]=json!(1);
             result["pulsoBoardCardsVersion"]=json!(1);
             result["sessionEventsVersion"]=json!(1);
+            result["historyUsageVersion"]=json!(1);
             // In-memory counter published after each Pulso COMMIT; no SQLite here,
             // so it stays current even when the session store uses the cache.
             if let Some(pulso)=self.pulso.as_ref().filter(|p|p.available()) {
@@ -531,6 +532,7 @@ impl Runner {
             let limit = args.get("limit").map(|v| v.as_u64().context("invalid limit")).transpose()?.unwrap_or(128);
             return self.db.lock().unwrap().events(after, limit.min(256) as usize);
         }
+        if op == "history_usage" { return self.db.lock().unwrap().history_usage(); }
         if op == "session_events" {
             let id=args["id"].as_str().context("id required")?;validate_id(id)?;
             let after=args.get("after").map(|v|v.as_u64().filter(|n|*n<=i64::MAX as u64).context("invalid cursor")).transpose()?.unwrap_or(0) as i64;

@@ -48,7 +48,7 @@ import { readTerminalFont, saveTerminalFont, terminalFontSize } from './terminal
 import { category, categoryLabel, continuation, interruptionDetail, isClosed, isLiveStatus, orderRecent, readDismissed, saveDismissed, withDismissed, readSeenIncidents, saveSeenIncidents, type DismissedSessions } from './session-lifecycle';
 
 type Session = { agent?: unknown; programState?:ProgramState|null; programFinishedUnseen?:boolean; terminalStream?: TerminalStream; detail?: {terminalStream?: TerminalStream; [key:string]:unknown}; transport?:string; codex?:{generation:number;status:string;nativeThreadId:string|null}; id: string; title: string; kind: string; cwd: string | null; workspace?: string | null; status: string; pid?: number; rows: number; cols: number };
-type RunnerStatus = { agentAttentionVersion?: number; agentAttention?: object; settings?: AppSettings; settingsVersion?: number; pulsoVersion?:number; pulsoBoardVersion?:number; pulsoAvailable?:boolean; pulsoRevision?: number; pulsoRevisionVersion?: number; pulsoSummaryVersion?: number; pulsoBoardCardsVersion?: number; nativeResumeVersion?:number; sessionRenameVersion?: number; terminalStreamVersion?: number; sessionEventsVersion?: number; nativePermissionsVersion?: number; runnerVersion?: string; claudeNativeConfigVersion?: number; normalTerminalVersion?: number; pid: number; generation: string; statusVersion?:number; sessions: Session[]; lastSeq: number; retention?: HistoryRetention };
+type RunnerStatus = { agentAttentionVersion?: number; agentAttention?: object; settings?: AppSettings; settingsVersion?: number; pulsoVersion?:number; pulsoBoardVersion?:number; pulsoAvailable?:boolean; pulsoRevision?: number; pulsoRevisionVersion?: number; pulsoSummaryVersion?: number; pulsoBoardCardsVersion?: number; nativeResumeVersion?:number; sessionRenameVersion?: number; terminalStreamVersion?: number; sessionEventsVersion?: number; historyUsageVersion?: number; nativePermissionsVersion?: number; runnerVersion?: string; claudeNativeConfigVersion?: number; normalTerminalVersion?: number; pid: number; generation: string; statusVersion?:number; sessions: Session[]; lastSeq: number; retention?: HistoryRetention };
 type Event = { seq: number; sessionId: string; kind: string; data: string };
 type View = { rebuilding?: boolean; gapDismissed?: number; catchup?: boolean; catchupThrough?: number; archivedOnly?: boolean; stream?: TerminalStreamCursor; streamReplay?: boolean; liveReplayThrough?: number; liveReady?: boolean; session: Session; term: Terminal; fit: FitAddon; host: HTMLDivElement; sentSize: string; lastAttemptSize: string; resizeBusy: boolean; resizeAgain: boolean; input: OrderedInput; disposal: () => void; chat?:ReturnType<typeof mountCodexConversation> };
 type Pane = { root: HTMLElement; host: HTMLElement; trigger: HTMLButtonElement; picker: SessionPicker; id: string | null };
@@ -1429,7 +1429,7 @@ async function rebuildView(view: View) {
   const applyGate = gate.then(() => ({ more: false, changed: true }));
   view.rebuilding = true; refresh();
   try {
-    const archive = await readArchivedFrames(request, id, generation, renderedSeq, view.session.transport, stale);
+    const archive = await readArchivedFrames(request, id, generation, renderedSeq, view.session.transport, stale, runner?.sessionEventsVersion === 1);
     if (stale()) return;
     rebuilds.set(id, gate);
     const applying = nativeApplying.get(id);
@@ -2723,6 +2723,7 @@ function historyAction(op: 'purge_history' | 'compact_history', id: string): Pro
 freeSpace = mountFreeSpace({
   request, isConnected: () => connected && !connecting, busy: () => busyAction,
   generation: () => runner?.generation ?? null, lastSeq: () => runner?.lastSeq ?? 0,
+  usageByRunner: () => runner?.historyUsageVersion === 1,
   retention: () => runner?.retention,
   sessions: () => orderRecent((runner?.sessions ?? []).filter(s => isClosed(s.status))).map(s => ({ id: s.id, title: s.title, kind: s.kind, status: s.status })),
   statusLabel,

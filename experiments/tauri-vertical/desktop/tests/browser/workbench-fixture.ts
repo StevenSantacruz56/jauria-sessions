@@ -33,6 +33,8 @@ export type WorkbenchOptions = {
   retention?: any;
   /** `confirm_history` acts as if macOS confirmed it: the session's output/provider events become one `purged` marker. */
   purgeConfirms?: boolean;
+  /** Runner 1.4.1: announces `historyUsageVersion` and answers `history_usage`. */
+  historyUsage?: boolean;
 };
 
 export async function installWorkbench(page: Page, options: WorkbenchOptions = {}) {
@@ -54,7 +56,7 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
     const status = () => structuredClone({ pid: 77, generation: 'workbench', ...(options.runnerVersion === null ? {} : { runnerVersion: options.runnerVersion ?? '1.4.0' }),
       pulsoVersion: 1, pulsoBoardVersion: 1, pulsoAvailable: true, pulsoSummaryVersion: 1, pulsoRevisionVersion: 1, pulsoRevision: 1,
       normalTerminalVersion: 1, sessionRenameVersion: 1, ...(options.nativeResume ? { nativeResumeVersion: 1, pulsoBoardCardsVersion: 1 } : {}), telemetryVersion: 1, codexVersion: 1, terminalSessionVersion: 1, claudeNativeConfigVersion: 1, terminalStreamVersion: undefined, nativePermissionsVersion: 1,
-      ...(options.settingsVersion === null ? {} : { settingsVersion: options.settingsVersion ?? 2, settings }), ...(retention ? { retention } : {}), sessions, lastSeq: events.length });
+      ...(options.settingsVersion === null ? {} : { settingsVersion: options.settingsVersion ?? 2, settings }), ...(retention ? { retention } : {}), ...(options.historyUsage ? { historyUsageVersion: 1 } : {}), sessions, lastSeq: events.length });
     let retention: any = options.retention;
     let failNextStart: string | false = false; let stopMode: 'stopped' | 'needs_attention' | 'hang' | 'reject' = 'stopped';
     let telemetry: any = options.telemetry ?? {};
@@ -111,6 +113,11 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
         if (a.op === 'status') return { ok: true, result: status() };
         if (a.op === 'telemetry') return { ok: true, result: structuredClone(typeof telemetry === 'function' ? telemetry() : telemetry) };
         if (a.op === 'refresh_quotas') return { ok: true, result: { refreshing: true } };
+        if (a.op === 'history_usage' && options.historyUsage) {
+          const by = new Map<string, { id: string; rows: number; bytes: number }>();
+          for (const e of events) if (e.kind === 'output' || e.kind === 'provider') { const u = by.get(e.sessionId) ?? { id: e.sessionId, rows: 0, bytes: 0 }; u.rows++; u.bytes += e.data.length; by.set(e.sessionId, u); }
+          return { ok: true, result: { sessions: [...by.values()] } };
+        }
         if (a.op === 'events') return { ok: true, result: { events: events.filter(e => e.seq > a.args.after).slice(0, a.args.limit ?? 64), lastSeq: events.length, hasMore: false } };
         if (a.op === 'get_settings') return { ok: true, result: structuredClone(settings) };
         if (a.op === 'set_settings') { native.push(['set_settings', structuredClone(a.args)]); settings = { ...settings, ...a.args }; return { ok: true, result: structuredClone(settings) }; }

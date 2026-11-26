@@ -10,6 +10,7 @@
     {"op": "start", "args": {"id": "shell-1", "kind": "shell", "title": "Shell 1", "rows": 24, "cols": 80}, "from": "main.ts start (fixture shell)", "smoke": true},
     {"op": "terminal_live", "args": {"id": "session-1", "after": 0, "limit": 64}, "from": "main.ts readLive"},
     {"op": "session_events", "args": {"id": "session-1", "after": 0, "limit": 128}, "from": "main.ts loadSessionHistory (sessionEventsVersion 1)"},
+    {"op": "history_usage", "args": {}, "from": "free-space.ts (historyUsageVersion 1)"},
     {"op": "input", "args": {"id": "session-1", "data": "ls\r"}, "from": "main.ts input"},
     {"op": "interrupt", "args": {"id": "session-1"}, "from": "main.ts pane action"},
     {"op": "stop", "args": {"id": "session-1"}, "from": "main.ts stop (PTY)"},

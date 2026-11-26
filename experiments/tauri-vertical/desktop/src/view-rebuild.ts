@@ -1,6 +1,7 @@
 /**
  * «Reconstruir vista» (1.4.1): the frames of one native terminal generation as
- * the runner archived them, read with `events` (read-only). The caller resets
+ * the runner archived them, read-only: with `session_events` when the runner has
+ * it, else by filtering `events`. The caller resets
  * the pane's xterm and feeds them through a fresh TerminalStreamCursor, then the
  * live ring; a missing frame there means the result is partial. Nothing here
  * writes to the PTY or asks the provider for anything.
@@ -38,12 +39,12 @@ export function collectArchivedFrames(into: ArchivedFrames, event: Event, id: st
 }
 
 /** Every archived frame of the session's generation up to `through` (the window's event cursor). */
-export async function readArchivedFrames(request: Request, id: string, generation: string, through: number, transport?: string, stale = () => false): Promise<ArchivedFrames> {
+export async function readArchivedFrames(request: Request, id: string, generation: string, through: number, transport?: string, stale = () => false, perSession = false): Promise<ArchivedFrames> {
   const result: ArchivedFrames = { frames: [], purged: false, trimmed: false };
   const sizes = { chars: 0 };
   let after = 0;
   while (after < through) {
-    const page = await request<{ events: Event[] }>('events', { after, limit: PAGE });
+    const page = await request<{ events: Event[] }>(perSession ? 'session_events' : 'events', perSession ? { id, after, limit: PAGE } : { after, limit: PAGE });
     if (stale()) throw new Error('La conexión cambió durante la reconstrucción.');
     if (!page.events.length) break;
     for (const event of page.events) {

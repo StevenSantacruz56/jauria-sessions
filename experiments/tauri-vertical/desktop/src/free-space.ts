@@ -4,8 +4,9 @@
  * the existing `purge_history` flow and its native confirmation; nothing is
  * deleted in bulk or on its own, and live or unconfirmed sessions never appear.
  *
- * The runner does not report per-session usage, so the dialog counts it from the
- * stored events (`events`, read-only, 256 per page) while it is open. The count is
+ * A runner that announces `historyUsageVersion` reports per-session usage in one
+ * read (`history_usage`). An older one does not, so the dialog counts it from the
+ * stored events (`events`, read-only, 256 per page) while it is open; that count is
  * kept for the window and continued from where it stopped the next time.
  */
 import { historyFillLine, historyMeaning, orderFreeSpace, tallyEvents, usageLabel, type FreeSpaceCandidate, type HistoryRetention, type SessionUsage } from './history-space';
@@ -19,6 +20,8 @@ type Options = {
   /** Runner generation: a new one restarts the count. */
   generation: () => string | null;
   lastSeq: () => number;
+  /** The runner answers `history_usage` (historyUsageVersion 1). */
+  usageByRunner?: () => boolean;
   retention: () => HistoryRetention | undefined;
   /** Ended sessions only (never live or unconfirmed), most recent first. */
   sessions: () => { id: string; title: string; kind: string; status: string }[];
@@ -102,6 +105,16 @@ export function mountFreeSpace(options: Options) {
     if (countedThrough >= scanTarget || !options.isConnected()) { render(); return; }
     scanning = true; scanError = ''; render();
     try {
+      if (options.usageByRunner?.()) {
+        const target = scanTarget;
+        const report = await options.request<{ sessions: { id: string; rows: number; bytes: number }[] }>('history_usage', {});
+        if (options.generation() === generation) {
+          usage.clear();
+          for (const s of report.sessions) if (typeof s.id === 'string' && Number.isFinite(s.rows) && Number.isFinite(s.bytes)) usage.set(s.id, { rows: s.rows, bytes: s.bytes });
+          countedThrough = target;
+        }
+        return;
+      }
       while (isOpen() && options.isConnected() && options.generation() === generation && countedThrough < scanTarget) {
         const page = await options.request<{ events: Event[]; hasMore: boolean }>('events', { after: countedThrough, limit: PAGE });
         if (options.generation() !== generation) break;
