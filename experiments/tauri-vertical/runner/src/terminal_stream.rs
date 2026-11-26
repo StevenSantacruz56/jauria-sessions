@@ -17,7 +17,13 @@ use std::{
 const WIRE: usize = 256 * 1024 - 64;
 pub const CHUNK: usize = 12 * 1024;
 const BATCH: usize = 64 * 1024;
-const LATENCY: Duration = Duration::from_millis(250);
+// Live output never waits for this; it bounds only how much unarchived output a
+// crash can lose. At 1 s a TUI animation costs at most one row per second.
+const LATENCY: Duration = Duration::from_secs(1);
+/// Archived rows per session, beside the 32 MiB byte quota. The shared budget
+/// is 195,904 output rows; this keeps any one session to about a fifth of it
+/// (about 11 h of continuous small output at one row per second).
+pub const SESSION_ARCHIVE_ROWS: usize = 40_000;
 const RETRY: Duration = Duration::from_secs(2);
 const RELEASE_REASON: &str = "explicit operator acknowledgement; no process was signaled; history retained";
 const DRAIN: Duration = Duration::from_millis(500);
@@ -43,6 +49,8 @@ struct Config {
     session_pending_bytes: usize,
     session_pending_frames: usize,
     archive_bytes: usize,
+    archive_rows: usize,
+    archive_latency: Duration,
     metadata_limit: usize,
     session_limit: usize,
 }
@@ -54,7 +62,8 @@ impl Default for Config {
             // This queue budget is independent of the unchanged 4/8 MiB rings.
             pending_bytes: 16*1024*1024, pending_frames: 8192,
             session_pending_bytes: 8*1024*1024, session_pending_frames: 4096,
-            archive_bytes: 32*1024*1024, metadata_limit: METADATA, session_limit: 4096 }
+            archive_bytes: 32*1024*1024, archive_rows: SESSION_ARCHIVE_ROWS,
+            archive_latency: LATENCY, metadata_limit: METADATA, session_limit: 4096 }
     }
 }
 
@@ -79,6 +88,7 @@ struct Session {
     last: u64,
     durable: u64,
     archived_bytes: usize,
+    archived_rows: usize,
     missing: Option<u64>, // One conservative range [missing, last], never a range list.
     reason: Option<&'static str>,
     finished: bool,
@@ -170,7 +180,7 @@ impl TerminalStreams {
         m.sessions.insert(id.clone(), Session { row, metadata_bytes: bytes,
             ring: VecDeque::new(), ring_bytes: 0, pending: VecDeque::new(),
             pending_bytes: 0, pending_frames: 0, pending_raw: 0, since: None,
-            barrier: false, last: 0, durable: 0, archived_bytes: 0,
+            barrier: false, last: 0, durable: 0, archived_bytes: 0, archived_rows: 0,
             missing: None, reason: None, finished: false, complete: false,
             marker_dirty: true, revision: 0, saved_revision: None,
             marker_inflight: false, purging: false, created });
@@ -509,7 +519,7 @@ fn work(shared: &Shared, m: &mut Memory) -> Work {
         let s = m.sessions.get_mut(&id).unwrap();
         if s.purging || s.marker_inflight { continue; }
         if !s.pending.is_empty() && (s.barrier || s.pending_raw >= BATCH ||
-            s.since.is_some_and(|t| t.elapsed() >= LATENCY) || m.stop.is_some()) {
+            s.since.is_some_and(|t| t.elapsed() >= shared.config.archive_latency) || m.stop.is_some()) {
             let mut frames = Vec::new();
             let mut raw = 0;
             let mut encoded = 0;
@@ -554,8 +564,8 @@ fn writer(weak: Weak<Shared>, mut store: Store) {
                     ((s.marker_dirty && s.pending.is_empty()) || s.barrier || s.pending_raw >= BATCH));
                 if !immediate {
                     let wait = m.sessions.values().filter(|s| !s.purging && !s.marker_inflight).filter_map(|s| s.since)
-                        .map(|since| LATENCY.saturating_sub(since.elapsed()))
-                        .min().unwrap_or(LATENCY);
+                        .map(|since| shared.config.archive_latency.saturating_sub(since.elapsed()))
+                        .min().unwrap_or(shared.config.archive_latency);
                     let _ = shared.wake.wait_timeout(m, wait);
                 }
             }
@@ -569,7 +579,9 @@ fn writer(weak: Weak<Shared>, mut store: Store) {
 fn archive(shared: &Shared, store: &mut Store, batch: Batch) {
     let local_limit = {
         let m = shared.lock();
-        m.sessions[&batch.id].archived_bytes + batch.encoded > shared.config.archive_bytes
+        let s = &m.sessions[&batch.id];
+        s.archived_bytes + batch.encoded > shared.config.archive_bytes ||
+            s.archived_rows >= shared.config.archive_rows
     };
     let result = if local_limit { None } else { Some(retry_busy(shared, || store.provider_event(&batch.id, &batch.payload))) };
     let mut m = shared.lock();
@@ -584,6 +596,7 @@ fn archive(shared: &Shared, store: &mut Store, batch: Batch) {
         None => Some(("session_quota", false)),
         Some(Ok(())) => {
             s.archived_bytes += batch.encoded;
+            s.archived_rows += 1;
             // A producer may have overflowed the remaining queue during I/O.
             s.durable = last.min(s.missing.map_or(last, |first| first.saturating_sub(1)));
             s.marker_dirty |= s.finished || s.missing.is_some();
@@ -1355,6 +1368,110 @@ mod tests {
         assert!(t.session("bytes0").is_none());
         assert!(t.session("bytes29").is_some());
         assert!(store.session("bytes0").unwrap().is_some());
+    }
+
+    fn provider_rows(store: &Store, id: &str) -> usize {
+        store.0.query_row("SELECT count(*) FROM events WHERE kind='provider' AND session_id=?", [id], |r| r.get::<_,i64>(0)).unwrap() as usize
+    }
+    fn state_rows(store: &Store, id: &str) -> usize {
+        store.0.query_row("SELECT count(*) FROM events WHERE kind='state' AND session_id=?", [id], |r| r.get::<_,i64>(0)).unwrap() as usize
+    }
+
+    #[test]
+    fn row_quota_limits_only_the_flooding_session_and_keeps_its_lifecycle() {
+        let t = manual(Config { archive_rows: 8, ..Config::default() });
+        let mut store = db(&["a","b"]);
+        t.register(row("a")).unwrap();
+        t.register(row("b")).unwrap();
+        drain(&t, &mut store);
+        for n in 0..40 {
+            t.output("a", b"\r|");
+            if n % 20 == 0 { t.output("b", b"other session"); }
+            drain(&t, &mut store);
+        }
+        let a = t.session("a").unwrap();
+        assert_eq!(a["status"], "running");
+        assert_eq!(a["history"]["state"], "limited");
+        assert_eq!(a["history"]["reason"], "session_quota");
+        assert_eq!(a["history"]["fromFrame"], 9);
+        assert_eq!(a["history"]["durableFrame"], 8);
+        assert_eq!(provider_rows(&store, "a"), 8);
+        assert!(t.shared.lock().global_failure.is_none());
+        assert_eq!(t.session("b").unwrap()["history"]["state"], "recording");
+        assert_eq!(t.session("b").unwrap()["history"]["durableFrame"], t.session("b").unwrap()["history"]["lastFrame"]);
+
+        // The limited session still publishes live output and geometry.
+        let last = a["terminalStream"]["lastFrame"].as_u64().unwrap();
+        t.resize("a", 30, 100);
+        t.output("a", b"after the limit");
+        let page = t.live("a", last, 64).unwrap();
+        let kinds: Vec<_> = page["frames"].as_array().unwrap().iter().map(|f| f["kind"].clone()).collect();
+        assert_eq!(kinds, [json!("resize"), json!("output")]);
+        assert_eq!(page["history"]["reason"], "session_quota");
+
+        // Lifecycle checkpoints are not output rows and still reach the profile.
+        let states_a = state_rows(&store, "a");
+        t.output("b", b"still archived after a hit its limit");
+        t.finish("a", "exited", json!({"exitCode":0}));
+        t.finish("b", "exited", json!({"exitCode":0}));
+        drain(&t, &mut store);
+        assert_eq!(state_rows(&store, "a"), states_a + 1);
+        assert_eq!(provider_rows(&store, "a"), 8);
+        let saved = store.session("a").unwrap().unwrap();
+        assert_eq!(saved["status"], "exited");
+        assert_eq!(saved["rows"], 30);
+        assert_eq!(saved["cols"], 100);
+        assert_eq!(saved["detail"]["terminalStream"]["history"]["reason"], "session_quota");
+        assert_eq!(t.session("a").unwrap()["history"]["state"], "incomplete");
+        assert_eq!(t.session("b").unwrap()["history"]["state"], "complete");
+        assert_eq!(store.session("b").unwrap().unwrap()["detail"]["terminalStream"]["history"]["state"], "complete");
+        check_bounds(&t);
+    }
+
+    /// Drives the production batching on a simulated millisecond clock: the
+    /// writer is consulted every millisecond, as if it woke exactly on time.
+    fn simulated_rows_per_minute(latency: Duration, mut gap_ms: impl FnMut() -> u64) -> usize {
+        let t = manual(Config { archive_latency: latency, ..Config::default() });
+        let mut store = db(&["a"]);
+        t.register(row("a")).unwrap();
+        drain(&t, &mut store);
+        let before = provider_rows(&store, "a");
+        let (mut next, mut since) = (0u64, 0u64);
+        for now in 0..60_000u64 {
+            if now == next {
+                if t.shared.lock().sessions["a"].pending.is_empty() { since = now; }
+                t.output("a", &[b'x'; 60]);
+                next = now + gap_ms();
+            }
+            loop {
+                let mut m = t.shared.lock();
+                let s = m.sessions.get_mut("a").unwrap();
+                if s.pending.is_empty() { break; }
+                s.since = Some(Instant::now() - Duration::from_millis(now - since));
+                match work(&t.shared, &mut m) {
+                    Work::Batch(batch) => { drop(m); archive(&t.shared, &mut store, batch); }
+                    Work::Marker(task) => { drop(m); marker(&t.shared, &mut store, task); }
+                    Work::Wait | Work::Stop => break,
+                }
+            }
+        }
+        assert_eq!(t.session("a").unwrap()["history"]["state"], "recording");
+        provider_rows(&store, "a") - before
+    }
+
+    #[test]
+    fn small_intermittent_output_rows_per_minute() {
+        let jitter = || { let mut x = 0x2545_f491_u64; move || { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); 10 + (x >> 33) % 41 } };
+        let old = simulated_rows_per_minute(Duration::from_millis(250), jitter());
+        let new = simulated_rows_per_minute(LATENCY, jitter());
+        let old_fast = simulated_rows_per_minute(Duration::from_millis(250), || 10);
+        let new_fast = simulated_rows_per_minute(LATENCY, || 10);
+        eprintln!("rows/min 60 B every 10-50 ms: 250 ms -> {old}, {LATENCY:?} -> {new}");
+        eprintln!("rows/min 60 B every 10 ms: 250 ms -> {old_fast}, {LATENCY:?} -> {new_fast}");
+        assert!((215..=235).contains(&old), "{old}");
+        assert!((55..=61).contains(&new), "{new}");
+        assert!((225..=240).contains(&old_fast), "{old_fast}");
+        assert!(new_fast <= 120, "{new_fast}");
     }
 
 }

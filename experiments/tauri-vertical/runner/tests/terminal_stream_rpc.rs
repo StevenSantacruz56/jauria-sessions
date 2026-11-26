@@ -195,7 +195,7 @@ impl Live {
         }
     }
     /// Awaits the archive writer persisting everything seen so far (it batches
-    /// 64KiB/250ms, so a flush is never assumed to be immediate).
+    /// 64KiB/1s, so a flush is never assumed to be immediate).
     fn await_durable(&mut self, app: &Instance) {
         let target = self.poll(app)["lastFrame"].as_i64().unwrap();
         self.wait_page(app, "durable archive", |p| {
@@ -346,7 +346,7 @@ fn temporary_sqlite_write_lock_preserves_recording_and_fast_owned_controls() {
     let lock=app.db();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     // A geometry barrier makes the archive writer encounter the held lock now,
-    // rather than after the ordinary 250 ms archival batching interval.
+    // rather than after the ordinary 1 s archival batching interval.
     app.rpc("resize",json!({"id":"busy-a","rows":35,"cols":111}));
     thread::sleep(Duration::from_millis(120));
     let begin=Instant::now();
