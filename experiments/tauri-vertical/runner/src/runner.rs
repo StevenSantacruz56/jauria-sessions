@@ -511,6 +511,7 @@ impl Runner {
             // *Version values with === 1, so none of them may ever be raised.
             result["pulsoSummaryVersion"]=json!(1);
             result["pulsoBoardCardsVersion"]=json!(1);
+            result["sessionEventsVersion"]=json!(1);
             // In-memory counter published after each Pulso COMMIT; no SQLite here,
             // so it stays current even when the session store uses the cache.
             if let Some(pulso)=self.pulso.as_ref().filter(|p|p.available()) {
@@ -529,6 +530,13 @@ impl Runner {
             let after = args.get("after").map(|v| v.as_i64().context("invalid cursor")).transpose()?.unwrap_or(0);
             let limit = args.get("limit").map(|v| v.as_u64().context("invalid limit")).transpose()?.unwrap_or(128);
             return self.db.lock().unwrap().events(after, limit.min(256) as usize);
+        }
+        if op == "session_events" {
+            let id=args["id"].as_str().context("id required")?;validate_id(id)?;
+            let after=args.get("after").map(|v|v.as_u64().filter(|n|*n<=i64::MAX as u64).context("invalid cursor")).transpose()?.unwrap_or(0) as i64;
+            let limit=args.get("limit").map(|v|v.as_u64().context("invalid limit")).transpose()?.unwrap_or(64);
+            ensure!((1..=256).contains(&limit),"invalid limit");
+            return self.db.lock().unwrap().session_events(id,after,limit as usize);
         }
         if op=="resume_native" {
             let _workspace=self.workspace_mutations.try_lock().map_err(|_|anyhow::anyhow!("Hay otra apertura de sesión en curso; consulta su estado antes de reintentar"))?;

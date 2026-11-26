@@ -34,6 +34,7 @@ pub fn allowed_args(op: &str) -> Option<&'static [&'static str]> {
         "purge_history" | "compact_history" => &["id", "confirmed"],
         "release" => &["id", "confirmed", "generation"],
         "events" => &["after", "limit"],
+        "session_events" => &["id", "after", "limit"],
         "terminal_live" => &["id", "after", "limit"],
         "mark_seen" => &["items"],
         _ => return None,

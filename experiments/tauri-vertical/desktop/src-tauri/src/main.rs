@@ -109,6 +109,7 @@ fn bridge_fields(op: &str) -> Option<&'static [&'static str]> {
         "input" => &["id","data"], "resize" => &["id","rows","cols"],
         "stop" => &["id","generation"], "interrupt" => &["id"], "events" => &["after","limit"],
         "terminal_live" => &["id","after","limit"],
+        "session_events" => &["id","after","limit"],
         "mark_seen" => &["items"],
         _ => return None,
     })
@@ -157,6 +158,7 @@ fn validate(op: &str, args: &Value) -> Result<()> {
     if op=="codex_permission" && !matches!(args["decision"].as_str(),Some("accept"|"deny")){return Err("Decisión inválida".into());}
     if op == "input" && args["data"].as_str().is_none_or(|s| s.len() > 16 * 1024) { return Err("Entrada inválida o mayor de 16 KiB".into()); }
     if op == "events" && (args["after"].as_u64().is_none() || args["limit"].as_u64().is_none_or(|n| !(1..=1000).contains(&n))) { return Err("Cursor o límite inválido".into()); }
+    if op == "session_events" && (args["after"].as_u64().is_none_or(|n| n > i64::MAX as u64) || args["limit"].as_u64().is_none_or(|n| !(1..=256).contains(&n))) { return Err("Cursor o límite de historial inválido".into()); }
     if op == "terminal_live" && (args["after"].as_u64().is_none() || args["limit"].as_u64().is_none_or(|n| !(1..=64).contains(&n))) { return Err("Cursor o límite de terminal inválido".into()); }
     if op == "mark_seen" {
         // Seen state only: 1..64 items of exactly {id, epoch:u64>0, through:u64}.
@@ -668,6 +670,11 @@ mod tests {
         for args in [json!({"id":"native","after":-1,"limit":64}),json!({"id":"native","after":0,"limit":65}),json!({"id":"native","after":0,"limit":0}),json!({"id":"native","after":0,"limit":64,"path":"/tmp"})] {
             assert!(validate("terminal_live",&args).is_err());
         }
+        assert!(validate("session_events",&json!({"id":"native","after":0,"limit":256})).is_ok());
+        for args in [json!({"id":"native","after":-1,"limit":64}),json!({"id":"native","after":0,"limit":257}),json!({"id":"native","after":0,"limit":0}),json!({"id":"native","limit":64}),
+            json!({"id":"native","after":0}),json!({"after":0,"limit":64}),json!({"id":"../x","after":0,"limit":64}),json!({"id":"native","after":0,"limit":64,"kind":"output"})] {
+            assert!(validate("session_events",&args).is_err(),"{args}");
+        }
     }
 
     #[test]
@@ -755,7 +762,7 @@ mod rpc_contract_tests {
     #[test]
     fn bridge_never_accepts_a_key_the_runner_rejects() {
         let ops = ["status","telemetry","refresh_quotas","get_settings","set_settings","rename_session","native_binding","resume_native","purge_history","compact_history",
-            "start_codex","codex_state","codex_request","codex_resume","codex_turn","codex_command","codex_interrupt","codex_permission","start","input","resize","stop","interrupt","events","terminal_live","mark_seen"];
+            "start_codex","codex_state","codex_request","codex_resume","codex_turn","codex_command","codex_interrupt","codex_permission","start","input","resize","stop","interrupt","events","session_events","terminal_live","mark_seen"];
         for op in ops {
             let runner = rpc_contract::allowed_args(op).unwrap_or_else(|| panic!("runner does not know {op}"));
             for key in bridge_fields(op).unwrap() { assert!(runner.contains(key), "bridge lets {op}.{key} through, the runner rejects it"); }
