@@ -8,6 +8,14 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 - **La CPU se muestra como porcentaje de todo el equipo**, no con 100 % por núcleo: en un Mac de 10 núcleos, lo que antes se leía «CPU 125 %» ahora es «12,5 %». La barra de estado añade cuánto de ese total es de las sesiones, por ejemplo «Jauría · CPU 12,5 % (sesiones 11,8 %) · RAM 3,2 GiB», y el diálogo dice la escala en una línea bajo la tabla. Una cifra pequeña que no es cero se muestra «< 0,1 %». El muestreo del runner y de la ventana publica el número de núcleos (`cpuCount`); si ninguno lo informa, se conserva la escala anterior.
 
+### Historial local
+
+- **Nivel de llenado visible** en Configuración → Acerca de y diagnóstico y en **Uso y recursos**: «Historial local: 96 % lleno (188.900 de 195.904 registros · 21,6 MiB de 128 MiB)», tomando el mayor de los dos porcentajes, con una frase que explica qué es. «Registros» es la palabra para las filas en toda la interfaz. Con un runner 1.3.x se muestra solo lo que su `status.retention` trae.
+- **Avisos antes y al llenarse**, una vez por umbral y con histéresis: al 80 %, al 95 % y cuando el runner ya rechaza salida («El historial local está lleno. Tus sesiones siguen funcionando, pero su salida nueva no se guarda y puede perderse de la vista.»). También al abrir la app con el historial ya en un umbral. Usan la notificación flotante de siempre (el de 80/95 % queda hasta cerrarlo); no cuentan en la campana ni en «te necesita».
+- **Liberar espacio…** (desde el aviso, Configuración y Uso y recursos): lista las sesiones terminadas ordenadas por lo que liberan (nombre, herramienta, registros y tamaño) con un «Borrar salida…» por fila que usa `purge_history` y su confirmación nativa. Nunca lista sesiones abiertas ni «Sin confirmar», no borra en bloque ni por su cuenta. El runner no informa el uso por sesión: la ventana lo cuenta leyendo los eventos guardados mientras el diálogo está abierto.
+- **El aviso de vista desincronizada deja de volver al cerrarlo** (vuelve solo para un tramo perdido nuevo); la cabecera del panel conserva «Historial incompleto». Si el historial está lleno lo dice y ofrece «Liberar espacio…».
+- **Reconstruir vista** (en ese aviso y en el menú «…» del panel de una sesión de terminal): reinicia el terminal del panel y vuelve a pintar la salida guardada de esa sesión y la que aún está en memoria, sin reabrir nada ni escribir en la sesión. Si falta un tramo lo marca en el terminal y avisa de que la vista es parcial; el estado de un programa a pantalla completa que dependía de lo perdido no se puede reconstruir.
+
 ## [1.4.0] - 2026-11-25
 
 Rediseño de la ventana, paleta de comandos, Pulso conectado con las sesiones y estado de los agentes guardado en el runner. Se retiran Repositorios y tareas Git. Capturas, compatibilidad y verificación en [las notas de 1.4.0](docs/RELEASE_1.4.0.md).
