@@ -11,8 +11,11 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { mountCodexConversation } from './codex-conversation';
 import './codex-conversation.css';
 import { validateSequence } from './events';
-import { TerminalStreamCursor, isLocalHistoryLimit, historyUsage, deferTerminalGap, terminalFramesPayload, terminalGapNotice, historyLabel, historyReasonLabel, type TerminalStream, type TerminalFrame, type TerminalGap, type TerminalHistory } from './terminal-stream';
-import { mountTelemetry, formatTelemetryBytes } from './telemetry';
+import { TerminalStreamCursor, isLocalHistoryLimit, deferTerminalGap, terminalFramesPayload, terminalGapNotice, terminalGapLabel, historyLabel, historyReasonLabel, type TerminalStream, type TerminalFrame, type TerminalGap, type TerminalHistory } from './terminal-stream';
+import { mountTelemetry } from './telemetry';
+import { HistorySpaceAlerts, historyAlertText, historyFill, historyFillLine, historyMeaning, type HistoryRetention } from './history-space';
+import { mountFreeSpace } from './free-space';
+import { readArchivedFrames } from './view-rebuild';
 import './telemetry.css';
 import { invoke } from '@tauri-apps/api/core';
 import { Terminal } from '@xterm/xterm';
@@ -45,9 +48,9 @@ import { readTerminalFont, saveTerminalFont, terminalFontSize } from './terminal
 import { category, categoryLabel, continuation, interruptionDetail, isClosed, isLiveStatus, orderRecent, readDismissed, saveDismissed, withDismissed, readSeenIncidents, saveSeenIncidents, type DismissedSessions } from './session-lifecycle';
 
 type Session = { agent?: unknown; programState?:ProgramState|null; programFinishedUnseen?:boolean; terminalStream?: TerminalStream; detail?: {terminalStream?: TerminalStream; [key:string]:unknown}; transport?:string; codex?:{generation:number;status:string;nativeThreadId:string|null}; id: string; title: string; kind: string; cwd: string | null; workspace?: string | null; status: string; pid?: number; rows: number; cols: number };
-type RunnerStatus = { agentAttentionVersion?: number; agentAttention?: object; settings?: AppSettings; settingsVersion?: number; pulsoVersion?:number; pulsoBoardVersion?:number; pulsoAvailable?:boolean; pulsoRevision?: number; pulsoRevisionVersion?: number; pulsoSummaryVersion?: number; pulsoBoardCardsVersion?: number; nativeResumeVersion?:number; sessionRenameVersion?: number; terminalStreamVersion?: number; sessionEventsVersion?: number; nativePermissionsVersion?: number; runnerVersion?: string; claudeNativeConfigVersion?: number; normalTerminalVersion?: number; pid: number; generation: string; statusVersion?:number; sessions: Session[]; lastSeq: number; retention?:{outputEncodedBytes:number;eventRows:number;outputRowLimit?:number;maxOutputEncodedBytes:number;atCapacity:boolean} };
+type RunnerStatus = { agentAttentionVersion?: number; agentAttention?: object; settings?: AppSettings; settingsVersion?: number; pulsoVersion?:number; pulsoBoardVersion?:number; pulsoAvailable?:boolean; pulsoRevision?: number; pulsoRevisionVersion?: number; pulsoSummaryVersion?: number; pulsoBoardCardsVersion?: number; nativeResumeVersion?:number; sessionRenameVersion?: number; terminalStreamVersion?: number; sessionEventsVersion?: number; nativePermissionsVersion?: number; runnerVersion?: string; claudeNativeConfigVersion?: number; normalTerminalVersion?: number; pid: number; generation: string; statusVersion?:number; sessions: Session[]; lastSeq: number; retention?: HistoryRetention };
 type Event = { seq: number; sessionId: string; kind: string; data: string };
-type View = { catchup?: boolean; catchupThrough?: number; archivedOnly?: boolean; stream?: TerminalStreamCursor; streamReplay?: boolean; liveReplayThrough?: number; liveReady?: boolean; session: Session; term: Terminal; fit: FitAddon; host: HTMLDivElement; sentSize: string; lastAttemptSize: string; resizeBusy: boolean; resizeAgain: boolean; input: OrderedInput; disposal: () => void; chat?:ReturnType<typeof mountCodexConversation> };
+type View = { rebuilding?: boolean; gapDismissed?: number; catchup?: boolean; catchupThrough?: number; archivedOnly?: boolean; stream?: TerminalStreamCursor; streamReplay?: boolean; liveReplayThrough?: number; liveReady?: boolean; session: Session; term: Terminal; fit: FitAddon; host: HTMLDivElement; sentSize: string; lastAttemptSize: string; resizeBusy: boolean; resizeAgain: boolean; input: OrderedInput; disposal: () => void; chat?:ReturnType<typeof mountCodexConversation> };
 type Pane = { root: HTMLElement; host: HTMLElement; trigger: HTMLButtonElement; picker: SessionPicker; id: string | null };
 
 // Resolve the supplied mono font before xterm measures its cell geometry.
@@ -72,6 +75,10 @@ let connecting = false;
 let smoke = false;
 let renderedSeq = 0;
 let runner: RunnerStatus | null = null;
+const historyAlerts = new HistorySpaceAlerts();
+let freeSpace: ReturnType<typeof mountFreeSpace> | undefined;
+const rebuilds = new Map<string, Promise<void>>();
+const nativeConsuming = new Map<string, Promise<void>>();
 let loopVersion = 0;
 let activeLoop: Promise<void> = Promise.resolve();
 const interactivePoll = new InteractivePoll();
@@ -399,11 +406,12 @@ for (let i = 0; i < 2; i++) {
   const closeMenu = () => { const inside = menu.contains(document.activeElement); menu.open = false; if (inside) menuSummary.focus({ preventScroll: true }); };
   root.querySelectorAll<HTMLButtonElement>('[data-action]').forEach(button => {
     const local = button.dataset.action!;
-    if (['close-pane', 'copy-cwd', 'copy-id', 'new-in-folder', 'purge', 'compact'].includes(local)) {
+    if (['close-pane', 'copy-cwd', 'copy-id', 'new-in-folder', 'purge', 'compact', 'rebuild'].includes(local)) {
       button.addEventListener('click', () => {
         closeMenu();
         const view = pane.id ? views.get(pane.id) : undefined; if (!view) return;
         if (local === 'close-pane') { leavePane(pane, view.session.id); return; }
+        if (local === 'rebuild') { void rebuildView(view); return; }
         if (local === 'new-in-folder') { openNew(view.session.cwd); return; }
         if (local === 'copy-cwd' || local === 'copy-id') {
           const value = local === 'copy-cwd' ? view.session.cwd : view.session.id; if (!value) return;
@@ -622,23 +630,68 @@ function openStopConfirmation(view: View) {
   stopDialog.showModal(); $<HTMLButtonElement>('#cancel-stop').focus();
 }
 function streamMetadata(session: Session) { return session.terminalStream ?? session.detail?.terminalStream; }
-function streamReplaying(view?: View) { return !!view && (!!view.streamReplay || !!view.catchup || (runner?.terminalStreamVersion === 1 && view.session.terminalStream?.generation === runner.generation && !view.liveReady)); }
+function streamReplaying(view?: View) { return !!view && (!!view.streamReplay || !!view.rebuilding || !!view.catchup || (runner?.terminalStreamVersion === 1 && view.session.terminalStream?.generation === runner.generation && !view.liveReady)); }
 function historySuffix(view: View) {
-  return view.catchup ? 'Recuperando salida guardada…' : view.stream?.desynchronized ? terminalGapNotice : isLocalHistoryLimit(streamMetadata(view.session)?.history) ? '' : historyLabel(streamMetadata(view.session)?.history);
+  return view.rebuilding ? 'Reconstruyendo vista…' : view.catchup ? 'Recuperando salida guardada…' : view.stream?.desynchronized ? terminalGapLabel : isLocalHistoryLimit(streamMetadata(view.session)?.history) ? '' : historyLabel(streamMetadata(view.session)?.history);
 }
 /** The notice is a floating toast over the workbench (absolute), never part of the terminal's layout. */
 function syncNotice() {
   const notice = $('#notice');
   const view = activeView();
   const history = view && streamMetadata(view.session)?.history;
-  const persistent = view?.catchup ? `${view.session.title}: Recuperando salida guardada…` : view?.stream?.desynchronized ? `${view.session.title}: ${terminalGapNotice}`
+  const gap = !!view?.stream?.desynchronized && !view.rebuilding && view.stream.gaps > (view.gapDismissed ?? 0);
+  const persistent = view?.catchup ? `${view.session.title}: Recuperando salida guardada…` : gap ? `${view!.session.title}: ${gapNoticeText(view!)}`
     : history && !isLocalHistoryLimit(history) && ['limited','error','incomplete','unknown_tail'].includes(history.state) ? `${view!.session.title}: ${historyLabel(history)}${history.reason ? ` · ${historyReasonLabel(history.reason)}` : ''}`
     : archiveUnavailable ? 'Historial sin confirmar; la salida en vivo continúa.' : '';
   if (notice.hidden || notice.dataset.persistent === 'true') {
     text('#notice-text', persistent); notice.hidden = !persistent;
-    notice.dataset.persistent = 'true'; notice.classList.toggle('error', !!persistent);
+    notice.dataset.persistent = 'true'; notice.dataset.kind = 'error'; notice.classList.toggle('error', !!persistent); notice.classList.remove('warning');
+    notice.dataset.gapSession = gap && !view?.catchup ? view!.session.id : '';
+    noticeActions(gap && !view?.catchup ? gapNoticeActions(view!) : []);
   }
 }
+/**
+ * Local history space: the fill line in Configuración (and Uso y recursos, which reads it on its own
+ * poll), and one notice per threshold through the usual floating notice. Sampled once connected and
+ * outside connect(), so the «Recuperando historial» notice of the same connection does not hide it.
+ */
+function syncHistorySpace() {
+  const retained = runner?.retention;
+  const historyWarnings = [...views.values()].filter(view => !isLocalHistoryLimit(streamMetadata(view.session)?.history) && ['limited','error','incomplete','unknown_tail'].includes(streamMetadata(view.session)?.history.state ?? '')).length;
+  text('#storage-usage', retained ? `${historyFillLine(retained)}${historyWarnings ? ` ${historyWarnings === 1 ? 'Una sesión tiene' : `${historyWarnings} sesiones tienen`} el historial limitado o sin guardar.` : ''}` : runner ? 'Historial local: este runner no informa su uso.' : 'Historial local: sin consultar.');
+  text('#storage-usage-meaning', historyMeaning);
+  const freeButton = document.querySelector<HTMLButtonElement>('#settings-free-space');
+  if (freeButton) freeButton.disabled = !connected || !runner;
+  if (connected && !connecting && retained) {
+    const alert = historyAlerts.sample(retained);
+    if (alert) notice(historyAlertText(alert, retained), alert === 'full' ? 'error' : 'warning', [{ label: 'Liberar espacio…', run: () => openFreeSpace() }]);
+  }
+  freeSpace?.refresh();
+}
+/** The view missed output it cannot get back. Says why when it is known (the local history is full). */
+function historyFull(view?: View) { return !!historyFill(runner?.retention)?.full || (!!view && isLocalHistoryLimit(streamMetadata(view.session)?.history)); }
+function gapNoticeText(view: View) {
+  return `${terminalGapNotice}${historyFull(view) ? ' porque el historial local está lleno' : ''}. La sesión sigue funcionando; «Reconstruir vista» vuelve a pintar la salida que se conserva.`;
+}
+function gapNoticeActions(view: View): NoticeAction[] {
+  const id = view.session.id;
+  const rebuild = { label: 'Reconstruir vista', run: () => { const target = views.get(id); if (target) void rebuildView(target); } };
+  return historyFull(view) ? [{ label: 'Liberar espacio…', run: () => openFreeSpace() }, rebuild] : [rebuild];
+}
+type NoticeAction = { label: string; run: () => void };
+function noticeActions(actions: NoticeAction[]) {
+  const host = $('#notice-actions');
+  const key = actions.map(a => a.label).join('|');
+  host.hidden = !actions.length;
+  if (host.dataset.key === key && host.childElementCount === actions.length) { noticeHandlers = actions; return; }
+  host.dataset.key = key; noticeHandlers = actions;
+  host.replaceChildren(...actions.map((item, index) => {
+    const button = document.createElement('button'); button.type = 'button'; button.className = 'secondary notice-action'; button.textContent = item.label;
+    button.addEventListener('click', () => noticeHandlers[index]?.run());
+    return button;
+  }));
+}
+let noticeHandlers: NoticeAction[] = [];
 /**
  * The floating notice (bottom right, absolute: never part of a terminal's layout).
  * - info: a short confirmation; leaves on its own after 5 s (later while the pointer or focus is on it).
@@ -647,13 +700,14 @@ function syncNotice() {
  * A new message replaces the previous one; messages never stack. Every text is
  * also announced by the polite live region of the notice; nothing takes focus.
  */
-type NoticeKind = 'info' | 'progress' | 'error';
+type NoticeKind = 'info' | 'progress' | 'warning' | 'error';
 const noticeTransientMs = 5000;
 let noticeTimer: ReturnType<typeof setTimeout> | undefined;
-function notice(message: string, kind: boolean | NoticeKind = false) {
+function notice(message: string, kind: boolean | NoticeKind = false, actions: NoticeAction[] = []) {
   const level: NoticeKind = kind === true ? 'error' : kind === false ? 'info' : kind;
-  const node = $('#notice'); node.dataset.persistent = 'false'; node.dataset.kind = level;
-  text('#notice-text', message); node.hidden = false; node.classList.toggle('error', level === 'error');
+  const node = $('#notice'); node.dataset.persistent = 'false'; node.dataset.kind = level; node.dataset.gapSession = '';
+  text('#notice-text', message); node.hidden = false; node.classList.toggle('error', level === 'error'); node.classList.toggle('warning', level === 'warning');
+  noticeActions(actions);
   if (noticeTimer !== undefined) clearTimeout(noticeTimer);
   noticeTimer = undefined;
   if (level === 'info') {
@@ -676,7 +730,13 @@ function endReplay() {
   replaying = false; refresh();
   if ($('#notice').dataset.kind === 'progress' && $('#notice-text').textContent?.startsWith('Conectado. Recuperando')) dismissNotice();
 }
-function dismissNotice() { if (noticeTimer !== undefined) clearTimeout(noticeTimer); noticeTimer = undefined; $('#notice').hidden = true; syncNotice(); }
+function dismissNotice() {
+  if (noticeTimer !== undefined) clearTimeout(noticeTimer); noticeTimer = undefined;
+  // Closing the gap notice is for this hole only: a later one shows it again; the header label stays.
+  const gapView = $('#notice').dataset.gapSession ? views.get($('#notice').dataset.gapSession!) : undefined;
+  if (gapView?.stream) gapView.gapDismissed = gapView.stream.gaps;
+  $('#notice').hidden = true; syncNotice();
+}
 /** Polite announcement without any visible element (session start, ending). */
 function announce(value: string) { text('#app-announcer', value); }
 function message(e: unknown) { return e instanceof Error ? e.message : String(e); }
@@ -745,11 +805,7 @@ function refresh() {
     : 'El servicio de sesiones es de una versión anterior. Para activar las funciones nuevas, reinícialo cuando puedas detener todo el trabajo del perfil.');
   const restart = document.querySelector<HTMLButtonElement>('#restart-runner'); if (restart) restart.disabled = !connected || busyAction;
   if ($('#workbench').dataset.renderedSeq !== String(renderedSeq)) $('#workbench').dataset.renderedSeq = String(renderedSeq);
-  const retained=runner?.retention;
-  const usage = historyUsage(retained);
-  const level = usage >= .95 ? 95 : usage >= .8 ? 80 : 0;
-  const historyWarnings = [...views.values()].filter(view => !isLocalHistoryLimit(streamMetadata(view.session)?.history) && ['limited','error','incomplete','unknown_tail'].includes(streamMetadata(view.session)?.history.state ?? '')).length;
-  text('#storage-usage',retained?`Historial guardado: ${formatTelemetryBytes(retained.outputEncodedBytes)} · ${retained.eventRows} eventos${retained.atCapacity?' · límite de guardado local alcanzado':level ? ` · uso ${level}%` : ''}${historyWarnings ? ` · ${historyWarnings} con historial limitado o sin guardar` : ''}. La cuota no representa espacio físico en disco.`:'Cuota de historial sin consultar.');
+  syncHistorySpace();
   $<HTMLButtonElement>('#connect').disabled = connecting || busyAction;
   const sessions = attentionSessions();
   // Every visible pane (both when split). Viewing consumes transient activity even when no new
@@ -881,6 +937,7 @@ function refresh() {
       if (kind === 'copy-cwd') { button.disabled = !view?.session.cwd; return; }
       if (kind === 'copy-id') { button.disabled = !view; return; }
       if (kind === 'new-in-folder') { button.disabled = !view?.session.cwd || !connected || busyAction || occupied >= sessionLimit() || replaying; return; }
+      if (kind === 'rebuild') { button.hidden = !view?.stream || view.session.transport === 'app-server'; button.disabled = !connected || connecting || replaying || !!view?.catchup || !!view?.rebuilding; return; }
       if (kind === 'purge' || kind === 'compact') { button.hidden = !view || !finalStatus(view.session.status); button.disabled = !connected || busyAction || replaying; return; }
       button.disabled = !connected || connecting || busyAction || replaying || (kind === 'shell' && occupied >= sessionLimit()) || (kind !== 'shell' && (!view || !isLive(view.session) || stopping.has(view.session.id))) || (kind === 'stop' && !!view && stopFlights.has(view.session.id)) || (['ping', 'size', 'flood'].includes(kind) && view?.session.kind !== 'fixture');
     });
@@ -1348,7 +1405,67 @@ function loadSessionHistory(id: string, connectGroup = false): Promise<void> {
 }
 type TerminalArchivedOnly = { archivedOnly: true; sessionId: string; generation: string; agent?: unknown };
 type TerminalLive = { archivedOnly?: false; generation: string; frames: TerminalFrame[]; gap: TerminalGap | null; firstFrame: number; lastFrame: number; durableFrame: number; hasMore: boolean; session: Session; history: TerminalHistory; agent?: unknown };
+/** A rebuild of this view owns its parser until it ends; later frames are deduplicated by the new cursor. */
 async function consumeNative(view: View, generation: string, frames: TerminalFrame[], historical: boolean, gap: TerminalGap | null = null) {
+  const rebuilding = rebuilds.get(view.session.id);
+  if (rebuilding) await rebuilding;
+  const consuming = consumeNativeNow(view, generation, frames, historical, gap);
+  const tracked = consuming.catch(() => {});
+  nativeConsuming.set(view.session.id, tracked);
+  try { await consuming; } finally { if (nativeConsuming.get(view.session.id) === tracked) nativeConsuming.delete(view.session.id); }
+}
+/**
+ * «Reconstruir vista»: reset this pane's xterm and paint again what is kept: the archived frames of
+ * its generation, then the live ring. Read-only requests; nothing is written to the PTY and no
+ * redraw is asked of the provider. A frame missing from both leaves the result partial, and says so.
+ */
+async function rebuildView(view: View) {
+  const id = view.session.id;
+  if (rebuilds.has(id) || !view.stream || view.session.transport === 'app-server' || !connected || replaying || view.catchup) return;
+  const version = loopVersion, generation = view.stream.generation, title = view.session.title;
+  const stale = () => version !== loopVersion || views.get(id) !== view;
+  let open!: () => void;
+  const gate = new Promise<void>(resolve => { open = resolve; });
+  const applyGate = gate.then(() => ({ more: false, changed: true }));
+  view.rebuilding = true; refresh();
+  try {
+    const archive = await readArchivedFrames(request, id, generation, renderedSeq, view.session.transport, stale);
+    if (stale()) return;
+    rebuilds.set(id, gate);
+    const applying = nativeApplying.get(id);
+    nativeApplying.set(id, applyGate);
+    if (applying) await applying.catch(() => {});
+    await nativeConsuming.get(id);
+    if (stale()) return;
+    view.term.reset();
+    view.stream = new TerminalStreamCursor(generation);
+    await consumeNativeNow(view, generation, archive.frames, true, null, true);
+    const metadata = view.session.terminalStream;
+    if (isLive(view.session) && !view.archivedOnly && metadata?.generation === runner?.generation && metadata?.generation === generation) {
+      for (let pages = 0; pages < 4096; pages++) {
+        const page = await request<TerminalLive | TerminalArchivedOnly>('terminal_live', { id, after: view.stream.lastFrame, limit: 64 });
+        if (stale()) return;
+        if (page.archivedOnly === true || page.generation !== generation) break;
+        await consumeNativeNow(view, generation, page.frames, true, page.gap, true);
+        if (!page.hasMore) break;
+      }
+    }
+    const partial = archive.purged || archive.trimmed || view.stream.desynchronized;
+    view.gapDismissed = view.stream.gaps;
+    notice(partial
+      ? `${title}: vista reconstruida con la salida que se conserva. Falta un tramo anterior, así que puede no coincidir con la pantalla real; un programa a pantalla completa se corrige solo cuando vuelve a dibujarse.`
+      : `${title}: vista reconstruida con toda la salida guardada.`, partial ? 'warning' : 'info');
+  } catch (e) {
+    if (!stale()) notice(`No se pudo reconstruir la vista de ${title}: ${message(e)}`, true);
+  } finally {
+    view.rebuilding = false;
+    if (rebuilds.get(id) === gate) rebuilds.delete(id);
+    if (nativeApplying.get(id) === applyGate) nativeApplying.delete(id);
+    open();
+    if (!disposed) refresh();
+  }
+}
+async function consumeNativeNow(view: View, generation: string, frames: TerminalFrame[], historical: boolean, gap: TerminalGap | null = null, keepOnGap = false) {
   const metadata = streamMetadata(view.session);
   if (metadata && metadata.generation !== generation) throw new Error('Terminal generation changed');
   view.stream ??= new TerminalStreamCursor(generation);
@@ -1356,6 +1473,8 @@ async function consumeNative(view: View, generation: string, frames: TerminalFra
   try {
     await view.stream.consume(generation, frames, {
       gap: async () => {
+        // Rebuilding keeps what is already painted: a soft reset of modes and a visible mark, in xterm only.
+        if (keepOnGap) { await new Promise<void>(resolve => view.term.write('\x1b[!p\r\n[Falta aquí un tramo de salida que ya no se conserva.]\r\n', resolve)); return; }
         view.term.reset();
         // Reset ANSI parser/modes as well as the visible buffer. No provider input.
         $('#notice').hidden = true; $('#notice').dataset.persistent = 'true';
@@ -2566,6 +2685,7 @@ const telemetryPanel = mountTelemetry({
   // Below 860 px the sidebar is a drawer that closes on open: its row is then
   // hidden, so focus goes to the visible «Mostrar navegación» button instead.
   fallbackFocus: () => [$('#open-telemetry'), $('#toggle-sidebar'), $('#telemetry-summary')],
+  history: { line: () => runner?.retention ? historyFillLine(runner.retention) : null, full: () => !!historyFill(runner?.retention)?.full, note: historyMeaning, onFreeSpace: from => openFreeSpace(from) },
 });
 function openTelemetry(from?: HTMLElement) {
   if (disposed || document.querySelector('dialog[open]')) return;
@@ -2588,15 +2708,30 @@ $('#export-diagnostic').addEventListener('click', () => action(async () => {
   text('#diagnostic-export-state',saved?'Diagnóstico guardado.':'Exportación cancelada.');
 }));
 
-/** Pane menu, closed sessions: both ask for a native confirmation first. */
-function historyAction(op: 'purge_history' | 'compact_history', id: string) {
-  void action(async () => {
+/** Pane menu, Historial view and «Liberar espacio…»: both ask for a native confirmation first. True once the runner confirmed it. */
+function historyAction(op: 'purge_history' | 'compact_history', id: string): Promise<boolean> {
+  let done = false;
+  return action(async () => {
     const response = await invoke<{ok:boolean;error?:string}>('confirm_history', { op, args: { id } });
     if (!response.ok) throw new Error(response.error ?? (op === 'purge_history' ? 'No se pudo eliminar la salida.' : 'No se pudo compactar el historial.'));
+    done = true;
     await connect();
     notice(op === 'purge_history' ? 'Salida guardada eliminada. Se conservan el estado y los archivos.' : 'Eventos antiguos compactados. Se conservan los archivos y el último estado.');
-  });
+  }).then(() => done);
 }
+
+freeSpace = mountFreeSpace({
+  request, isConnected: () => connected && !connecting, busy: () => busyAction,
+  generation: () => runner?.generation ?? null, lastSeq: () => runner?.lastSeq ?? 0,
+  retention: () => runner?.retention,
+  sessions: () => orderRecent((runner?.sessions ?? []).filter(s => isClosed(s.status))).map(s => ({ id: s.id, title: s.title, kind: s.kind, status: s.status })),
+  statusLabel,
+  purge: id => historyAction('purge_history', id),
+  fallbackFocus: () => [$('#open-command-palette')],
+});
+window.addEventListener('beforeunload', () => freeSpace?.dispose(), { once: true });
+function openFreeSpace(from?: HTMLElement) { if (!disposed) freeSpace?.open(from); }
+$('#settings-free-space').addEventListener('click', () => openFreeSpace($('#settings-free-space')));
 
 $('#restart-runner').addEventListener('click',()=>action(async()=>{
   if (await invoke<boolean>('restart_runner')) { await connect();notice('Servicio de sesiones reiniciado. Archivos e historial conservados.'); }

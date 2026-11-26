@@ -280,6 +280,8 @@ type Options = {
   onSummary?: (text: string) => void;
   /** Focus targets, in order, when the element that opened the view is gone or hidden (the palette, the closed sidebar drawer). */
   fallbackFocus?: () => (HTMLElement | null)[];
+  /** Local history fill (1.4.1): its line (null when the runner does not report it) and «Liberar espacio…». */
+  history?: { line: () => string | null; full: () => boolean; note: string; onFreeSpace: (from: HTMLElement) => void };
 };
 /** Focusable now: in the document, laid out and not hidden (a closed drawer is `visibility: hidden`). */
 function canFocus(node: HTMLElement | null): node is HTMLElement {
@@ -334,7 +336,15 @@ export function mountTelemetry(options: Options): { open: (from?: HTMLElement | 
   table.append(caption, thead, tbody, tfoot);
   const notes = element('div', 'telemetry-notes');
   resourceSection.append(resourceHead, table, notes);
-  content.append(quotaSection, resourceSection);
+  const historySection = element('section', 'telemetry-section telemetry-history');
+  historySection.setAttribute('aria-labelledby', 'telemetry-history-title');
+  const historyHead = element('div', 'telemetry-section-head');
+  const freeSpace = element('button', 'secondary telemetry-free-space', 'Liberar espacio…'); freeSpace.type = 'button';
+  historyHead.append(Object.assign(element('h3', '', 'Historial local'), { id: 'telemetry-history-title' }), freeSpace);
+  const historyLine = element('p', 'telemetry-history-line'); historyLine.id = 'telemetry-history-line';
+  historySection.append(historyHead, historyLine, element('p', 'telemetry-note', options.history?.note ?? ''));
+  historySection.hidden = !options.history;
+  content.append(quotaSection, resourceSection, historySection);
   const footer = element('footer', 'dialog-footer telemetry-footer');
   const status = element('p', 'telemetry-status');
   status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
@@ -441,6 +451,12 @@ export function mountTelemetry(options: Options): { open: (from?: HTMLElement | 
     if (status.textContent !== message) status.textContent = message;
     quotas.replaceChildren(renderQuota('Claude Code', 'claude', snapshot?.quotas?.claude, stale), renderQuota('Codex', 'codex', snapshot?.quotas?.codex, stale));
     renderResources(stale);
+    if (options.history) {
+      const line = options.history.line();
+      historyLine.textContent = line ?? 'Este runner no informa el uso del historial local.';
+      historyLine.classList.toggle('telemetry-warning', options.history.full());
+      freeSpace.disabled = !connected;
+    }
   }
 
   const wanted = () => isOpen() || options.wantsSummary();
@@ -505,6 +521,7 @@ export function mountTelemetry(options: Options): { open: (from?: HTMLElement | 
     dialog.close();
   }
   refresh.addEventListener('click', onRefresh);
+  freeSpace.addEventListener('click', () => { if (!freeSpace.disabled) options.history?.onFreeSpace(freeSpace); });
   closeButton.addEventListener('click', close);
   // Escape closes natively; every close path returns focus to the opener.
   dialog.addEventListener('close', () => { if (!disposed) { restoreFocus(); render(); } });

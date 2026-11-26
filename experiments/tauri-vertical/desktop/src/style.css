@@ -338,6 +338,25 @@ h1 { font-size: 16px; line-height: 1.4; letter-spacing: -.02em; font-weight: 600
 .notice.error { color: var(--error); background: var(--error-bg); }
 .notice.error .notice-symbol { color: inherit; }
 .notice .icon-button { width: 26px; min-height: 26px; padding: 5px; color: inherit; }
+.notice.warning .notice-symbol { color: var(--warning); }
+.notice-actions { display: flex; flex: 0 0 auto; flex-wrap: wrap; align-items: flex-start; gap: 6px; }
+.notice-actions[hidden] { display: none; }
+.notice .notice-action { min-height: 26px; padding: 3px 9px; font-size: 12px; white-space: nowrap; }
+.free-space-dialog { width: min(560px, calc(100vw - 32px)); }
+.free-space-dialog :where(h2, p, ul) { margin: 0; }
+.free-space-dialog .dialog-heading h2:focus { outline: none; }
+.free-space-fill { margin-top: 4px !important; font-variant-numeric: tabular-nums; }
+.free-space-help, .free-space-status { margin-top: 12px !important; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.free-space-status:empty { display: none; }
+.free-space-list { display: grid; gap: 6px; margin-top: 14px !important; padding: 0; list-style: none; }
+.free-space-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 12px; min-height: 44px; padding: 6px 8px 6px 12px; border: 1px solid var(--border); border-radius: var(--radius-row); }
+.free-space-copy { display: grid; min-width: 0; }
+.free-space-name { overflow: hidden; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.free-space-meta, .free-space-amount { color: var(--muted); font-size: 12px; }
+.free-space-amount { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.free-space-empty { color: var(--muted); font-size: 12px; line-height: 1.5; }
+.free-space-dialog .dialog-footer { margin-top: 18px; }
+@media (max-width: 560px) { .free-space-row { grid-template-columns: minmax(0, 1fr) auto; } .free-space-amount { grid-column: 1; } }
 .workspace-body { display: grid; grid-template-columns: minmax(0, 1fr); position: relative; flex: 1; min-width: 0; min-height: 0; }
 .stage { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; background: var(--canvas); }
 .welcome { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; width: 100%; height: 100%; overflow: auto; padding: 36px 24px; text-align: center; background: var(--surface); }
