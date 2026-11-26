@@ -17,7 +17,7 @@ const server = await createServer({ configFile: false, logLevel: 'error', server
 await server.listen();
 const url = server.resolvedUrls!.local[0];
 
-type Options = { lazy: boolean; bulk: number };
+type Options = { lazy: boolean; bulk: number; holdLegacy?: boolean };
 
 async function install(page: Page, options: Options) {
   await page.addInitScript(options => {
@@ -57,7 +57,9 @@ async function install(page: Page, options: Options) {
       const rest = list.filter(e => e.seq > after); const slice = rest.slice(0, limit);
       return { events: slice, lastSeq: slice.length ? slice.at(-1).seq : after, hasMore: rest.length > slice.length };
     };
+    let legacyGate: ((fail: boolean) => void) | null = null;
     w.archiveFixture = { calls, inputs, events, get firstLive() { return firstLive; }, holdBulk: false, release() { release?.(); release = null; },
+      get legacyWaiting() { return !!legacyGate; }, failLegacy() { legacyGate?.(true); legacyGate = null; },
       out(id: string, text: string) { push(id, 'output', b64(text)); },
       purge(id: string) {
         const own = events.filter(e => e.sessionId === id && e.kind !== 'state'); if (!own.length) return;
@@ -83,6 +85,7 @@ async function install(page: Page, options: Options) {
       if (a.op === 'session_events') {
         if (!sessions().some(s => s.id === args.id)) return { ok: false, error: 'Unknown session' };
         if (args.id === 'bulk' && w.archiveFixture.holdBulk && args.after > 0) await new Promise<void>(resolve => { release = resolve; });
+        if (args.id === 'legacy-live' && options.holdLegacy && await new Promise<boolean>(resolve => { legacyGate = resolve; })) return { ok: false, error: 'Fallo sintético de lectura' };
         return { ok: true, result: page(events.filter(e => e.sessionId === args.id), args.after, Math.min(args.limit, 256)) };
       }
       if (a.op === 'terminal_live') {
@@ -196,6 +199,23 @@ try {
         const legacy = await paneText(page);
         for (const marker of ['LEG-1', 'LEG-5', 'LEG-NEW']) assert.equal(count(legacy, marker), 1, legacy);
         assert.deepEqual(await page.evaluate(() => (window as any).archiveFixture.inputs), []);
+      });
+
+      await t.test('review: one session waiting for its history, or failing to read it, does not take the keyboard or the connection from the others', async () => {
+        const page = await open({ lazy: true, bulk: 30, holdLegacy: true });
+        await page.waitForFunction(() => (window as any).archiveFixture.legacyWaiting);
+        await page.waitForFunction(() => document.querySelector('.pane:nth-child(1) .xterm-rows')?.textContent?.includes('NOW-3'));
+        const typed = () => page.evaluate(() => ((window as any).archiveFixture.inputs as any[]).filter(i => i.id === 'prior').length);
+        await page.locator('.pane:nth-child(1) .xterm-helper-textarea').focus();
+        await page.keyboard.type('a');
+        await page.waitForFunction(() => ((window as any).archiveFixture.inputs as any[]).some(i => i.id === 'prior'));
+        assert.equal(await typed(), 1, 'the other live terminal takes input while «Antigua viva» is still reading');
+        await page.evaluate(() => (window as any).archiveFixture.failLegacy());
+        await page.waitForFunction(() => document.querySelector('#notice-text')?.textContent?.startsWith('No se pudo recuperar el historial de «Antigua viva»'));
+        assert.equal(await page.locator('#connection-state').textContent(), 'Conectado', 'a failed read stays with its session');
+        await page.keyboard.type('b');
+        await page.waitForFunction(() => ((window as any).archiveFixture.inputs as any[]).filter(i => i.id === 'prior').length === 2);
+        assert.deepEqual(await page.evaluate(() => ((window as any).archiveFixture.inputs as any[]).filter(i => i.id !== 'prior')), [], 'nothing reaches the session without its history');
       });
 
       await t.test('after a purge the window reconnects, still follows live output first and reads the purged session again', async () => {

@@ -185,6 +185,18 @@ fn validate_layout(db: &Connection, version: i64, existing: bool) -> Result<()> 
 
 // Validate the serialized wire representation, including JSON escaping and the
 // page envelope. Worst-case sequence width makes this safe for the next insert.
+/// The kinds a session has, by index seeks (one MIN per kind) instead of a scan of its rows.
+const SESSION_KINDS_SQL: &str = "WITH RECURSIVE k(kind) AS (
+    SELECT MIN(kind) FROM events WHERE session_id=?1
+    UNION ALL SELECT (SELECT MIN(kind) FROM events WHERE session_id=?1 AND kind>k.kind) FROM k WHERE k.kind IS NOT NULL)
+    SELECT kind FROM k WHERE kind IS NOT NULL";
+fn session_events_sql(kinds: usize) -> String {
+    if kinds == 0 { return "SELECT seq,session_id,kind,data FROM events WHERE session_id=?1 AND seq>?2 AND 0 LIMIT ?3".into(); }
+    let parts: Vec<String> = (0..kinds).map(|i| format!(
+        "SELECT * FROM (SELECT seq,session_id,kind,data FROM events WHERE session_id=?1 AND kind=?{} AND seq>?2 ORDER BY seq LIMIT ?3)", i + 4)).collect();
+    format!("{} ORDER BY 1 LIMIT ?3", parts.join(" UNION ALL "))
+}
+
 fn validate_event(id: &str, kind: &str, data: &str) -> Result<()> {
     let event = json!({"seq":i64::MAX,"sessionId":id,"kind":kind,"data":data});
     ensure!(serde_json::to_vec(&json!({"events":[event],"lastSeq":i64::MAX,"hasMore":false}))?.len()<=PAGE_BYTES,
@@ -644,13 +656,18 @@ impl Store {
     }
 
     /// The same page shape and limits as `events`, restricted to one session.
-    /// `+session_id` keeps the scan on the primary key: the session_states
-    /// index would sort every row of the session on each page.
+    /// One bounded seek per kind on the session_states index (session_id,kind,seq),
+    /// merged by seq. Neither a scan of other sessions' rows (a sparse session in a
+    /// full profile) nor a sort of this session's rows (a session with most of them).
     pub fn session_events(&self, id: &str, after: i64, limit: usize) -> Result<Value> {
         if after < 0 || limit == 0 { bail!("invalid events cursor/limit"); }
         ensure!(self.0.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?)",[id],|r|r.get::<_,bool>(0))?, "Unknown session");
-        let mut stmt = self.0.prepare("SELECT seq,session_id,kind,data FROM events WHERE seq>?1 AND +session_id=?2 ORDER BY seq LIMIT ?3")?;
-        Self::event_page(stmt.query(params![after,id,(limit.min(PAGE_ROWS) + 1) as i64])?, after, limit)
+        let kinds: Vec<String> = self.0.prepare(SESSION_KINDS_SQL)?.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let fetch = (limit.min(PAGE_ROWS) + 1) as i64;
+        let mut values: Vec<rusqlite::types::Value> = vec![id.to_owned().into(), after.into(), fetch.into()];
+        values.extend(kinds.iter().cloned().map(Into::into));
+        let mut stmt = self.0.prepare(&session_events_sql(kinds.len()))?;
+        Self::event_page(stmt.query(rusqlite::params_from_iter(values))?, after, limit)
     }
 
     /// What purging each session's saved output would free: its `output` and
@@ -810,8 +827,15 @@ mod tests {
         let (purged, _) = all_session_events(&db, "native", 64)?;
         assert!(purged.iter().any(|e| e["kind"] == "purged"));
         assert!(purged.iter().all(|e| e["kind"] != "provider"));
-        let plan: String = db.0.query_row("EXPLAIN QUERY PLAN SELECT seq,session_id,kind,data FROM events WHERE seq>?1 AND +session_id=?2 ORDER BY seq LIMIT ?3", params![0, "old", 65], |r| r.get(3))?;
-        assert!(plan.contains("INTEGER PRIMARY KEY") && !plan.contains("TEMP B-TREE"), "{plan}");
+        // Every branch seeks its own rows on the per-session index; nothing scans the table.
+        let mut plan = db.0.prepare(&format!("EXPLAIN QUERY PLAN {}", session_events_sql(2)))?;
+        let steps: Vec<String> = plan.query_map(params!["old", 0, 65, "output", "state"], |r| r.get(3))?.collect::<rusqlite::Result<_>>()?;
+        assert_eq!(steps.iter().filter(|s| s.contains("SEARCH events USING INDEX session_states (session_id=? AND kind=? AND seq>?)")).count(), 2, "{steps:?}");
+        assert!(!steps.iter().any(|s| s.contains("SCAN events")), "{steps:?}");
+        let kinds: Vec<String> = db.0.prepare(SESSION_KINDS_SQL)?.query_map(["old"], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        assert_eq!(kinds, ["output", "resize", "state"]);
+        let kinds_plan: Vec<String> = db.0.prepare(&format!("EXPLAIN QUERY PLAN {SESSION_KINDS_SQL}"))?.query_map(["old"], |r| r.get(3))?.collect::<rusqlite::Result<_>>()?;
+        assert!(!kinds_plan.iter().any(|s| s.contains("SCAN events")), "{kinds_plan:?}");
         Ok(())
     }
 }

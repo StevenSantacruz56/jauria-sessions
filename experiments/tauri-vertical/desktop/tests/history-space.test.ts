@@ -36,7 +36,11 @@ test('fill line with an older runner: missing keys are left out, never an error'
   assert.equal(historyFillLine({ outputEncodedBytes: 64 * MiB, maxOutputEncodedBytes: 128 * MiB, eventRows: 5 }), 'Historial local: 50 % lleno (64 MiB de 128 MiB).');
   assert.equal(historyFillLine({ eventRows: 5 }), 'Historial local: sin datos de uso de este runner.');
   assert.equal(historyFillLine(undefined), 'Historial local: sin datos de uso de este runner.');
-  assert.equal(historyFillLine({ atCapacity: true }), 'Historial local: lleno.');
+  assert.equal(historyFillLine({ outputRejected: true }), 'Historial local: lleno.');
+  // `atCapacity` also means «no room for session metadata»: with output space left it is not «lleno».
+  assert.equal(historyFillLine({ atCapacity: true }), 'Historial local: sin datos de uso de este runner.');
+  assert.equal(historyFill({ outputEncodedBytes: 3 * MiB, maxOutputEncodedBytes: 128 * MiB, eventRows: 10, outputRowLimit: 1000, atCapacity: true })!.full, false);
+  assert.equal(historyFill({ outputEncodedBytes: 3 * MiB, maxOutputEncodedBytes: 128 * MiB, eventRows: 1000, outputRowLimit: 1000 })!.full, true);
   assert.equal(historyFillLine({ outputEncodedBytes: Number.NaN, maxOutputEncodedBytes: 0, eventRows: -1, outputRowLimit: 10 } as never), 'Historial local: sin datos de uso de este runner.');
   assert.equal(historyFill(null), null);
 });

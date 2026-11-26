@@ -630,7 +630,9 @@ function openStopConfirmation(view: View) {
   stopDialog.showModal(); $<HTMLButtonElement>('#cancel-stop').focus();
 }
 function streamMetadata(session: Session) { return session.terminalStream ?? session.detail?.terminalStream; }
-function streamReplaying(view?: View) { return !!view && (!!view.streamReplay || !!view.rebuilding || !!view.catchup || (runner?.terminalStreamVersion === 1 && view.session.terminalStream?.generation === runner.generation && !view.liveReady)); }
+/** Per-session history (sessionEventsVersion 1): a live session that only shows what the archive holds waits for its own read, not for anyone else's. */
+function historyPending(session: Session) { return lazyHistory && isLive(session) && needsArchive(session) && archives.has(session.id) && archives.get(session.id)!.state !== 'done'; }
+function streamReplaying(view?: View) { return !!view && (!!view.streamReplay || !!view.rebuilding || !!view.catchup || historyPending(view.session) || (runner?.terminalStreamVersion === 1 && view.session.terminalStream?.generation === runner.generation && !view.liveReady)); }
 function historySuffix(view: View) {
   return view.rebuilding ? 'Reconstruyendo vista…' : view.catchup ? 'Recuperando salida guardada…' : view.stream?.desynchronized ? terminalGapLabel : isLocalHistoryLimit(streamMetadata(view.session)?.history) ? '' : historyLabel(streamMetadata(view.session)?.history);
 }
@@ -944,7 +946,7 @@ function refresh() {
   }
   const focusedView = activeView();
   text('#terminal-size', focusedView?.session.transport === 'app-server' ? 'Conversación' : focusedView ? `${focusedView.term.cols} × ${focusedView.term.rows}` : '—');
-  for(const view of views.values())view.chat?.select(connected && !replaying && ((stageView==='terminal' && panes.some((pane,index)=>pane.id===view.session.id && (index===0||split))) || (reading && historyId===view.session.id))?view.session:null);
+  for(const view of views.values())view.chat?.select(connected && !replaying && !historyPending(view.session) && ((stageView==='terminal' && panes.some((pane,index)=>pane.id===view.session.id && (index===0||split))) || (reading && historyId===view.session.id))?view.session:null);
   const hasVisibleSession = panes.some((pane, index) => !!pane.id && (index === 0 || split));
   $('#welcome').hidden = hasVisibleSession || stageView !== 'terminal';
   $('#panes').hidden = !hasVisibleSession || stageView !== 'terminal';
@@ -1118,14 +1120,14 @@ function configureConversation(view:View){
   if(view.session.transport!=='app-server' || view.chat)return;
   const inputVersion=loopVersion;
   const guarded=async<T>(op:string,args:Record<string,unknown>):Promise<T>=>{
-    if(!connected || inputVersion!==loopVersion || replaying)throw new Error('La conexión cambió o está recuperando historial. No se reenvía el mensaje.');
+    if(!connected || inputVersion!==loopVersion || replaying || historyPending(view.session))throw new Error('La conexión cambió o está recuperando historial. No se reenvía el mensaje.');
     const result=await request<T>(op,args);
     if(inputVersion!==loopVersion)throw new Error('Entrega sin confirmar tras reconexión; consulta el mismo envío.');
     return result;
   };
   const chatHost=document.createElement('div');chatHost.className='codex-host';view.host.append(chatHost);
   view.chat=mountCodexConversation(chatHost,guarded,async<T>(op:string,args:Record<string,unknown>):Promise<T>=>{
-    if(op!=='codex_permission' || !connected || inputVersion!==loopVersion || replaying)throw new Error('La conexión cambió; el permiso no se reenvía.');
+    if(op!=='codex_permission' || !connected || inputVersion!==loopVersion || replaying || historyPending(view.session))throw new Error('La conexión cambió; el permiso no se reenvía.');
     const response=await invoke<{ok:boolean;result:T;error?:string}>('confirm_codex_permission',{args});
     if(!response.ok)throw new Error(response.error??'No se pudo responder al permiso.');return response.result;
   });
@@ -1351,7 +1353,7 @@ async function applyArchiveEvent(event: Event, batch: ArchiveBatch, historical: 
  * One read at a time per session; resolves once the archive is caught up. Rows stored meanwhile
  * are read again here, never applied out of order. Writes nothing to the session.
  */
-function loadSessionHistory(id: string, connectGroup = false): Promise<void> {
+function loadSessionHistory(id: string): Promise<void> {
   const archive = archives.get(id);
   if (!lazyHistory || !archive || archive.state === 'done') return Promise.resolve();
   if (archive.promise) return archive.promise;
@@ -1367,7 +1369,7 @@ function loadSessionHistory(id: string, connectGroup = false): Promise<void> {
         const page = await request<ArchivePage>('session_events', { id, after: archive.seq, limit: 128 });
         if (version !== loopVersion || disposed || !views.has(id)) return;
         if (!Array.isArray(page?.events) || typeof page.hasMore !== 'boolean') throw new Error('Respuesta de historial inválida.');
-        if (page.hasMore && !shown && !connectGroup) { shown = true; notice(progress, 'progress'); }
+        if (page.hasMore && !shown) { shown = true; notice(progress, 'progress'); }
         // Serialized with terminal_live for the same view: one response at a time enters its parser.
         const previous = nativeApplying.get(id);
         if (previous) await previous.catch(() => undefined);
@@ -1394,8 +1396,8 @@ function loadSessionHistory(id: string, connectGroup = false): Promise<void> {
     } catch (e) {
       if (version !== loopVersion) return;
       archive.state = 'idle';
-      if (connectGroup) { backgroundNativeError = e; interactivePoll.wakeUp(); }
-      else { archiveUnavailable = true; notice(`No se pudo recuperar el historial de «${title}»: ${message(e)}`, true); }
+      // Only this session: the others keep their own reads and their input.
+      archiveUnavailable = true; notice(`No se pudo recuperar el historial de «${title}»: ${message(e)}`, true); refresh();
     } finally {
       archive.promise = undefined;
       if (shown && $('#notice').dataset.kind === 'progress' && $('#notice-text').textContent === progress) dismissNotice();
@@ -1431,10 +1433,11 @@ async function rebuildView(view: View) {
   try {
     const archive = await readArchivedFrames(request, id, generation, renderedSeq, view.session.transport, stale, runner?.sessionEventsVersion === 1);
     if (stale()) return;
-    rebuilds.set(id, gate);
-    const applying = nativeApplying.get(id);
+    // An application in flight (a page of this session's history, a live page) calls consumeNative
+    // more than once: the gate goes up only when none is left, or it would wait for the gate that waits for it.
+    for (let applying = nativeApplying.get(id); applying; applying = nativeApplying.get(id)) { await applying.catch(() => {}); if (stale()) return; }
     nativeApplying.set(id, applyGate);
-    if (applying) await applying.catch(() => {});
+    rebuilds.set(id, gate);
     await nativeConsuming.get(id);
     if (stale()) return;
     view.term.reset();
@@ -1723,13 +1726,13 @@ async function connect() {
     views.clear();windowAttention.reset();runnerAttention.reset();source=windowAttention;programSeen.clear();if(programRefresh!==undefined){clearTimeout(programRefresh);programRefresh=undefined;} stopping.clear(); stopFlights.clear(); stopUncertain.clear(); bindingKnown.clear(); bindingReads.clear(); archiveUnavailable = false; archivePollAt = 0; archiveHasMore = false; announcedAlerts = new Set(); sidebarKey = ''; renderedSeq = 0; runner = null; statusAt = 0; archives.clear(); deferredOpen.clear();
     const config = await invoke<{ dataDir: string; socket: string; status: RunnerStatus; smoke: boolean }>('connect_runner');
     smoke = config.smoke; connected = true;
-    // Per-session history: only live sessions without a terminal ring wait for theirs (input stays
-    // suspended meanwhile); everything else follows the connect cursor at once.
+    // Per-session history: only live sessions without a terminal ring wait for theirs, each on its own
+    // (historyPending); everything else follows the connect cursor at once.
     lazyHistory = config.status.sessionEventsVersion === 1;
     const backfill = lazyHistory ? config.status.sessions.filter(s => isLive(s) && needsArchive(s, config.status.generation)) : [];
     if (lazyHistory) { renderedSeq = config.status.lastSeq; for (const s of config.status.sessions) archives.set(s.id, { state: 'idle', seq: 0, missed: false }); }
     replayThrough = lazyHistory ? 0 : config.status.lastSeq;
-    replaying = lazyHistory ? backfill.length > 0 : replayThrough > 0;
+    replaying = !lazyHistory && replayThrough > 0;
     profileDataDir = config.dataDir;
     if (groupingProfile !== profileDataDir) {
       groupingProfile = profileDataDir; sidebarProjects.reset(); sidebarAsked = null; sidebarRetryAt = 0; projectListKey = '';
@@ -1746,7 +1749,7 @@ async function connect() {
       if (filter === 'open' || filter === 'activity') filter = openFilter();
     }
     updateStatus(config.status);
-    if (backfill.length) { const version = loopVersion; void Promise.allSettled(backfill.map(s => loadSessionHistory(s.id, true))).then(() => { if (version === loopVersion) endReplay(); }); }
+    for (const s of backfill) void loadSessionHistory(s.id);
     if (previousSelection.some(Boolean)) {
       for (const pane of panes) assign(pane, null);
       previousSelection.forEach((id, i) => { if (id && views.has(id)) assign(panes[i], id); });

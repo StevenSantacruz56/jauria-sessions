@@ -38,7 +38,9 @@ export function historyFill(retention?: HistoryRetention | null): HistoryFill | 
   const bytesUsed = count(retention.outputEncodedBytes), bytesLimit = limit(retention.maxOutputEncodedBytes);
   const rows = rowsUsed !== null && rowsLimit !== null ? { used: rowsUsed, limit: rowsLimit } : null;
   const bytes = bytesUsed !== null && bytesLimit !== null ? { used: bytesUsed, limit: bytesLimit } : null;
-  const full = retention.outputRejected === true || retention.atCapacity === true;
+  // `atCapacity` alone is not it: the runner also sets it when the session-metadata reserve runs out
+  // while output still fits.
+  const full = retention.outputRejected === true || (!!rows && rows.used >= rows.limit) || (!!bytes && bytes.used >= bytes.limit);
   if (!rows && !bytes && !full) return null;
   const usage = historyUsage({ outputEncodedBytes: bytes?.used ?? 0, maxOutputEncodedBytes: bytes?.limit ?? 0, eventRows: rows?.used ?? 0, outputRowLimit: rows?.limit });
   return { percent: rows || bytes ? Math.min(100, Math.floor(usage * 100)) : null, full, rows, bytes };
