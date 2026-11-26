@@ -224,6 +224,12 @@ try {
         await page.waitForFunction(() => document.querySelector('#history-terminal .xterm-rows')?.textContent?.includes('BULK-2999'), undefined, { timeout: 20000 });
         const before = (await calls(page)).length;
         await page.locator('#history-menu summary').click();
+        // The menu shows both actions whole: it once collapsed to a sliver under the button.
+        const menu = await page.locator('#history-menu .pane-menu-content').evaluate(node => {
+          const box = node.getBoundingClientRect();
+          return { scrolls: node.scrollHeight > node.clientHeight, inside: Array.from(node.querySelectorAll('button')).map(b => { const r = b.getBoundingClientRect(); return r.height > 0 && r.top >= box.top && r.bottom <= box.bottom && r.bottom <= innerHeight; }) };
+        });
+        assert.deepEqual(menu, { scrolls: false, inside: [true, true] });
         await page.locator('#history-purge').click();
         await page.waitForFunction(() => document.querySelector('#history-terminal .xterm-rows')?.textContent?.includes('Historial eliminado'), undefined, { timeout: 20000 });
         assert.doesNotMatch(await historyText(page), /BULK-2999/);

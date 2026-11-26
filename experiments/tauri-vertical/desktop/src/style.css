@@ -679,7 +679,8 @@ html[data-theme="dark"] .brand-dark { display: block; }
 .history-search { margin: 0; width: min(240px, 100%); }
 .history-search-count { min-width: 9ch; color: var(--dim); font-size: 11px; font-variant-numeric: tabular-nums; }
 .history-menu { position: relative; }
-.history-menu .pane-menu-content { top: 36px; right: 0; }
+/* The pane rule caps the menu to its pane's height; here the positioning box is the 32 px button, so that cap would collapse it. */
+.history-menu .pane-menu-content { top: 36px; right: 0; max-height: none; }
 .history-terminal { position: relative; flex: 1 1 auto; min-height: 0; margin: 12px 24px 24px; overflow: auto; padding: 10px 8px 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-panel); background: var(--terminal); }
 .history-terminal > .terminal-view { position: relative; width: max-content; min-width: 100%; height: 100%; }
 .history-terminal .xterm { height: 100%; }
