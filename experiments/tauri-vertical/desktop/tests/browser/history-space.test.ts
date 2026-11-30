@@ -156,6 +156,25 @@ try {
         assert.deepEqual(old.errors, []);
       });
 
+      await t.test('freed but still over a threshold: one notice says both, «Se liberó…» is not lost', async () => {
+        const { page, errors } = await open({ open: 1, closed: 2, historyAutoPurge: true, retention: at(500) });
+        await page.waitForFunction(() => !!document.querySelector('#storage-usage'));
+        await page.evaluate(() => (window as any).workbench.setRetention({ outputEncodedBytes: 3 * 1024 ** 2, maxOutputEncodedBytes: 128 * 1024 ** 2, eventRows: 960, outputRowLimit: 1000, outputRejected: false, atCapacity: false, automaticPurge: true, automaticPurgeLast: { revision: 1, sessions: 1 } }));
+        await page.waitForFunction(() => /^Se liberó la salida guardada de 1 sesión terminada/.test(document.querySelector('#notice-text')?.textContent ?? ''));
+        assert.match(await noticeText(page) ?? '', /El historial local está al 96 %/);
+        assert.deepEqual(await page.locator('#notice-actions button').allTextContents(), ['Liberar espacio…']);
+        await page.locator('#dismiss-notice').click();
+        await staysHidden(page, 2000);
+        // Still full after a pass: the full notice carries it too.
+        await page.evaluate(() => (window as any).workbench.setRetention({ outputEncodedBytes: 3 * 1024 ** 2, maxOutputEncodedBytes: 128 * 1024 ** 2, eventRows: 1004, outputRowLimit: 1000, outputRejected: true, atCapacity: true, automaticPurge: true, automaticPurgeLast: { revision: 2, sessions: 2 } }));
+        await page.waitForFunction(() => /^Se liberó la salida guardada de 2 sesiones terminadas.*El historial local está lleno\./.test(document.querySelector('#notice-text')?.textContent ?? ''));
+        assert.equal(await page.locator('#notice').evaluate(n => n.classList.contains('error')), true);
+        // Once below the thresholds, that combined notice is stale and goes.
+        await page.evaluate(() => (window as any).workbench.setRetention({ outputEncodedBytes: 3 * 1024 ** 2, maxOutputEncodedBytes: 128 * 1024 ** 2, eventRows: 300, outputRowLimit: 1000, outputRejected: false, atCapacity: false, automaticPurge: true, automaticPurgeLast: { revision: 2, sessions: 2 } }));
+        await page.waitForFunction(() => document.querySelector<HTMLElement>('#notice')!.hidden);
+        assert.deepEqual(errors, []);
+      });
+
       await t.test('a 1.3.x runner: missing keys are left out, nothing breaks; without retention it says so', async () => {
         const legacy = await open({ open: 1, closed: 1, runnerVersion: '1.3.3', retention: { outputEncodedBytes: 104 * MiB, maxOutputEncodedBytes: 128 * MiB, eventRows: 7, atCapacity: false } });
         await legacy.page.waitForFunction(() => /al 81 %/.test(document.querySelector('#notice-text')?.textContent ?? ''));

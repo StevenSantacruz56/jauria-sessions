@@ -49,6 +49,11 @@ test('a threshold notice left on screen is stale once the history went back belo
   assert.equal(staleHistoryAlert(historyFullNotice, at(1000)), false);
   assert.equal(staleHistoryAlert(historyFullNotice, at(990, { outputRejected: true })), false);
   assert.equal(staleHistoryAlert(historyFullNotice, at(500)), true);
+  // The same when it follows «Se liberó…» in one notice.
+  assert.equal(staleHistoryAlert(`${autoPurgeText(2)} ${historyFullNotice}`, at(1000)), false);
+  assert.equal(staleHistoryAlert(`${autoPurgeText(2)} ${historyFullNotice}`, at(500)), true);
+  assert.equal(staleHistoryAlert(`${autoPurgeText(1)} ${eighty}`, at(500)), true);
+  assert.equal(staleHistoryAlert(autoPurgeText(1), at(500)), false, 'the freed notice alone is not a threshold notice');
   assert.equal(staleHistoryAlert('Otra cosa.', at(10)), false);
   assert.equal(staleHistoryAlert(eighty, null), false);
 });

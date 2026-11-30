@@ -204,6 +204,27 @@ try {
         assert.match(notice, /vinculada en Pulso como la original/);
       });
 
+      await t.test('continuing from the Pulso panel sends the very same link request as the common continuation: one link (1.4.1)', async () => {
+        const p0 = 'proyecto-0b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d';
+        const page = await open({ ...lifecycle, projectIds: [p0, 'p1'], mainSessions: { [p0]: 'crash-claude' }, pulsoLinks: [{ sessionId: 'crash-claude', projectId: p0, via: 'project' }] });
+        await page.locator('#open-pulso').click();
+        await page.getByRole('button', { name: /^Abrir tablero Proyecto sintético 1/ }).click();
+        const resume = page.locator('.pulso-board-toolbar').getByRole('button', { name: /Continuar sesión principal/ });
+        await resume.click();
+        await page.waitForFunction(() => (window as any).workbench.sessions.some((s: any) => s.id.startsWith('claude-')));
+        const next: string = await page.evaluate(() => (window as any).workbench.sessions.find((s: any) => s.id.startsWith('claude-')).id);
+        await confirmRunning(page, next);
+        // Both paths link the new session to the project: the panel (its scope) and the common continuation (inherited link).
+        await page.waitForFunction(() => (window as any).workbench.linkCalls.length >= 2, undefined, { timeout: 8000 });
+        await page.waitForTimeout(500);
+        const { linkRequestId } = await import('../../src/pulso-link-id.ts');
+        const expected = { projectId: p0, sessionId: next, requestId: await linkRequestId('resume', next, 'project', p0) };
+        const calls = await page.evaluate(() => (window as any).workbench.linkCalls);
+        assert.equal(calls.length, 2, JSON.stringify(calls));
+        for (const call of calls) assert.deepEqual(call, expected, 'same requestId and same arguments from both paths');
+        assert.deepEqual(await page.evaluate(() => (window as any).workbench.links), [expected], 'one link: the second request reuses the receipt');
+      });
+
       await t.test('a continuation that fails to start is never accepted: the original stays, a retry is a new request (Codex ronda 2, 1)', async () => {
         const page = await open();
         await page.evaluate(() => (window as any).workbench.resumeMode('failed'));

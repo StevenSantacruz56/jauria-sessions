@@ -50,7 +50,7 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
     for (let i = 0; i < (options.closed ?? 1); i++) sessions.push({ id: `closed-${i}`, title: `Historial ${i + 1}`, kind: kinds[i % kinds.length], cwd: `/synthetic/closed-${i}`, status: 'exited', rows: 24, cols: 80 });
     for (const extra of options.sessions ?? []) sessions.push({ rows: 24, cols: 80, ...extra });
     const projects = Array.from({ length: options.projects ?? 3 }, (_, i) => options.projectIds?.[i] ?? `p${i}`).map((id, i) => ({ id, title: `Proyecto sintético ${i + 1}`, mainSessionId: options.mainSessions?.[id] ?? null, done: i % 3, total: 4 }));
-    const links: any[] = [];
+    const links: any[] = []; const linkCalls: any[] = [];
     let resumeMode: 'ok' | 'failed' = 'ok';
     const events: any[] = []; const resizes: any[] = []; const inputs: any[] = []; const calls: any[] = []; const native: any[] = [];
     let settings: any = { schemaVersion: 2, maxConcurrentSessions: options.limit ?? 8, maxSupportedSessions: 8, pulsoAutoAccess: true };
@@ -66,7 +66,7 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
     let failNextStart: string | false = false; let stopMode: 'stopped' | 'needs_attention' | 'hang' | 'reject' = 'stopped';
     let telemetry: any = options.telemetry ?? {};
     let tools: any[] = [{ tool: 'claude', available: true, version: '2.1.325 (Claude Code)', path: '/synthetic/bin/claude' }, { tool: 'codex', available: false }];
-    w.workbench = { out, resizes, inputs, calls, native, sessions, links, resumeMode(mode: typeof resumeMode) { resumeMode = mode; },
+    w.workbench = { out, resizes, inputs, calls, native, sessions, links, linkCalls, resumeMode(mode: typeof resumeMode) { resumeMode = mode; },
       setTelemetry(value: any) { telemetry = value; }, setRetention(value: any) { retention = value; }, get retention() { return retention; },
       remove(id: string) { const index = sessions.findIndex(s => s.id === id); if (index >= 0) sessions.splice(index, 1); }, get settings() { return settings; },
       setStatus(id: string, value: string) { sessions.find(s => s.id === id).status = value; }, failStart(error = 'No se pudo abrir la carpeta sintética.') { failNextStart = error; },
@@ -106,11 +106,18 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
         // Pulso's identifier rule (runner pulso_store.rs `id()`): at most 80 characters of [A-Za-z0-9_.-].
         if (a.op === 'link' && !(typeof a.args.requestId === 'string' && a.args.requestId.length <= 80 && /^[A-Za-z0-9_.-]+$/.test(a.args.requestId))) return { ok: false, error: 'invalid requestId length' };
         if (a.op === 'link' && w.workbench.failLinks.includes(a.args.projectId ?? a.args.itemId)) return { ok: false, error: 'Pulso no confirmó el vínculo sintético.' };
-        if (a.op === 'link') { links.push(structuredClone(a.args)); return { ok: true, result: { link: { id: `link-${links.length}`, ...a.args } } }; }
+        if (a.op === 'link') {
+          // Like Pulso's receipts: a repeated requestId with the same body returns the same link; another body is refused.
+          linkCalls.push(structuredClone(a.args));
+          const index = links.findIndex(l => l.requestId === a.args.requestId);
+          if (index >= 0) return JSON.stringify(links[index]) === JSON.stringify(a.args) ? { ok: true, result: { link: { id: `link-${index + 1}`, ...a.args } } } : { ok: false, error: 'requestId reused with another body' };
+          links.push(structuredClone(a.args)); return { ok: true, result: { link: { id: `link-${links.length}`, ...a.args } } };
+        }
         if (a.op === 'revision') return { ok: true, result: { revision: 1 } };
         if (a.op === 'projects' && a.args.archived === true) return { ok: true, result: { projects: [], revision: 1, totalCount: 0, hasMore: false } };
         if (a.op === 'projects') return { ok: true, result: { projects: projects.map(p => ({ id: p.id, title: p.title, plan: '', mainSessionId: null, revision: 1, archived: false, createdAt: 1, updatedAt: 1 })), revision: 1, totalCount: projects.length, hasMore: false } };
         if (a.op === 'policies') return { ok: true, result: { policies: [] } };
+        if (a.op === 'links') return { ok: true, result: { links: links.filter(l => l.projectId === a.args.projectId).map((l, i) => ({ id: `link-${i + 1}`, ...l })) } };
         if (a.op === 'board') return { ok: true, result: { revision: 1, columns: Object.fromEntries(['todo', 'doing', 'waiting', 'done'].map(s => [s, { items: s === 'doing' ? structuredClone((options.boardItems ?? []).filter((item: any) => item.projectId === a.args.projectId)) : [], totalCount: 0, hasMore: false }])) } };
         if (a.op === 'items') return { ok: true, result: { items: [], revision: 1, totalCount: 0, hasMore: false } };
         return { ok: false, error: 'unexpected' };
