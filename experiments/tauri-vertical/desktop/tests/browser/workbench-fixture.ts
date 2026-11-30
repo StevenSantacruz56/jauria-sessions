@@ -35,6 +35,8 @@ export type WorkbenchOptions = {
   purgeConfirms?: boolean;
   /** Runner 1.4.1: announces `historyUsageVersion` and answers `history_usage`. */
   historyUsage?: boolean;
+  /** Runner 1.4.1: announces `historyAutoPurgeVersion`, reports `settings.historyAutoPurge` and answers `set_history_auto_purge`. */
+  historyAutoPurge?: boolean;
 };
 
 export async function installWorkbench(page: Page, options: WorkbenchOptions = {}) {
@@ -51,12 +53,13 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
     const events: any[] = []; const resizes: any[] = []; const inputs: any[] = []; const calls: any[] = []; const native: any[] = [];
     let settings: any = { schemaVersion: 2, maxConcurrentSessions: options.limit ?? 8, maxSupportedSessions: 8, pulsoAutoAccess: true };
     if (options.settingsVersion === 1) settings = { schemaVersion: 1, maxConcurrentSessions: 8, maxSupportedSessions: 8 };
+    else if (options.historyAutoPurge) settings.historyAutoPurge = true;
     const out = (sessionId: string, data: string) => events.push({ seq: events.length + 1, sessionId, kind: 'output', data: btoa(unescape(encodeURIComponent(data))) });
     for (const event of options.history ?? []) events.push({ seq: events.length + 1, ...event });
     const status = () => structuredClone({ pid: 77, generation: 'workbench', ...(options.runnerVersion === null ? {} : { runnerVersion: options.runnerVersion ?? '1.4.0' }),
       pulsoVersion: 1, pulsoBoardVersion: 1, pulsoAvailable: true, pulsoSummaryVersion: 1, pulsoRevisionVersion: 1, pulsoRevision: 1,
       normalTerminalVersion: 1, sessionRenameVersion: 1, ...(options.nativeResume ? { nativeResumeVersion: 1, pulsoBoardCardsVersion: 1 } : {}), telemetryVersion: 1, codexVersion: 1, terminalSessionVersion: 1, claudeNativeConfigVersion: 1, terminalStreamVersion: undefined, nativePermissionsVersion: 1,
-      ...(options.settingsVersion === null ? {} : { settingsVersion: options.settingsVersion ?? 2, settings }), ...(retention ? { retention } : {}), ...(options.historyUsage ? { historyUsageVersion: 1 } : {}), sessions, lastSeq: events.length });
+      ...(options.settingsVersion === null ? {} : { settingsVersion: options.settingsVersion ?? 2, settings }), ...(retention ? { retention } : {}), ...(options.historyUsage ? { historyUsageVersion: 1 } : {}), ...(options.historyAutoPurge ? { historyAutoPurgeVersion: 1 } : {}), sessions, lastSeq: events.length });
     let retention: any = options.retention;
     let failNextStart: string | false = false; let stopMode: 'stopped' | 'needs_attention' | 'hang' | 'reject' = 'stopped';
     let telemetry: any = options.telemetry ?? {};
@@ -120,6 +123,7 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
         }
         if (a.op === 'events') return { ok: true, result: { events: events.filter(e => e.seq > a.args.after).slice(0, a.args.limit ?? 64), lastSeq: events.length, hasMore: false } };
         if (a.op === 'get_settings') return { ok: true, result: structuredClone(settings) };
+        if (a.op === 'set_history_auto_purge' && options.historyAutoPurge) { native.push(['set_history_auto_purge', a.args.enabled]); settings = { ...settings, historyAutoPurge: a.args.enabled }; return { ok: true, result: structuredClone(settings) }; }
         if (a.op === 'set_settings') { native.push(['set_settings', structuredClone(a.args)]); settings = { ...settings, ...a.args }; return { ok: true, result: structuredClone(settings) }; }
         if (a.op === 'resize') { resizes.push(structuredClone(a.args)); const s = sessions.find(s => s.id === a.args.id); if (s) { s.cols = a.args.cols; s.rows = a.args.rows; } return { ok: true, result: { cols: a.args.cols, rows: a.args.rows } }; }
         if (a.op === 'input') { inputs.push(structuredClone(a.args)); return { ok: true, result: {} }; }

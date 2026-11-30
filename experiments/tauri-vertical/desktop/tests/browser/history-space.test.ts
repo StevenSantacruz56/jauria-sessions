@@ -125,6 +125,37 @@ try {
         assert.deepEqual(errors, []);
       });
 
+      await t.test('the runner frees space on its own: «Se liberó…» once per pass, the full notice goes, the switch in Configuración', async () => {
+        const { page, errors } = await open({ open: 1, closed: 2, historyAutoPurge: true, retention: full() });
+        await page.waitForFunction(() => document.querySelector('#notice-text')?.textContent?.startsWith('El historial local está lleno.'));
+        const freed = (revision: number, sessions: number) => page.evaluate(([revision, sessions]) => (window as any).workbench.setRetention({ outputEncodedBytes: 3 * 1024 ** 2, maxOutputEncodedBytes: 128 * 1024 ** 2, eventRows: 400, outputRowLimit: 1000, outputRejected: false, atCapacity: false, automaticPurge: true, automaticPurgeLast: { revision, sessions } }), [revision, sessions]);
+        await freed(1, 1);
+        await page.waitForFunction(() => document.querySelector('#notice-text')?.textContent?.startsWith('Se liberó la salida guardada de 1 sesión terminada'));
+        assert.equal(await page.locator('#notice').evaluate(n => n.classList.contains('error')), false, 'the stale «lleno» error was replaced');
+        await page.locator('#dismiss-notice').click();
+        await staysHidden(page, 2000);
+        await freed(2, 3);
+        await page.waitForFunction(() => document.querySelector('#notice-text')?.textContent?.startsWith('Se liberó la salida guardada de 3 sesiones terminadas'));
+        // The switch: on, applied at once through its own RPC.
+        await page.locator('#dismiss-notice').click();
+        await page.locator('#open-settings').click();
+        await page.waitForFunction(() => document.querySelector('dialog.settings-dialog')?.getAttribute('aria-busy') === 'false');
+        const toggle = page.getByLabel('Borrar automáticamente la salida guardada de sesiones terminadas');
+        assert.equal(await toggle.isChecked(), true);
+        assert.equal(await toggle.isDisabled(), false);
+        await toggle.uncheck();
+        await page.waitForFunction(() => (window as any).workbench.native.some((n: any) => Array.isArray(n) && n[0] === 'set_history_auto_purge' && n[1] === false));
+        assert.equal(await toggle.isChecked(), false);
+        assert.deepEqual(errors, []);
+        // A 1.4.0 runner: the switch is there, disabled, and says why.
+        const old = await open({ open: 1, closed: 1 });
+        await old.page.locator('#open-settings').click();
+        await old.page.waitForFunction(() => document.querySelector('dialog.settings-dialog')?.getAttribute('aria-busy') === 'false');
+        assert.equal(await old.page.getByLabel('Borrar automáticamente la salida guardada de sesiones terminadas').isDisabled(), true);
+        assert.equal(await old.page.getByText('No disponible con este runner.').isVisible(), true);
+        assert.deepEqual(old.errors, []);
+      });
+
       await t.test('a 1.3.x runner: missing keys are left out, nothing breaks; without retention it says so', async () => {
         const legacy = await open({ open: 1, closed: 1, runnerVersion: '1.3.3', retention: { outputEncodedBytes: 104 * MiB, maxOutputEncodedBytes: 128 * MiB, eventRows: 7, atCapacity: false } });
         await legacy.page.waitForFunction(() => /al 81 %/.test(document.querySelector('#notice-text')?.textContent ?? ''));

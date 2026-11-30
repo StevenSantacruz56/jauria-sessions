@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { TerminalStreamCursor, HistoryQuotaWarnings, historyUsage, deferTerminalGap, terminalFramesPayload, terminalGapNotice, validateFrames, historyLabel, historyReasonLabel, isLocalHistoryLimit, type TerminalFrame } from '../src/terminal-stream.ts';
+import { TerminalStreamCursor, purgedMarkerText, HistoryQuotaWarnings, historyUsage, deferTerminalGap, terminalFramesPayload, terminalGapNotice, validateFrames, historyLabel, historyReasonLabel, isLocalHistoryLimit, type TerminalFrame } from '../src/terminal-stream.ts';
 const resize = (index = 1): TerminalFrame => ({index,kind:'resize',data:{rows:24,cols:80}});
 const output = (index: number): TerminalFrame => ({index,kind:'output',data:btoa('\x1b[6n')});
 test('history reasons use plain Spanish and never echo unknown backend codes',()=>{
@@ -10,10 +10,19 @@ test('history reasons use plain Spanish and never echo unknown backend codes',()
     ['io','Almacenamiento no disponible'],
     ['queue_overflow','El guardado no siguió el ritmo de la salida'],
     ['explicit_purge','Historial eliminado'],
+    ['automatic_purge','Salida eliminada automáticamente para liberar espacio'],
     ['reader_error','Salida incompleta'],
   ]) assert.equal(historyReasonLabel(reason),label);
   for (const reason of [undefined,'','unknown_tail','unexpected_internal_code','<backend detail>']) {
     assert.equal(historyReasonLabel(reason),'No se pudo conservar toda la salida');
+  }
+});
+test('a purged marker says whether the runner removed it on its own or someone did',()=>{
+  const marker = (reason: string) => JSON.stringify({firstSeq:2,lastSeq:9,reason});
+  assert.match(purgedMarkerText(marker('automatic_history_purge')),/eliminada automáticamente para liberar espacio/);
+  assert.doesNotMatch(purgedMarkerText(marker('automatic_history_purge')),/explícitamente/);
+  for (const data of [marker('explicit_history_purge'),marker('explicit_final_history_compaction'),'{}','not json','null']) {
+    assert.equal(purgedMarkerText(data),'\r\n[Historial eliminado explícitamente; este tramo ya no está disponible.]\r\n',data);
   }
 });
 function sink() {
