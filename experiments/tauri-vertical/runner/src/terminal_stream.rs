@@ -117,6 +117,14 @@ struct Shared {
     wake: Condvar,
     config: Config,
     generation: String,
+    /// Automatic retention worker (auto_purge.rs), told after archived writes.
+    retention: Mutex<Option<Arc<crate::auto_purge::Wake>>>,
+}
+impl Shared {
+    fn retention(&self, signal: impl FnOnce(&crate::auto_purge::Wake)) {
+        let wake = self.retention.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(wake) = wake { signal(&wake); }
+    }
 }
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Memory> {
@@ -149,7 +157,7 @@ impl TerminalStreams {
                 ring_order: BTreeMap::new(), ring_bytes: 0, pending_bytes: 0,
                 pending_frames: 0, metadata_bytes: 0, serial: 0,
                 global_failure: None, stop: None }),
-            wake: Condvar::new(), config, generation,
+            wake: Condvar::new(), config, generation, retention: Mutex::new(None),
         });
         let weak = Arc::downgrade(&shared);
         let (tx, rx) = mpsc::channel();
@@ -323,15 +331,27 @@ impl TerminalStreams {
         self.shared.wake.notify_one();
     }
 
+    /// After each archived batch that leaves the history at 80 % or more (or a
+    /// quota rejection), and after each persisted final checkpoint, the writer
+    /// signals this worker. The check runs on the writer thread, after its
+    /// write and outside the memory mutex; `output()` never does it.
+    pub fn set_retention_wake(&self, wake: Arc<crate::auto_purge::Wake>) {
+        *self.shared.retention.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
+    }
+
     /// Call only after Store purge succeeds and ensure_purgeable has sealed it.
-    pub fn purged(&self, id: &str) {
+    pub fn purged(&self, id: &str) { self.purged_with(id, "explicit_purge"); }
+
+    /// Same as `purged`, with the reason the history reports: `explicit_purge`
+    /// or `automatic_purge` (the automatic retention worker).
+    pub fn purged_with(&self, id: &str, reason: &'static str) {
         let mut m = self.shared.lock();
         if !m.sessions.get(id).is_some_and(|s| s.purging && s.finished &&
             s.pending_frames == 0 && !s.marker_inflight) { return; }
         while !m.sessions[id].ring.is_empty() { evict(&mut m, id); }
         let s = m.sessions.get_mut(id).unwrap();
         s.missing = Some(1);
-        s.reason = Some("explicit_purge");
+        s.reason = Some(reason);
         s.durable = 0;
         s.complete = false;
         s.revision += 1;
@@ -584,6 +604,14 @@ fn archive(shared: &Shared, store: &mut Store, batch: Batch) {
             s.archived_rows >= shared.config.archive_rows
     };
     let result = if local_limit { None } else { Some(retry_busy(shared, || store.provider_event(&batch.id, &batch.payload))) };
+    // Automatic retention: one primary-key read after a committed batch, never
+    // in output(). A quota rejection also wakes the worker.
+    let pressure = match &result {
+        Some(Ok(())) => store.history_pressure().unwrap_or(false),
+        Some(Err(error)) => Store::history_error_reason(error) == "quota",
+        None => false,
+    };
+    if pressure { shared.retention(|wake| wake.pressure()); }
     let mut m = shared.lock();
     let s = m.sessions.get_mut(&batch.id).unwrap();
     for f in &batch.frames {
@@ -658,6 +686,10 @@ fn marker(shared: &Shared, store: &mut Store, mut task: Marker) {
         task.row["detail"]["history"]["state"] = json!("complete");
     }
     let result = retry_busy(shared, || store.native_checkpoint(&task.row));
+    // A persisted final state can make this session a purge candidate.
+    if result.is_ok() && task.row["status"].as_str().is_some_and(crate::storage::final_status) {
+        shared.retention(|wake| wake.finished());
+    }
     let mut m = shared.lock();
     let s = m.sessions.get_mut(&task.id).unwrap();
     s.marker_inflight = false;
@@ -779,8 +811,54 @@ mod tests {
             memory: Mutex::new(Memory { sessions: BTreeMap::new(), order: VecDeque::new(),
                 ring_order: BTreeMap::new(), ring_bytes: 0, pending_bytes: 0,
                 pending_frames: 0, metadata_bytes: 0, serial: 0, global_failure: None, stop: None }),
-            wake: Condvar::new(), config, generation: "test-generation".into(),
+            wake: Condvar::new(), config, generation: "test-generation".into(), retention: Mutex::new(None),
         }), done: Mutex::new(None) }
+    }
+
+    /// The automatic pass (runner_auto_purge.rs) uses exactly these steps: seal,
+    /// checkpoint the observed row, auto_purge_final_output, purged_with.
+    #[test]
+    fn auto_purge_waits_for_native_archive_and_fences_checkpoint() {
+        let t = manual(Config::default());
+        let mut store = db(&["a"]);
+        let wake = Arc::new(crate::auto_purge::Wake::default());
+        t.set_retention_wake(wake.clone());
+        store.set_test_limits(1024*1024, 20, 1).unwrap();
+        t.register(row("a")).unwrap();
+        for n in 0..16 { t.output("a", format!("line {n}\n").as_bytes()); let b = next_batch(&t); archive(&t.shared, &mut store, b); }
+        // 80 % of the 19 retained rows reached after a committed batch: the writer signals.
+        assert!(wake.wait(Duration::from_millis(1)).pressure);
+        t.output("a", b"in flight");
+        t.finish("a", "exited", json!({"exitCode":0}));
+        let batch = next_batch(&t);
+        // A batch in flight: the pass must not seal it (it tries the next candidate).
+        assert!(t.ensure_purgeable("a").is_err(), "batch in flight");
+        archive(&t.shared, &mut store, batch);
+        let task = take_marker(&t);
+        assert!(task.can_complete, "this final checkpoint would declare the archive complete");
+        assert!(t.ensure_purgeable("a").is_err(), "checkpoint in flight");
+        marker(&t.shared, &mut store, task);
+        assert!(wake.wait(Duration::from_millis(1)).finished, "a persisted final state wakes the worker");
+        assert_eq!(t.session("a").unwrap()["history"]["state"], "complete");
+        // Now the pass seals, checkpoints the observed row and purges.
+        t.ensure_purgeable("a").unwrap();
+        store.native_checkpoint(&t.session("a").unwrap()).unwrap();
+        assert!(store.auto_purge_final_output("a").unwrap().is_some());
+        t.purged_with("a", "automatic_purge");
+        let live = t.session("a").unwrap();
+        assert_eq!(live["history"]["state"], "incomplete");
+        assert_eq!(live["history"]["reason"], "automatic_purge");
+        drain(&t, &mut store);
+        // The checkpoint written after the purge never claims the removed range is complete.
+        let saved = store.session("a").unwrap().unwrap();
+        assert_eq!(saved["detail"]["terminalStream"]["history"]["state"], "incomplete");
+        assert_eq!(saved["detail"]["terminalStream"]["history"]["reason"], "automatic_purge");
+        assert_eq!(saved["detail"]["terminalStream"]["durableFrame"], 0);
+        let provider: i64 = store.0.query_row("SELECT COUNT(*) FROM events WHERE session_id='a' AND kind='provider'", [], |r| r.get(0)).unwrap();
+        assert_eq!(provider, 0);
+        let reason: String = store.0.query_row("SELECT json_extract(data,'$.reason') FROM events WHERE kind='purged'", [], |r| r.get(0)).unwrap();
+        assert_eq!(reason, "automatic_history_purge");
+        check_bounds(&t);
     }
     fn next_batch(t: &TerminalStreams) -> Batch {
         let mut m = t.shared.lock();

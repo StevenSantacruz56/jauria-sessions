@@ -1,0 +1,103 @@
+//! Automatic retention of final sessions' saved output (1.4.1): the wake-up
+//! signal of the single worker and the summary `status.retention` publishes.
+//!
+//! Signals only set a flag under a short mutex and notify; they never touch
+//! SQLite, so the archive writer and the structured Codex path can raise them
+//! after a write without waiting. The pass itself lives in `runner_auto_purge.rs`.
+use serde_json::{Value, json};
+use std::{sync::{Condvar, Mutex}, time::Duration};
+
+/// Backup check when no signal arrives (a missed wake-up, a quota changed by
+/// hand). Cheap: one `storage_meta` read when nothing is near the limit.
+pub const BACKUP_CHECK: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct Flags { pressure: bool, finished: bool, stop: bool }
+
+#[derive(Default)]
+struct Summary { revision: u64, sessions: u64, rows: i64, bytes: i64 }
+
+/// What woke the worker. A timeout is reported as `pressure` (backup check).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Woken { pub pressure: bool, pub finished: bool, pub stop: bool }
+
+#[derive(Default)]
+pub struct Wake { flags: Mutex<Flags>, cv: Condvar, summary: Mutex<Summary> }
+
+impl Wake {
+    /// Rows or bytes reached 80 % of their quota, or output was rejected.
+    pub fn pressure(&self) { self.set(|f| f.pressure = true); }
+    /// A session reached a persisted final state (or the setting was enabled):
+    /// candidates may exist now even if the last pass found none.
+    pub fn finished(&self) { self.set(|f| f.finished = true); }
+    pub fn stop(&self) { self.set(|f| f.stop = true); }
+
+    fn set(&self, change: impl FnOnce(&mut Flags)) {
+        change(&mut self.flags.lock().unwrap_or_else(|e| e.into_inner()));
+        self.cv.notify_all();
+    }
+
+    /// Waits for a signal (or `timeout`, reported as pressure) and clears it.
+    pub fn wait(&self, timeout: Duration) -> Woken {
+        let mut flags = self.flags.lock().unwrap_or_else(|e| e.into_inner());
+        if !(flags.pressure || flags.finished || flags.stop) {
+            let (next, result) = self.cv.wait_timeout(flags, timeout).unwrap_or_else(|e| e.into_inner());
+            flags = next;
+            if result.timed_out() { flags.pressure = true; }
+        }
+        let woken = Woken { pressure: flags.pressure, finished: flags.finished, stop: flags.stop };
+        flags.pressure = false; flags.finished = false;
+        woken
+    }
+
+    /// Pause between passes; other signals stay pending. True on stop.
+    pub fn rest(&self, pause: Duration) -> bool {
+        let flags = self.flags.lock().unwrap_or_else(|e| e.into_inner());
+        let (flags, _) = self.cv.wait_timeout_while(flags, pause, |f| !f.stop).unwrap_or_else(|e| e.into_inner());
+        flags.stop
+    }
+
+    /// Records a pass that freed at least one session.
+    pub fn record(&self, sessions: u64, rows: i64, bytes: i64) {
+        if sessions == 0 { return; }
+        let mut summary = self.summary.lock().unwrap_or_else(|e| e.into_inner());
+        summary.revision += 1;
+        *summary = Summary { revision: summary.revision, sessions, rows, bytes };
+    }
+
+    /// `status.retention.automaticPurgeLast`: the last pass of this runner
+    /// generation that freed something, or null. `revision` grows by one per
+    /// such pass, so a window announces each one once.
+    pub fn summary(&self) -> Value {
+        let summary = self.summary.lock().unwrap_or_else(|e| e.into_inner());
+        if summary.revision == 0 { return Value::Null; }
+        json!({"revision":summary.revision,"sessions":summary.sessions,"freedEventRows":summary.rows,"freedOutputEncodedBytes":summary.bytes})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signals_are_consumed_once_and_timeout_is_a_backup_check() {
+        let wake = Wake::default();
+        wake.finished();
+        assert_eq!(wake.wait(Duration::from_secs(5)), Woken { pressure: false, finished: true, stop: false });
+        assert_eq!(wake.wait(Duration::from_millis(1)), Woken { pressure: true, finished: false, stop: false });
+        wake.stop();
+        assert!(wake.wait(Duration::from_secs(5)).stop);
+        assert!(wake.wait(Duration::from_millis(1)).stop, "stop is sticky");
+    }
+
+    #[test]
+    fn summary_counts_only_passes_that_freed_something() {
+        let wake = Wake::default();
+        assert_eq!(wake.summary(), Value::Null);
+        wake.record(0, 0, 0);
+        assert_eq!(wake.summary(), Value::Null);
+        wake.record(1, 188_880, 22_000_000);
+        wake.record(2, 10, 20);
+        assert_eq!(wake.summary(), json!({"revision":2,"sessions":2,"freedEventRows":10,"freedOutputEncodedBytes":20}));
+    }
+}

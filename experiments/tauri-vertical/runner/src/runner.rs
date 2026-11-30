@@ -163,6 +163,9 @@ pub struct Runner {
     settings: crate::app_settings::AppSettings,
     pulso: Option<Arc<crate::pulso::Service>>,
     pub(crate) attention: Arc<crate::agent_attention::Attention>,
+    /// Automatic retention of final sessions' saved output (runner_auto_purge.rs).
+    retention: Arc<crate::auto_purge::Wake>,
+    retention_worker: Mutex<Option<thread::JoinHandle<()>>>,
     // Per-instance fault injection: never change process-wide environment or inventory.
     #[cfg(test)]
     inventory: Arc<dyn Fn(u32) -> Result<Vec<u32>> + Send + Sync>,
@@ -240,9 +243,14 @@ impl Runner {
             Ok(service) => { service.set_auto_enabled(settings.pulso_auto_access()); Some(service) },
             Err(_) => { eprintln!("Pulso no disponible; las terminales siguen operativas. Conserva sus datos y revisa el módulo."); None },
         };
-        Ok(Self {data_dir, socket, token, generation, terminal_streams, settings, pulso, attention, status_cache:Mutex::new(Value::Null), _lock:lock, db, owned:Mutex::new(HashMap::new()), mutations:Arc::new(Mutex::new(())), workspace_mutations:Mutex::new(()), quitting:AtomicBool::new(false), quota_cache:Mutex::new(json!({"codex":{"available":false,"error":"Pulsa actualizar para consultar"},"claude":{"available":false,"error":"Sin consultar"}})), quota_refreshing:AtomicBool::new(false), quota_task:Mutex::new(None),codex_jobs:Mutex::new(HashMap::new()), resources:Mutex::new(crate::resources::ResourcesSampler::default()),
+        let retention=Arc::new(crate::auto_purge::Wake::default());
+        terminal_streams.set_retention_wake(retention.clone());
+        let runner=Self {data_dir, socket, token, generation, terminal_streams, settings, pulso, attention, retention, retention_worker:Mutex::new(None), status_cache:Mutex::new(Value::Null), _lock:lock, db, owned:Mutex::new(HashMap::new()), mutations:Arc::new(Mutex::new(())), workspace_mutations:Mutex::new(()), quitting:AtomicBool::new(false), quota_cache:Mutex::new(json!({"codex":{"available":false,"error":"Pulsa actualizar para consultar"},"claude":{"available":false,"error":"Sin consultar"}})), quota_refreshing:AtomicBool::new(false), quota_task:Mutex::new(None),codex_jobs:Mutex::new(HashMap::new()), resources:Mutex::new(crate::resources::ResourcesSampler::default()),
             #[cfg(test)] inventory: Arc::new(session_survivors),
-        })
+        };
+        // Persisted states are reconciled above; no connection is served yet.
+        runner.auto_purge_at_open();
+        Ok(runner)
     }
 
     fn inventory(&self, sid: u32) -> Result<Vec<u32>> {
@@ -269,6 +277,7 @@ impl Runner {
         }
         let listener = UnixListener::bind(&self.socket)?;
         fs::set_permissions(&self.socket, fs::Permissions::from_mode(0o600))?;
+        self.start_auto_purge_worker();
         listener.set_nonblocking(true)?;
         let clients = Arc::new(AtomicUsize::new(0));
         let mut accept_error = None;
@@ -315,6 +324,7 @@ impl Runner {
     // never authorize new work; recovering their guard here only stops custody.
     fn cleanup_owned(&self) {
         self.quitting.store(true, Ordering::Release);
+        self.retention.stop();
         let _workspace = self.workspace_mutations.lock().unwrap_or_else(|error|error.into_inner());
         let _guard = self.mutations.lock().unwrap_or_else(|error|error.into_inner());
         if let Some(pulso)=&self.pulso { pulso.shutdown(); }
@@ -331,6 +341,8 @@ impl Runner {
         // Release both gates before joining; quitting already fences every new writer.
         drop(_guard);drop(_workspace);
         for (_,job) in codex_jobs {let _=job.worker.join();}
+        // A pass checks `quitting` before each victim; at most one purge finishes.
+        if let Some(worker)=self.retention_worker.lock().unwrap().take(){let _=worker.join();}
         // Join the bounded account-query task so its child is reaped before the
         // supervisor exits. No query runs while holding the session mutation lock.
         if let Some(task)=self.quota_task.lock().unwrap().take(){let _=task.join();}
@@ -388,6 +400,16 @@ impl Runner {
             let _guard=self.mutations.lock().unwrap();
             ensure!(!self.quitting.load(Ordering::Acquire),"runner is shutting down");
             return self.settings.set_provider_signals(enabled);
+        }
+        if op == "set_history_auto_purge" {
+            // «Borrar automáticamente la salida guardada de sesiones terminadas».
+            let enabled=crate::rpc_contract::history_auto_purge_args(args).map_err(anyhow::Error::msg)?;
+            let _guard=self.mutations.lock().unwrap();
+            ensure!(!self.quitting.load(Ordering::Acquire),"runner is shutting down");
+            let result=self.settings.set_history_auto_purge(enabled)?;
+            // Turning it on reconsiders the current profile at once.
+            if enabled {self.retention.finished();}
+            return Ok(result);
         }
         if op == "native_binding" {
             let id=args["id"].as_str().context("Falta sesión")?; validate_id(id)?;
@@ -513,6 +535,10 @@ impl Runner {
             result["pulsoBoardCardsVersion"]=json!(1);
             result["sessionEventsVersion"]=json!(1);
             result["historyUsageVersion"]=json!(1);
+            // 1.4.1: automatic retention. Effective setting and the last pass that
+            // freed something, from memory: current even with the cached fallback.
+            result["historyAutoPurgeVersion"]=json!(1);
+            self.retention_into(&mut result["retention"]);
             // In-memory counter published after each Pulso COMMIT; no SQLite here,
             // so it stays current even when the session store uses the cache.
             if let Some(pulso)=self.pulso.as_ref().filter(|p|p.available()) {
@@ -601,9 +627,10 @@ impl Runner {
                 Ok((result,db.ensure_capacity().is_ok()))
             })();
             match result {
-                Ok((value,available))=>{
+                Ok((mut value,available))=>{
                     self.terminal_streams.purged(id);
                     if available {self.terminal_streams.retention_changed();}
+                    self.retention_into(&mut value["retention"]);
                     return Ok(value);
                 }
                 Err(error)=>{self.terminal_streams.cancel_purge(id);return Err(error);}
@@ -629,9 +656,11 @@ impl Runner {
                 self.terminal_streams.release(id);
                 let row=self.terminal_streams.session(id).context("session missing")?;
                 self.db.lock().unwrap().native_checkpoint(&row)?;
+                self.retention.finished();
                 return Ok(row);
             }
             self.db.lock().unwrap().state(id,"released",json!({"reason":"explicit operator acknowledgement; no process was signaled; history retained"}))?;
+            self.retention.finished();
             return self.db.lock().unwrap().session(id)?.context("session missing");
         }
         if op == "stop" && child.is_none() {
@@ -1579,6 +1608,7 @@ mod cleanup_tests {
 }
 
 #[path="runner_codex.rs"] mod codex;
+#[path="runner_auto_purge.rs"] mod auto_purge;
 
 #[cfg(test)]
 mod session_admission_tests {
