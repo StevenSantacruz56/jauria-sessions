@@ -73,7 +73,10 @@ try{
    await install(page);await page.goto(url);await page.locator('#open-pulso').waitFor({state:'visible'});await page.waitForFunction(()=>!(document.querySelector('#open-pulso')as HTMLButtonElement).disabled);
    await page.locator('#session-list').getByRole('button',{name:/Plan sintético · Integración/}).click();
    await page.locator('#toggle-split').click();await page.waitForTimeout(300);await page.evaluate(()=>{const f=(window as any).pulsoFixture;f.original=document.querySelector('.xterm');f.output(Array.from({length:120},(_,i)=>`Synthetic line ${i}`).join('\r\n')+'\r\n');});
-   await page.waitForTimeout(500);await page.evaluate(()=>{const viewport=document.querySelector('.xterm-viewport')as HTMLElement;viewport.scrollTop=200;(window as any).pulsoFixture.scroll=viewport.scrollTop;});
+   await page.waitForFunction(()=>{const viewport=document.querySelector('.xterm-viewport')as HTMLElement|null;return !!viewport&&viewport.scrollHeight-viewport.clientHeight>=400;},undefined,{timeout:10_000});
+   await page.waitForFunction(()=>{const viewport=document.querySelector('.xterm-viewport')as HTMLElement;viewport.scrollTop=200;return viewport.scrollTop===200;},undefined,{timeout:5_000});
+   await page.waitForTimeout(300);await page.evaluate(()=>{const viewport=document.querySelector('.xterm-viewport')as HTMLElement;(window as any).pulsoFixture.scroll=viewport.scrollTop;});
+   assert.equal(await page.evaluate(()=>(window as any).pulsoFixture.scroll),200,'the reading position is set inside the scrollback before opening Pulso');
    const prior=await page.evaluate(()=>(window as any).pulsoFixture.resizes.length);
    await page.locator('#open-pulso').click();await page.getByRole('button',{name:'Integrar Pulso en Jauria',exact:true}).click();
    assert.equal(await page.locator('dialog[open]').count(),0,'project tab opens only the board');
