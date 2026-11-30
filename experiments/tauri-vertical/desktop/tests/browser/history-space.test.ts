@@ -169,9 +169,12 @@ try {
         await page.evaluate(() => (window as any).workbench.setRetention({ outputEncodedBytes: 3 * 1024 ** 2, maxOutputEncodedBytes: 128 * 1024 ** 2, eventRows: 1004, outputRowLimit: 1000, outputRejected: true, atCapacity: true, automaticPurge: true, automaticPurgeLast: { revision: 2, sessions: 2 } }));
         await page.waitForFunction(() => /^Se liberó la salida guardada de 2 sesiones terminadas.*El historial local está lleno\./.test(document.querySelector('#notice-text')?.textContent ?? ''));
         assert.equal(await page.locator('#notice').evaluate(n => n.classList.contains('error')), true);
-        // Once below the thresholds, that combined notice is stale and goes.
+        // Once below the thresholds the threshold part is stale: only «Se liberó…» stays.
         await page.evaluate(() => (window as any).workbench.setRetention({ outputEncodedBytes: 3 * 1024 ** 2, maxOutputEncodedBytes: 128 * 1024 ** 2, eventRows: 300, outputRowLimit: 1000, outputRejected: false, atCapacity: false, automaticPurge: true, automaticPurgeLast: { revision: 2, sessions: 2 } }));
-        await page.waitForFunction(() => document.querySelector<HTMLElement>('#notice')!.hidden);
+        await page.waitForFunction(() => !/El historial local está/.test(document.querySelector('#notice-text')?.textContent ?? ''));
+        assert.match(await noticeText(page) ?? '', /^Se liberó la salida guardada de 2 sesiones terminadas[^]*archivos\.$/);
+        assert.equal(await page.locator('#notice').evaluate(n => n.classList.contains('error')), false);
+        assert.deepEqual(await page.locator('#notice-actions button').allTextContents(), []);
         assert.deepEqual(errors, []);
       });
 

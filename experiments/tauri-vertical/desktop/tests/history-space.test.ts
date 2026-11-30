@@ -16,7 +16,7 @@ async function load(entry: string) {
   await build({ entryPoints: [entry], bundle: true, platform: 'node', format: 'esm', outfile, logLevel: 'error' });
   return import(pathToFileURL(outfile).href);
 }
-const { AutoPurgeNotices, HistorySpaceAlerts, autoPurgeText, historyAlertText, historyFill, historyFillLine, historyFullNotice, orderFreeSpace, staleHistoryAlert, tallyEvents, usageLabel } = await load('src/history-space.ts');
+const { AutoPurgeNotices, HistorySpaceAlerts, autoPurgeText, freedPart, historyAlertText, historyFill, historyFillLine, historyFullNotice, orderFreeSpace, staleHistoryAlert, tallyEvents, usageLabel } = await load('src/history-space.ts');
 
 test('the runner automatic purge is announced once per pass, with the right number', () => {
   assert.match(autoPurgeText(1), /^Se liberó la salida guardada de 1 sesión terminada /);
@@ -54,6 +54,12 @@ test('a threshold notice left on screen is stale once the history went back belo
   assert.equal(staleHistoryAlert(`${autoPurgeText(2)} ${historyFullNotice}`, at(500)), true);
   assert.equal(staleHistoryAlert(`${autoPurgeText(1)} ${eighty}`, at(500)), true);
   assert.equal(staleHistoryAlert(autoPurgeText(1), at(500)), false, 'the freed notice alone is not a threshold notice');
+  // What stays when the threshold part goes.
+  assert.equal(freedPart(`${autoPurgeText(2)} ${historyFullNotice}`), autoPurgeText(2));
+  assert.equal(freedPart(`${autoPurgeText(1)} ${eighty}`), autoPurgeText(1));
+  assert.equal(freedPart(historyFullNotice), null);
+  assert.equal(freedPart(eighty), null);
+  assert.equal(freedPart(autoPurgeText(3)), null, 'nothing to strip');
   assert.equal(staleHistoryAlert('Otra cosa.', at(10)), false);
   assert.equal(staleHistoryAlert(eighty, null), false);
 });
