@@ -26,6 +26,16 @@ pub(super) const OPEN_BUDGET: Duration = Duration::from_millis(1500);
 /// (tests/history_auto_purge_rpc.rs, measure_opening_with_interleaved_victims).
 /// 40,000 is also the native per-session archive cap.
 pub(super) const OPEN_INLINE_MAX_ROWS: i64 = 40_000;
+/// With live sessions, the most purged ranges one victim may have. The cost of
+/// a purge grows with its ranges (one per run of the session's output that other
+/// sessions' events interrupt); 40,000 single-row ranges measured 0.24 s in
+/// release and 0.57 s in debug, well under the archive writer's 2 s busy retry.
+/// Contiguous output is one range, whatever its size.
+#[cfg(not(test))]
+pub(super) const LIVE_MAX_RANGES: i64 = 40_000;
+/// Unit tests exercise the same rule with a handful of ranges.
+#[cfg(test)]
+pub(super) const LIVE_MAX_RANGES: i64 = 10;
 
 #[derive(Debug, Default)]
 pub(super) struct Pass {
@@ -70,6 +80,13 @@ impl Runner {
             // Opening: a victim too large to purge in time is the worker's, and so is
             // everything after it (the order stays oldest first).
             if deadline.is_some() && self.db.lock().unwrap().saved_output_rows(&id)? > OPEN_INLINE_MAX_ROWS { pass.deferred = true; return Ok(pass); }
+            // While sessions are live, a victim whose purge would hold the store for
+            // long (many interleaved ranges) waits: the archive writer of live
+            // sessions gives up a busy write after 2 s. It is tried again when a
+            // session ends (or at the backup check); younger victims go meanwhile.
+            if deadline.is_none() && self.has_live_sessions() && self.db.lock().unwrap().purge_ranges(&id)? > LIVE_MAX_RANGES {
+                self.retention.mark_failed(&id); continue;
+            }
             #[cfg(test)]
             if let Some(hook) = &*self.test_hooks.before_victim_gate.lock().unwrap() { hook(); }
             let _guard = self.mutations.lock().unwrap();
@@ -107,6 +124,12 @@ impl Runner {
         }
         pass.exhausted = !draining && !self.db.lock().unwrap().below_low_watermark()?;
         Ok(pass)
+    }
+
+    /// A native session of this generation not yet final, or a running Codex worker.
+    fn has_live_sessions(&self) -> bool {
+        self.terminal_streams.sessions().iter().any(|s| !s["status"].as_str().is_some_and(crate::storage::final_status))
+            || self.codex_jobs.lock().unwrap().values().any(|job| !job.worker.is_finished())
     }
 
     /// `retention.automaticPurge` is the effective setting (Store does not know
@@ -296,6 +319,34 @@ mod tests {
         assert_eq!(pass.sessions, 1);
         assert_eq!(saved(&r, "n"), 0);
         assert_eq!(r.terminal_streams.session("n").unwrap()["history"]["reason"], "automatic_purge");
+        Ok(())
+    }
+
+    #[test]
+    fn with_live_sessions_a_victim_of_many_ranges_waits_and_younger_ones_go() -> Result<()> {
+        let (_tmp, r) = fixture()?;
+        let live = json!({"id":"live","title":"live","kind":"fixture","status":"running","rows":24,"cols":80});
+        r.db.lock().unwrap().insert_native(&live)?;
+        r.terminal_streams.register(live)?;
+        {
+            let mut db = r.db.lock().unwrap();
+            db.insert(&json!({"id":"victim","title":"victim","kind":"fixture","status":"running","rows":24,"cols":80}))?;
+            // Interleaved with another session: one purged range per row.
+            for _ in 0..(LIVE_MAX_RANGES + 5) { db.output("victim", "QUJD")?; db.output("live", "QUJD")?; }
+            db.state("victim", "exited", json!({}))?;
+            assert_eq!(db.purge_ranges("victim")?, LIVE_MAX_RANGES + 5);
+        }
+        ended(&r, "young", 6)?;
+        assert_eq!(r.db.lock().unwrap().purge_ranges("young")?, 1);
+        pressure(&r)?;
+        let pass = r.auto_purge_pass()?;
+        assert_eq!((pass.sessions, saved(&r, "victim"), saved(&r, "young")), (1, LIVE_MAX_RANGES + 5, 0), "the young one goes, the costly one waits");
+        // Once no session is live, it is purged at the next pass a session end triggers.
+        r.terminal_streams.finish("live", "exited", json!({"exitCode":0}));
+        r.retention.finished();
+        pressure(&r)?;
+        assert_eq!(r.auto_purge_pass()?.sessions, 1);
+        assert_eq!(saved(&r, "victim"), 0);
         Ok(())
     }
 

@@ -5,7 +5,7 @@
 //! SQLite, so the archive writer and the structured Codex path can raise them
 //! after a write without waiting. The pass itself lives in `runner_auto_purge.rs`.
 use serde_json::{Value, json};
-use std::{collections::HashSet, sync::{Condvar, Mutex}, time::Duration};
+use std::{collections::HashSet, sync::{Condvar, Mutex}, time::{Duration, Instant}};
 
 /// Backup check when no signal arrives (a missed wake-up, a quota changed by
 /// hand). Cheap: one `storage_meta` read when nothing is near the limit.
@@ -23,7 +23,10 @@ struct Summary { revision: u64, sessions: u64, rows: i64, bytes: i64 }
 pub struct Woken { pub pressure: bool, pub finished: bool, pub stop: bool, pub backup: bool }
 
 #[derive(Default)]
-pub struct Wake { flags: Mutex<Flags>, cv: Condvar, summary: Mutex<Summary>, failed: Mutex<HashSet<String>> }
+pub struct Wake { flags: Mutex<Flags>, cv: Condvar, summary: Mutex<Summary>, failed: Mutex<HashSet<String>>,
+    /// When the last backup check happened (None: not waited yet). The next one
+    /// is due at a fixed interval from it, whatever signals arrive meanwhile.
+    last_backup: Mutex<Option<Instant>> }
 
 impl Wake {
     /// Rows or bytes reached 80 % of their quota, or output was rejected.
@@ -47,18 +50,25 @@ impl Wake {
         self.cv.notify_all();
     }
 
-    /// Waits for a signal (or `timeout`: the backup check, reported as pressure,
-    /// which also forgets failed sessions) and clears it.
-    pub fn wait(&self, timeout: Duration) -> Woken {
+    /// Waits for a signal or the backup check, and clears what it returns. The
+    /// backup check is due `interval` after the previous one (an absolute
+    /// deadline: continuous pressure signals do not postpone it); it is reported
+    /// as pressure and forgets failed sessions.
+    pub fn wait(&self, interval: Duration) -> Woken {
+        let due = {
+            let mut last = self.last_backup.lock().unwrap_or_else(|e| e.into_inner());
+            *last.get_or_insert_with(Instant::now) + interval
+        };
         let mut flags = self.flags.lock().unwrap_or_else(|e| e.into_inner());
-        let mut backup = false;
         if !(flags.pressure || flags.finished || flags.stop) {
-            let (next, result) = self.cv.wait_timeout(flags, timeout).unwrap_or_else(|e| e.into_inner());
-            flags = next;
-            if result.timed_out() {
-                flags.pressure = true; backup = true;
-                self.failed.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            }
+            let left = due.saturating_duration_since(Instant::now());
+            flags = self.cv.wait_timeout(flags, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        let backup = Instant::now() >= due;
+        if backup {
+            flags.pressure = true;
+            *self.last_backup.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            self.failed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         let woken = Woken { pressure: flags.pressure, finished: flags.finished, stop: flags.stop, backup };
         flags.pressure = false; flags.finished = false;
@@ -119,6 +129,28 @@ mod tests {
         wake.mark_failed("s");
         wake.finished();
         assert!(!wake.failed("s"));
+    }
+
+    #[test]
+    fn continuous_pressure_does_not_postpone_the_backup_check() {
+        let wake = Wake::default();
+        wake.pressure();
+        assert!(!wake.wait(BACKUP_CHECK).backup, "the first interval starts now");
+        wake.mark_failed("s");
+        // A signal arrives in every interval; the last check was more than one ago.
+        for _ in 0..3 {
+            *wake.last_backup.lock().unwrap() = Some(Instant::now() - BACKUP_CHECK / 2);
+            wake.pressure();
+            let woken = wake.wait(BACKUP_CHECK);
+            assert!(woken.pressure && !woken.backup);
+        }
+        *wake.last_backup.lock().unwrap() = Some(Instant::now() - BACKUP_CHECK - Duration::from_secs(1));
+        wake.pressure();
+        let woken = wake.wait(BACKUP_CHECK);
+        assert!(woken.backup, "due by the clock, although a signal was pending");
+        assert!(!wake.failed("s"));
+        wake.pressure();
+        assert!(!wake.wait(BACKUP_CHECK).backup, "the next one is an interval later");
     }
 
     #[test]

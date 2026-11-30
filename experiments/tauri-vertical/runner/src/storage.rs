@@ -441,6 +441,13 @@ impl Store {
         Ok(self.0.query_row("SELECT (SELECT COUNT(*) FROM events WHERE session_id=?1 AND kind='output')+(SELECT COUNT(*) FROM events WHERE session_id=?1 AND kind='provider')",[id],|r|r.get(0))?)
     }
 
+    /// Purged ranges an output-only purge of this session would leave: runs of its
+    /// `output`/`provider` rows with consecutive seqs (the same grouping as the purge).
+    pub fn purge_ranges(&self, id: &str) -> Result<i64> {
+        Ok(self.0.query_row("SELECT COUNT(DISTINCT run) FROM (SELECT seq-row_number() OVER (ORDER BY seq) AS run
+            FROM events WHERE session_id=?1 AND kind IN ('output','provider'))",[id],|r|r.get(0))?)
+    }
+
     /// How many saved rows a victim needs now, from the dimension that presses:
     /// - rows at or above 60 %: more than `AUTO_PURGE_ROW_COST`, so each purge
     ///   lowers rows net (a session of 1 or 2 rows could only add rows);
