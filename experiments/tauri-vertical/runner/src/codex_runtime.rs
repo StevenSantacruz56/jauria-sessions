@@ -19,10 +19,12 @@ pub struct Control { pub stop: Arc<AtomicBool>, pub ready:Arc<AtomicBool>, pub t
     pub attention: Option<Arc<crate::agent_attention::Attention>>,
     /// PID of the provider process last spawned for this session (0: none).
     /// A label for telemetry attribution only; never signal or trust it.
-    pub pid: Arc<AtomicU32> }
+    pub pid: Arc<AtomicU32>,
+    /// Automatic retention worker: told when structured history nears its quota.
+    pub retention: Option<Arc<crate::auto_purge::Wake>> }
 pub fn channel(generation: i64) -> (Control, Receiver<Intent>) {
     let (tx, rx) = mpsc::sync_channel(32);
-    (Control { stop: Arc::new(AtomicBool::new(false)), ready:Arc::new(AtomicBool::new(false)), tx, generation, attention: None, pid: Arc::new(AtomicU32::new(0)) }, rx)
+    (Control { stop: Arc::new(AtomicBool::new(false)), ready:Arc::new(AtomicBool::new(false)), tx, generation, attention: None, pid: Arc::new(AtomicU32::new(0)), retention: None }, rx)
 }
 fn lock<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
     m.lock().map_err(|_| anyhow::anyhow!("Actor mutex poisoned"))
@@ -150,7 +152,15 @@ impl Actor<'_> {
         if let Some(t) = &self.turn {
             event["turnId"] = t.identity["turnId"].clone(); event["attemptId"] = t.identity["attemptId"].clone();
         }
-        lock(self.db)?.provider_event(self.sid, &event)?;
+        let (written, pressure) = {
+            let mut db = lock(self.db)?;
+            let written = db.provider_event(self.sid, &event);
+            let pressure = match &written { Ok(()) => db.history_pressure().unwrap_or(false),
+                Err(error) => crate::storage::Store::history_error_reason(error) == "quota" };
+            (written, pressure)
+        };
+        if pressure { if let Some(wake) = &self.control.retention { wake.pressure(); } }
+        written?;
         self.rows += 1; Ok(())
     }
     fn advertise_ready(&mut self){

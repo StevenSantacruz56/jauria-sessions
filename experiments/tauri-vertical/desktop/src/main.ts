@@ -11,9 +11,9 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { mountCodexConversation } from './codex-conversation';
 import './codex-conversation.css';
 import { validateSequence } from './events';
-import { TerminalStreamCursor, isLocalHistoryLimit, deferTerminalGap, terminalFramesPayload, terminalGapNotice, terminalGapLabel, historyLabel, historyReasonLabel, type TerminalStream, type TerminalFrame, type TerminalGap, type TerminalHistory } from './terminal-stream';
+import { TerminalStreamCursor, purgedMarkerText, isLocalHistoryLimit, deferTerminalGap, terminalFramesPayload, terminalGapNotice, terminalGapLabel, historyLabel, historyReasonLabel, type TerminalStream, type TerminalFrame, type TerminalGap, type TerminalHistory } from './terminal-stream';
 import { mountTelemetry } from './telemetry';
-import { HistorySpaceAlerts, historyAlertText, historyFill, historyFillLine, historyMeaning, type HistoryRetention } from './history-space';
+import { AutoPurgeNotices, HistorySpaceAlerts, historyAlertText, historyFill, historyFillLine, historyMeaning, staleHistoryAlert, type HistoryRetention } from './history-space';
 import { mountFreeSpace } from './free-space';
 import { readArchivedFrames } from './view-rebuild';
 import './telemetry.css';
@@ -49,7 +49,7 @@ import { linkRequestId } from './pulso-link-id';
 import { category, categoryLabel, continuation, interruptionDetail, isClosed, isLiveStatus, orderRecent, readDismissed, saveDismissed, withDismissed, readSeenIncidents, saveSeenIncidents, type DismissedSessions } from './session-lifecycle';
 
 type Session = { agent?: unknown; programState?:ProgramState|null; programFinishedUnseen?:boolean; terminalStream?: TerminalStream; detail?: {terminalStream?: TerminalStream; [key:string]:unknown}; transport?:string; codex?:{generation:number;status:string;nativeThreadId:string|null}; id: string; title: string; kind: string; cwd: string | null; workspace?: string | null; status: string; pid?: number; rows: number; cols: number };
-type RunnerStatus = { agentAttentionVersion?: number; agentAttention?: object; settings?: AppSettings; settingsVersion?: number; pulsoVersion?:number; pulsoBoardVersion?:number; pulsoAvailable?:boolean; pulsoRevision?: number; pulsoRevisionVersion?: number; pulsoSummaryVersion?: number; pulsoBoardCardsVersion?: number; nativeResumeVersion?:number; sessionRenameVersion?: number; terminalStreamVersion?: number; sessionEventsVersion?: number; historyUsageVersion?: number; nativePermissionsVersion?: number; runnerVersion?: string; claudeNativeConfigVersion?: number; normalTerminalVersion?: number; pid: number; generation: string; statusVersion?:number; sessions: Session[]; lastSeq: number; retention?: HistoryRetention };
+type RunnerStatus = { agentAttentionVersion?: number; agentAttention?: object; settings?: AppSettings; settingsVersion?: number; pulsoVersion?:number; pulsoBoardVersion?:number; pulsoAvailable?:boolean; pulsoRevision?: number; pulsoRevisionVersion?: number; pulsoSummaryVersion?: number; pulsoBoardCardsVersion?: number; nativeResumeVersion?:number; sessionRenameVersion?: number; terminalStreamVersion?: number; sessionEventsVersion?: number; historyUsageVersion?: number; historyAutoPurgeVersion?: number; nativePermissionsVersion?: number; runnerVersion?: string; claudeNativeConfigVersion?: number; normalTerminalVersion?: number; pid: number; generation: string; statusVersion?:number; sessions: Session[]; lastSeq: number; retention?: HistoryRetention };
 type Event = { seq: number; sessionId: string; kind: string; data: string };
 type View = { outputSeen?: boolean; purgedSeen?: boolean; rebuilding?: boolean; gapDismissed?: number; catchup?: boolean; catchupThrough?: number; archivedOnly?: boolean; stream?: TerminalStreamCursor; streamReplay?: boolean; liveReplayThrough?: number; liveReady?: boolean; session: Session; term: Terminal; fit: FitAddon; host: HTMLDivElement; sentSize: string; lastAttemptSize: string; resizeBusy: boolean; resizeAgain: boolean; input: OrderedInput; disposal: () => void; chat?:ReturnType<typeof mountCodexConversation> };
 type Pane = { root: HTMLElement; host: HTMLElement; trigger: HTMLButtonElement; picker: SessionPicker; id: string | null };
@@ -77,6 +77,7 @@ let smoke = false;
 let renderedSeq = 0;
 let runner: RunnerStatus | null = null;
 const historyAlerts = new HistorySpaceAlerts();
+const autoPurgeNotices = new AutoPurgeNotices({ get: () => localStorage.getItem('aw-auto-purge-seen'), set: value => localStorage.setItem('aw-auto-purge-seen', value) });
 let freeSpace: ReturnType<typeof mountFreeSpace> | undefined;
 const rebuilds = new Map<string, Promise<void>>();
 const nativeConsuming = new Map<string, Promise<void>>();
@@ -667,7 +668,12 @@ function syncHistorySpace() {
   if (freeButton) freeButton.disabled = !connected || !runner;
   if (connected && !connecting && retained) {
     const alert = historyAlerts.sample(retained);
+    // The runner's automatic purge (1.4.1): said once per pass; the free-space list recounts.
+    const freed = autoPurgeNotices.sample(runner?.generation, retained);
+    if (freed) freeSpace?.invalidate();
     if (alert) notice(historyAlertText(alert, retained), alert === 'full' ? 'error' : 'warning', [{ label: 'Liberar espacio…', run: () => openFreeSpace() }]);
+    else if (freed) notice(freed);
+    else if (!$('#notice').hidden && staleHistoryAlert($('#notice-text').textContent, retained)) dismissNotice();
   }
   freeSpace?.refresh();
 }
@@ -1319,7 +1325,7 @@ async function applyArchiveEvent(event: Event, batch: ArchiveBatch, historical: 
     await flushArchive(batch);
     const view=views.get(event.sessionId);
     if (view) view.purgedSeen = true;
-    if (view && view.session.transport!=='app-server') batch.writes.push(new Promise<void>(resolve=>view.term.write('\r\n[Historial eliminado explícitamente; este tramo ya no está disponible.]\r\n',resolve)));
+    if (view && view.session.transport!=='app-server') batch.writes.push(new Promise<void>(resolve=>view.term.write(purgedMarkerText(event.data),resolve)));
   } else if (event.kind === 'resize' || event.kind === 'state') {
     // Geometry/state is an ordering barrier for preceding output.
     await flushArchive(batch);
@@ -2249,6 +2255,11 @@ const settingsPanel = mountSettings({
     if (!connected || connecting) throw new Error('Sin conexión con el runner.');
     const check = workspaceContext();
     const result = await request<AppSettings>('set_provider_signals', { enabled }); check(); return result;
+  },
+  async saveHistoryAutoPurge(enabled) {
+    if (!connected || connecting || runner?.historyAutoPurgeVersion !== 1) throw new Error('Este runner no ofrece el borrado automático.');
+    const check = workspaceContext();
+    const result = await request<AppSettings>('set_history_auto_purge', { enabled }); check(); return result;
   },
   openNotificationSettings: () => invoke<void>('open_notification_settings'),
   getTheme: () => theme.value, setTheme: applyTheme, version: appVersion,

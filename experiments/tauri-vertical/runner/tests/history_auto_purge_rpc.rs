@@ -1,0 +1,188 @@
+//! Automatic retention (1.4.1) through the real runner binary: the pass at
+//! opening, the worker woken by a session that ends, and the preference.
+//! Disposable data dir, socket, token and HOME under /tmp; synthetic sessions
+//! and the PTY fixture only. Never the real profile or the live runner.
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use std::{fs, io::{BufRead, BufReader, Write}, os::unix::{fs::PermissionsExt, net::UnixStream}, path::PathBuf,
+    process::{Child, Command, Stdio}, thread, time::{Duration, Instant}};
+
+const WAIT: Duration = Duration::from_secs(20);
+/// Effective output row quota of a real profile: 200,000 minus the 4,096 lifecycle reserve.
+const OUTPUT_ROWS: i64 = 195_904;
+
+struct Instance { root: tempfile::TempDir, child: Option<Child> }
+
+impl Instance {
+    fn new() -> Self {
+        let root = tempfile::Builder::new().prefix("awap-").tempdir_in("/tmp").unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(root.path().join("home")).unwrap();
+        let mut instance = Self { root, child: None };
+        instance.launch();
+        instance
+    }
+    fn path(&self, name: &str) -> PathBuf { self.root.path().join(name) }
+    fn launch(&mut self) {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aw-runner"));
+        cmd.arg("--data-dir").arg(self.path("data")).arg("--socket").arg(self.path("sock")).arg("--token-file").arg(self.path("token"));
+        cmd.env("HOME", self.path("home")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit());
+        self.child = Some(cmd.spawn().unwrap());
+        let end = Instant::now() + Duration::from_secs(30);
+        while self.try_rpc("status", json!({})).is_none() {
+            assert!(Instant::now() < end, "runner did not become ready");
+            assert!(self.child.as_mut().unwrap().try_wait().unwrap().is_none(), "runner exited at startup");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    fn stop(&mut self) {
+        let Some(mut child) = self.child.take() else { return };
+        let _ = self.try_rpc("shutdown", json!({}));
+        let end = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().ok().flatten().is_none() && Instant::now() < end { thread::sleep(Duration::from_millis(10)); }
+        if child.try_wait().ok().flatten().is_none() { let _ = child.kill(); }
+        let _ = child.wait();
+    }
+    /// The token is read per request and never printed.
+    fn try_rpc(&self, op: &str, args: Value) -> Option<Value> {
+        let token = fs::read_to_string(self.path("token")).ok()?;
+        let mut stream = UnixStream::connect(self.path("sock")).ok()?;
+        stream.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
+        serde_json::to_writer(&mut stream, &json!({"version":1,"token":token,"op":op,"args":args})).ok()?;
+        stream.write_all(b"\n").ok()?;
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).ok()?;
+        serde_json::from_str(&line).ok()
+    }
+    fn rpc(&self, op: &str, args: Value) -> Value {
+        let response = self.try_rpc(op, args).unwrap_or_else(|| panic!("RPC {op}: transport failure"));
+        assert_eq!(response["ok"], true, "RPC {op}: {}", response["error"]);
+        response["result"].clone()
+    }
+    fn retention(&self) -> Value { self.rpc("status", json!({}))["retention"].clone() }
+    fn db(&self) -> Connection {
+        let db = Connection::open(self.path("data/runner.sqlite")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db
+    }
+    fn wait_for(&self, what: &str, mut done: impl FnMut(&Self) -> bool) {
+        let end = Instant::now() + WAIT;
+        while !done(self) {
+            assert!(Instant::now() < end, "timed out waiting for {what}: {}", self.retention());
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+impl Drop for Instance { fn drop(&mut self) { self.stop(); } }
+
+/// A synthetic final session with `rows` saved output rows, written the way a
+/// 1.4.0 runner left the owner's profile. Over-quota rows need the limit lifted
+/// while inserting; it is restored after.
+fn seed(db: &Connection, id: &str, status: &str, rows: usize) {
+    db.execute("INSERT INTO sessions(id,title,kind,status,pid,rows,cols) VALUES(?,?,'terminal',?,NULL,24,80)", params![id, id, status]).unwrap();
+    db.execute("INSERT INTO events(session_id,kind,data) VALUES(?,'state',?)", params![id, json!({"status":status,"detail":{}}).to_string()]).unwrap();
+    let mut insert = db.prepare("INSERT INTO events(session_id,kind,data) VALUES(?,'output','QUJDREVGR0g=')").unwrap();
+    for _ in 0..rows { insert.execute([id]).unwrap(); }
+}
+fn overfill(db: &mut Connection, sessions: &[(&str, &str, usize)]) {
+    let tx = db.transaction().unwrap();
+    tx.execute("UPDATE storage_meta SET max_event_rows=1000000", []).unwrap();
+    for (id, status, rows) in sessions { seed(&tx, id, status, *rows); }
+    tx.execute("UPDATE storage_meta SET max_event_rows=200000,output_rejected=1", []).unwrap();
+    tx.commit().unwrap();
+}
+fn output_rows(db: &Connection, id: &str) -> i64 {
+    db.query_row("SELECT COUNT(*) FROM events WHERE session_id=? AND kind IN ('output','provider')", [id], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn auto_purge_at_open_recovers_an_over_quota_profile_and_new_output_is_saved_again() {
+    let mut app = Instance::new();
+    app.stop();
+    // The owner's case: one old `failed` session with 188,880 rows, the rest recent.
+    overfill(&mut app.db(), &[("old-failed", "failed", 188_880), ("recent", "exited", 7_000), ("open", "running", 100)]);
+    let before: i64 = app.db().query_row("SELECT event_rows FROM storage_meta", [], |r| r.get(0)).unwrap();
+    assert!(before > OUTPUT_ROWS, "fixture is over the quota: {before}");
+    let started = Instant::now();
+    app.launch();
+    let opened = started.elapsed();
+    let retention = app.retention();
+    assert_eq!(retention["automaticPurge"], true);
+    assert!(retention["eventRows"].as_i64().unwrap() * 5 < OUTPUT_ROWS * 3, "below 60 %: {retention}");
+    assert_eq!(retention["outputRejected"], false);
+    assert_eq!(retention["atCapacity"], false);
+    assert_eq!(retention["automaticPurgeLast"]["sessions"], 1, "the oldest final session was enough");
+    assert_eq!(retention["automaticPurgeLast"]["revision"], 1);
+    assert_eq!(output_rows(&app.db(), "old-failed"), 0);
+    assert_eq!(output_rows(&app.db(), "recent"), 7_000, "newer final output kept");
+    // `open` had no PID: reconciled to needs_attention (uncertain), never a candidate.
+    let open = app.rpc("status", json!({}))["sessions"].as_array().unwrap().iter().find(|s| s["id"] == "open").unwrap().clone();
+    assert_eq!(open["status"], "needs_attention");
+    assert_eq!(output_rows(&app.db(), "open"), 100);
+    eprintln!("Apertura con purga de 188.880 filas: {opened:?}");
+    // A new session saves output again.
+    app.rpc("start", json!({"id":"fresh","title":"fresh","kind":"fixture","rows":24,"cols":80}));
+    app.rpc("input", json!({"id":"fresh","data":"ping\n"}));
+    app.wait_for("new output archived", |app| output_rows(&app.db(), "fresh") > 0);
+    let session = app.rpc("status", json!({}))["sessions"].as_array().unwrap().iter().find(|s| s["id"] == "fresh").unwrap().clone();
+    assert_eq!(session["terminalStream"]["history"]["state"], "recording", "{}", session["terminalStream"]);
+    assert_eq!(app.rpc("stop", json!({"id":"fresh"}))["status"], "stopped");
+}
+
+#[test]
+fn ended_session_wakes_the_worker_which_purges_it_once_the_history_is_at_80_percent() {
+    let app = Instance::new();
+    app.rpc("start", json!({"id":"a","title":"a","kind":"fixture","rows":24,"cols":80}));
+    app.rpc("input", json!({"id":"a","data":"ping\n"}));
+    app.wait_for("output archived", |app| output_rows(&app.db(), "a") > 0);
+    // Shrink the quota so the current rows are at about 90 %, leaving room for the end.
+    app.db().execute("UPDATE storage_meta SET max_event_rows=lifecycle_reserve_rows+(event_rows*10+8)/9", []).unwrap();
+    assert!(app.retention()["automaticPurgeLast"].is_null());
+    assert_eq!(app.rpc("stop", json!({"id":"a"}))["status"], "stopped");
+    app.wait_for("automatic purge", |app| !app.retention()["automaticPurgeLast"].is_null());
+    let retention = app.retention();
+    assert_eq!(retention["automaticPurgeLast"]["sessions"], 1);
+    assert_eq!(output_rows(&app.db(), "a"), 0);
+    let session = app.rpc("status", json!({}))["sessions"].as_array().unwrap().iter().find(|s| s["id"] == "a").unwrap().clone();
+    assert_eq!(session["terminalStream"]["history"]["reason"], "automatic_purge", "{}", session["terminalStream"]);
+    let reason: String = app.db().query_row("SELECT json_extract(data,'$.reason') FROM events WHERE session_id='a' AND kind='purged' LIMIT 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(reason, "automatic_history_purge");
+}
+
+#[test]
+fn preference_is_on_by_default_off_is_a_private_file_and_off_purges_nothing() {
+    let mut app = Instance::new();
+    let status = app.rpc("status", json!({}));
+    assert_eq!(status["historyAutoPurgeVersion"], 1);
+    assert_eq!(status["settings"]["historyAutoPurge"], true, "on by default");
+    assert_eq!(status["retention"]["automaticPurge"], true);
+    assert!(status["retention"]["automaticPurgeLast"].is_null());
+    app.rpc("set_settings", json!({"maxConcurrentSessions":3}));
+    let settings_file = fs::read(app.path("data/app-settings.json")).unwrap();
+    assert_eq!(app.rpc("set_history_auto_purge", json!({"enabled":false}))["historyAutoPurge"], false);
+    assert_eq!(app.try_rpc("set_history_auto_purge", json!({"enabled":"no"})).unwrap()["ok"], false);
+    let marker = app.path("data/history-auto-purge-off");
+    let meta = fs::symlink_metadata(&marker).unwrap();
+    assert!(meta.is_file() && meta.permissions().mode() & 0o777 == 0o600 && meta.len() == 0);
+    // app-settings.json stays the schema 2 with its three keys, byte for byte.
+    assert_eq!(fs::read(app.path("data/app-settings.json")).unwrap(), settings_file);
+    let saved: Value = serde_json::from_slice(&settings_file).unwrap();
+    assert_eq!(saved, json!({"schemaVersion":2,"maxConcurrentSessions":3,"pulsoAutoAccess":true}));
+    assert_eq!(app.retention()["automaticPurge"], false);
+    assert_eq!(app.rpc("get_settings", json!({}))["historyAutoPurge"], false);
+    // Off survives a restart and nothing is purged, not even over the quota.
+    app.stop();
+    overfill(&mut app.db(), &[("old", "failed", 196_000)]);
+    app.launch();
+    let retention = app.retention();
+    assert_eq!(retention["automaticPurge"], false);
+    assert_eq!(retention["outputRejected"], true, "the full diagnosis stays");
+    assert!(retention["automaticPurgeLast"].is_null());
+    assert_eq!(output_rows(&app.db(), "old"), 196_000);
+    // Turning it on removes the file and wakes the worker at once.
+    assert_eq!(app.rpc("set_history_auto_purge", json!({"enabled":true}))["historyAutoPurge"], true);
+    assert!(!marker.exists());
+    app.wait_for("purge after enabling", |app| !app.retention()["automaticPurgeLast"].is_null());
+    assert_eq!(output_rows(&app.db(), "old"), 0);
+    assert_eq!(app.retention()["outputRejected"], false);
+}

@@ -106,7 +106,19 @@ const STORAGE_OBJECTS: [&str; 7] = ["storage_meta", "session_states",
     "storage_insert_guard", "storage_insert_count", "storage_delete_count",
     "storage_update_guard", "storage_update_count"];
 
-fn final_status(status: &str) -> bool {
+/// Who removes saved output, recorded in the `purged` marker and the checkpoint.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purge { Explicit, Compact, Automatic }
+impl Purge {
+    fn marker_reason(self) -> &'static str {
+        match self { Purge::Explicit=>"explicit_history_purge", Purge::Compact=>"explicit_final_history_compaction", Purge::Automatic=>"automatic_history_purge" }
+    }
+    fn history_reason(self) -> &'static str {
+        if self==Purge::Automatic {"automatic_purge"} else {"explicit_purge"}
+    }
+}
+
+pub(crate) fn final_status(status: &str) -> bool {
     matches!(status, "exited"|"stopped"|"failed"|"interrupted"|"released")
 }
 
@@ -385,7 +397,49 @@ impl Store {
     /// still encounter its marker. Consumers must advance through these markers;
     /// they must never interpret a missing range as silently complete output.
     pub fn purge_history(&mut self, ids: &[String]) -> Result<Value> {
-        self.purge_history_inner(ids,false)
+        self.purge_history_inner(ids,Purge::Explicit)?.context("Explicit purge result")
+    }
+
+    /// Automatic retention (1.4.1): the same output-only purge as `purge_history`
+    /// for ONE session, marked `automatic_history_purge`. Revalidated inside the
+    /// transaction: a session that is no longer final, or has no `output`/`provider`
+    /// rows left, is skipped without writing anything (`Ok(None)`). Never compacts
+    /// lifecycle history and never touches live or uncertain sessions.
+    pub fn auto_purge_final_output(&mut self, id: &str) -> Result<Option<Value>> {
+        self.purge_history_inner(&[id.to_owned()],Purge::Automatic)
+    }
+
+    /// Automatic purge candidates, oldest first: sessions whose persisted status is
+    /// final and that still keep `output`/`provider` rows, ordered by the first `seq`
+    /// of the session (when it started), with the id as tiebreak. The last `seq` or
+    /// state is not a stable end date: renames, checkpoints and purges move it.
+    pub fn auto_purge_candidates(&self) -> Result<Vec<String>> {
+        let mut stmt=self.0.prepare("SELECT id FROM sessions s
+            WHERE status IN ('exited','stopped','failed','interrupted','released')
+              AND (EXISTS(SELECT 1 FROM events WHERE session_id=s.id AND kind='output')
+                OR EXISTS(SELECT 1 FROM events WHERE session_id=s.id AND kind='provider'))
+            ORDER BY (SELECT MIN(seq) FROM events WHERE session_id=s.id), id")?;
+        Ok(stmt.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Retained output rows and encoded bytes against their effective quotas
+    /// (`outputRowLimit`, `maxOutputEncodedBytes`), plus the rejection flag.
+    fn usage(&self) -> Result<(i64,i64,i64,i64,bool)> {
+        Ok(self.0.query_row("SELECT event_rows,max_event_rows-lifecycle_reserve_rows,output_encoded_bytes,max_output_encoded_bytes,output_rejected FROM storage_meta WHERE singleton=1",[],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?)
+    }
+
+    /// One primary-key read, cheap enough after every archived batch: rows OR
+    /// bytes at 80 % of their effective quota, or output already rejected.
+    pub fn history_pressure(&self) -> Result<bool> {
+        let (rows,row_limit,bytes,byte_limit,rejected)=self.usage()?;
+        Ok(rejected || rows*5>=row_limit.max(1)*4 || bytes*5>=byte_limit.max(1)*4)
+    }
+
+    /// The automatic purge stops once rows AND bytes are below 60 %.
+    pub fn below_low_watermark(&self) -> Result<bool> {
+        let (rows,row_limit,bytes,byte_limit,_)=self.usage()?;
+        Ok(rows*5<row_limit.max(1)*3 && bytes*5<byte_limit.max(1)*3)
     }
 
     /// Separate, destructive authorization boundary: caller MUST obtain a distinct
@@ -395,12 +449,20 @@ impl Store {
     /// Older state/resize/output runs become explicit markers; no foreign seq is
     /// covered. This is the escape for retained state/resize-only row exhaustion.
     pub fn compact_final_history(&mut self, ids: &[String]) -> Result<Value> {
-        self.purge_history_inner(ids,true)
+        self.purge_history_inner(ids,Purge::Compact)?.context("Compaction result")
     }
 
-    fn purge_history_inner(&mut self, ids: &[String], full_history: bool) -> Result<Value> {
+    fn purge_history_inner(&mut self, ids: &[String], mode: Purge) -> Result<Option<Value>> {
+        let full_history=mode==Purge::Compact;
         let before_metadata=Self::metadata_usage(&self.0)?.1;
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if mode==Purge::Automatic {
+            // Revalidate under the write lock: the candidate list was read earlier.
+            let id=ids.first().context("Session id required")?;
+            let status: Option<String>=tx.query_row("SELECT (SELECT status FROM sessions WHERE id=?)",[id],|r|r.get(0))?;
+            let saved: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND kind='output') OR EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND kind='provider')",[id],|r|r.get(0))?;
+            if !status.as_deref().is_some_and(final_status) || !saved { return Ok(None); }
+        }
         // Validate the whole request before changing anything, including unknown IDs.
         for id in ids {
             let status: String = tx.query_row("SELECT status FROM sessions WHERE id=?", [id], |r| r.get(0))
@@ -422,7 +484,7 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for (first,last,bytes,count) in runs {
                 let marker=json!({"firstSeq":first,"lastSeq":last,
-                    "reason":if full_history {"explicit_final_history_compaction"} else {"explicit_history_purge"}}).to_string();
+                    "reason":mode.marker_reason()}).to_string();
                 validate_event(id,"purged",&marker)?;
                 tx.execute("DELETE FROM events WHERE seq>=? AND seq<? AND session_id=? AND kind!='purged'",params![first,last,id])?;
                 tx.execute("UPDATE events SET kind='purged',data=? WHERE seq=? AND session_id=? AND kind!='purged'",
@@ -442,7 +504,7 @@ impl Store {
                     stream["revision"]=json!(stream["revision"].as_u64().unwrap_or(0)+1);
                     stream["durableFrame"]=json!(0);
                     stream["history"]["state"]=json!("incomplete");
-                    stream["history"]["reason"]=json!("explicit_purge");
+                    stream["history"]["reason"]=json!(mode.history_reason());
                     stream["history"]["fromFrame"]=json!(1);
                     stream["history"]["durableFrame"]=json!(0);
                     state["detail"]["history"]=state["detail"]["terminalStream"]["history"].clone();
@@ -456,9 +518,9 @@ impl Store {
             tx.execute("UPDATE storage_meta SET output_rejected=0 WHERE singleton=1 AND output_encoded_bytes<max_output_encoded_bytes AND event_rows<max_event_rows-lifecycle_reserve_rows", [])?;
         }
         tx.commit()?;
-        Ok(json!({"purgedOutputEncodedBytes":removed_bytes,"removedEventRows":removed_rows,
+        Ok(Some(json!({"purgedOutputEncodedBytes":removed_bytes,"removedEventRows":removed_rows,
             "freedRetainedEventRows":retained_rows_freed,"removedPhysicalEventRows":removed_rows,
-            "compactedLifecycleHistory":full_history,"purgedRanges":markers,"replayRequired":markers>0,"replayAfter":0,"retention":self.retention()?}))
+            "compactedLifecycleHistory":full_history,"purgedRanges":markers,"replayRequired":markers>0,"replayAfter":0,"retention":self.retention()?})))
     }
 
     #[cfg(test)]

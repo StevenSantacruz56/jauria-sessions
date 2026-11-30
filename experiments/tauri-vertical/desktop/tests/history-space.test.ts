@@ -16,7 +16,42 @@ async function load(entry: string) {
   await build({ entryPoints: [entry], bundle: true, platform: 'node', format: 'esm', outfile, logLevel: 'error' });
   return import(pathToFileURL(outfile).href);
 }
-const { HistorySpaceAlerts, historyAlertText, historyFill, historyFillLine, historyFullNotice, orderFreeSpace, tallyEvents, usageLabel } = await load('src/history-space.ts');
+const { AutoPurgeNotices, HistorySpaceAlerts, autoPurgeText, historyAlertText, historyFill, historyFillLine, historyFullNotice, orderFreeSpace, staleHistoryAlert, tallyEvents, usageLabel } = await load('src/history-space.ts');
+
+test('the runner automatic purge is announced once per pass, with the right number', () => {
+  assert.match(autoPurgeText(1), /^Se liberó la salida guardada de 1 sesión terminada /);
+  assert.match(autoPurgeText(3), /^Se liberó la salida guardada de 3 sesiones terminadas /);
+  assert.match(autoPurgeText(12000), /de 12\.000 sesiones terminadas/);
+  let stored: string | null = null;
+  const storage = { get: () => stored, set: (value: string) => { stored = value; } };
+  const notices = new AutoPurgeNotices(storage);
+  const retention = (revision: number, sessions: number) => ({ eventRows: 100, outputRowLimit: 1000, automaticPurgeLast: { revision, sessions } });
+  assert.equal(notices.sample('gen', { eventRows: 1 }), null, 'a runner without the summary');
+  assert.equal(notices.sample('gen', { automaticPurgeLast: null }), null);
+  assert.equal(notices.sample(null, retention(1, 1)), null);
+  assert.match(notices.sample('gen', retention(1, 1))!, /1 sesión terminada/);
+  assert.equal(notices.sample('gen', retention(1, 1)), null, 'once');
+  assert.match(notices.sample('gen', retention(2, 4))!, /4 sesiones terminadas/);
+  // A reloaded window remembers the last one; a new runner generation starts over.
+  const reloaded = new AutoPurgeNotices(storage);
+  assert.equal(reloaded.sample('gen', retention(2, 4)), null);
+  assert.match(reloaded.sample('other', retention(1, 2))!, /2 sesiones/);
+  // Storage is optional: a throwing one never breaks the notice.
+  const broken = new AutoPurgeNotices({ get: () => { throw Error('blocked'); }, set: () => { throw Error('blocked'); } });
+  assert.match(broken.sample('gen', retention(1, 1))!, /1 sesión/);
+});
+
+test('a threshold notice left on screen is stale once the history went back below it', () => {
+  const at = (eventRows: number, extra = {}) => ({ eventRows, outputRowLimit: 1000, ...extra });
+  const eighty = historyAlertText(80, at(800));
+  assert.equal(staleHistoryAlert(eighty, at(800)), false);
+  assert.equal(staleHistoryAlert(eighty, at(500)), true);
+  assert.equal(staleHistoryAlert(historyFullNotice, at(1000)), false);
+  assert.equal(staleHistoryAlert(historyFullNotice, at(990, { outputRejected: true })), false);
+  assert.equal(staleHistoryAlert(historyFullNotice, at(500)), true);
+  assert.equal(staleHistoryAlert('Otra cosa.', at(10)), false);
+  assert.equal(staleHistoryAlert(eighty, null), false);
+});
 const { collectArchivedFrames } = await load('src/view-rebuild.ts');
 
 const MiB = 1024 ** 2;

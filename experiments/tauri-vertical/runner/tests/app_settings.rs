@@ -55,7 +55,7 @@ fn first_launch_default_without_any_writes() -> Result<()> {
     let settings = AppSettings::open(p.path())?;
     assert_eq!(settings.limit(), 2);
     assert_eq!(settings.snapshot(), json!({"schemaVersion":2,"maxConcurrentSessions":2,
-        "maxSupportedSessions":8,"pulsoAutoAccess":true,"providerSignals":true,"warning":null}));
+        "maxSupportedSessions":8,"pulsoAutoAccess":true,"providerSignals":true,"historyAutoPurge":true,"warning":null}));
     assert_eq!(fs::read_dir(p.path())?.count(), 0);
     assert_eq!(fs::metadata(p.path())?.modified()?, before.modified()?);
     Ok(())

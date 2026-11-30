@@ -14,6 +14,10 @@ export type HistoryRetention = {
   outputRowLimit?: number;
   outputRejected?: boolean;
   atCapacity?: boolean;
+  /** Effective «Borrar automáticamente…» setting (runner 1.4.1; false or absent before). */
+  automaticPurge?: boolean;
+  /** Last automatic pass of this runner generation that freed space (historyAutoPurgeVersion 1). */
+  automaticPurgeLast?: { revision?: number; sessions?: number } | null;
 };
 
 /** One word for the row budget, the same everywhere in the interface. */
@@ -96,6 +100,43 @@ export class HistorySpaceAlerts {
     }
     this.warnedFull = false;
     return level;
+  }
+}
+
+/** A threshold notice still on screen after the history went back below it (a purge, automatic or not). */
+export function staleHistoryAlert(text: string | null | undefined, retention?: HistoryRetention | null): boolean {
+  const fill = historyFill(retention);
+  if (!text || !fill) return false;
+  if (text === historyFullNotice) return !fill.full;
+  return text.startsWith('El historial local está al ') && !fill.full && fill.percent !== null && fill.percent < 80;
+}
+
+/** «Se liberó la salida guardada de N sesiones terminadas» (1 → «de 1 sesión terminada»). */
+export function autoPurgeText(sessions: number): string {
+  return sessions === 1
+    ? 'Se liberó la salida guardada de 1 sesión terminada para hacer sitio en el historial local. Se conservan su estado y sus archivos.'
+    : `Se liberó la salida guardada de ${integer(sessions)} sesiones terminadas para hacer sitio en el historial local. Se conservan su estado y sus archivos.`;
+}
+
+/**
+ * The runner's automatic purge summary (`retention.automaticPurgeLast`) is announced
+ * once per runner generation and revision: across polls, reconnects and window
+ * reloads (when the optional storage works). A new runner generation starts over.
+ */
+export class AutoPurgeNotices {
+  private seen = new Set<string>();
+  constructor(private readonly storage?: { get: () => string | null; set: (value: string) => void }) {
+    try { const saved = storage?.get(); if (saved) this.seen.add(saved); } catch { /* optional */ }
+  }
+  sample(generation: string | null | undefined, retention?: HistoryRetention | null): string | null {
+    const last = retention?.automaticPurgeLast;
+    const revision = last?.revision, sessions = last?.sessions;
+    if (!generation || typeof revision !== 'number' || typeof sessions !== 'number' || sessions < 1) return null;
+    const key = `${generation}:${revision}`;
+    if (this.seen.has(key)) return null;
+    this.seen.add(key);
+    try { this.storage?.set(key); } catch { /* optional */ }
+    return autoPurgeText(sessions);
   }
 }
 
