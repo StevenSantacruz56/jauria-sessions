@@ -5,7 +5,7 @@
 //! SQLite, so the archive writer and the structured Codex path can raise them
 //! after a write without waiting. The pass itself lives in `runner_auto_purge.rs`.
 use serde_json::{Value, json};
-use std::{sync::{Condvar, Mutex}, time::Duration};
+use std::{collections::HashSet, sync::{Condvar, Mutex}, time::Duration};
 
 /// Backup check when no signal arrives (a missed wake-up, a quota changed by
 /// hand). Cheap: one `storage_meta` read when nothing is near the limit.
@@ -22,14 +22,21 @@ struct Summary { revision: u64, sessions: u64, rows: i64, bytes: i64 }
 pub struct Woken { pub pressure: bool, pub finished: bool, pub stop: bool }
 
 #[derive(Default)]
-pub struct Wake { flags: Mutex<Flags>, cv: Condvar, summary: Mutex<Summary> }
+pub struct Wake { flags: Mutex<Flags>, cv: Condvar, summary: Mutex<Summary>, failed: Mutex<HashSet<String>> }
 
 impl Wake {
     /// Rows or bytes reached 80 % of their quota, or output was rejected.
     pub fn pressure(&self) { self.set(|f| f.pressure = true); }
     /// A session reached a persisted final state (or the setting was enabled):
-    /// candidates may exist now even if the last pass found none.
-    pub fn finished(&self) { self.set(|f| f.finished = true); }
+    /// candidates may exist now even if the last pass found none, and sessions
+    /// whose purge failed are tried again.
+    pub fn finished(&self) {
+        self.failed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.set(|f| f.finished = true);
+    }
+    /// A purge of this session failed (and rolled back): skip it until `finished`.
+    pub fn mark_failed(&self, id: &str) { self.failed.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned()); }
+    pub fn failed(&self, id: &str) -> bool { self.failed.lock().unwrap_or_else(|e| e.into_inner()).contains(id) }
     pub fn stop(&self) { self.set(|f| f.stop = true); }
 
     fn set(&self, change: impl FnOnce(&mut Flags)) {

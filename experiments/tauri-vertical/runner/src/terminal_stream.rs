@@ -842,8 +842,7 @@ mod tests {
         assert_eq!(t.session("a").unwrap()["history"]["state"], "complete");
         // Now the pass seals, checkpoints the observed row and purges.
         t.ensure_purgeable("a").unwrap();
-        store.native_checkpoint(&t.session("a").unwrap()).unwrap();
-        assert!(store.auto_purge_final_output("a").unwrap().is_some());
+        assert!(store.auto_purge_final_output("a", Some(&t.session("a").unwrap())).unwrap().is_some());
         t.purged_with("a", "automatic_purge");
         let live = t.session("a").unwrap();
         assert_eq!(live["history"]["state"], "incomplete");

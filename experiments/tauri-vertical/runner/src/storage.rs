@@ -106,6 +106,15 @@ const STORAGE_OBJECTS: [&str; 7] = ["storage_meta", "session_states",
     "storage_insert_guard", "storage_insert_count", "storage_delete_count",
     "storage_update_guard", "storage_update_count"];
 
+/// Most counted rows one automatic purge ADDS: the observed native checkpoint
+/// (only for a session cached by this generation) and the post-purge checkpoint
+/// that marks the archive incomplete (only for native terminal sessions). The
+/// `purged` markers are not counted. Each removed `output`/`provider` row frees
+/// one, so a session is worth purging only with more saved rows than this.
+pub const AUTO_PURGE_ROW_COST: i64 = 2;
+/// `output`/`provider` rows of session ?1, counted only up to COST+1 (index seeks).
+const SAVED_ROWS_SQL: &str = "SELECT COUNT(*) FROM (SELECT 1 FROM events WHERE session_id=?1 AND kind='output' UNION ALL SELECT 1 FROM events WHERE session_id=?1 AND kind='provider' LIMIT 3)";
+
 /// Who removes saved output, recorded in the `purged` marker and the checkpoint.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purge { Explicit, Compact, Automatic }
@@ -397,35 +406,40 @@ impl Store {
     /// still encounter its marker. Consumers must advance through these markers;
     /// they must never interpret a missing range as silently complete output.
     pub fn purge_history(&mut self, ids: &[String]) -> Result<Value> {
-        self.purge_history_inner(ids,Purge::Explicit)?.context("Explicit purge result")
+        self.purge_history_inner(ids,Purge::Explicit,None)?.context("Explicit purge result")
     }
 
     /// Automatic retention (1.4.1): the same output-only purge as `purge_history`
     /// for ONE session, marked `automatic_history_purge`. Revalidated inside the
-    /// transaction: a session that is no longer final, or has no `output`/`provider`
-    /// rows left, is skipped without writing anything (`Ok(None)`). Never compacts
-    /// lifecycle history and never touches live or uncertain sessions.
-    pub fn auto_purge_final_output(&mut self, id: &str) -> Result<Option<Value>> {
-        self.purge_history_inner(&[id.to_owned()],Purge::Automatic)
+    /// transaction: a session that is no longer final, or keeps no more than
+    /// `AUTO_PURGE_ROW_COST` `output`/`provider` rows, is skipped without writing
+    /// anything (`Ok(None)`). `observed` is this generation's cached native row;
+    /// its checkpoint commits with the purge or not at all. Never compacts
+    /// lifecycle history and never touches live or uncertain sessions. The
+    /// result's `netFreedEventRows`/`netFreedOutputEncodedBytes` are the real
+    /// change of the counted budget.
+    pub fn auto_purge_final_output(&mut self, id: &str, observed: Option<&Value>) -> Result<Option<Value>> {
+        self.purge_history_inner(&[id.to_owned()],Purge::Automatic,observed)
     }
 
     /// Automatic purge candidates, oldest first: sessions whose persisted status is
-    /// final and that still keep `output`/`provider` rows, ordered by the first `seq`
-    /// of the session (when it started), with the id as tiebreak. The last `seq` or
-    /// state is not a stable end date: renames, checkpoints and purges move it.
+    /// final and that keep more than `AUTO_PURGE_ROW_COST` `output`/`provider` rows
+    /// (so purging them frees rows net), ordered by the first `seq` of the session
+    /// (when it started), with the id as tiebreak. The last `seq` or state is not a
+    /// stable end date: renames, checkpoints and purges move it.
     pub fn auto_purge_candidates(&self) -> Result<Vec<String>> {
-        let mut stmt=self.0.prepare("SELECT id FROM sessions s
+        let mut stmt=self.0.prepare(&format!("SELECT id FROM sessions s
             WHERE status IN ('exited','stopped','failed','interrupted','released')
-              AND (EXISTS(SELECT 1 FROM events WHERE session_id=s.id AND kind='output')
-                OR EXISTS(SELECT 1 FROM events WHERE session_id=s.id AND kind='provider'))
-            ORDER BY (SELECT MIN(seq) FROM events WHERE session_id=s.id), id")?;
-        Ok(stmt.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<_>>()?)
+              AND ({})>?1
+            ORDER BY (SELECT MIN(seq) FROM events WHERE session_id=s.id), id", SAVED_ROWS_SQL.replace("?1","s.id")))?;
+        Ok(stmt.query_map([AUTO_PURGE_ROW_COST],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Retained output rows and encoded bytes against their effective quotas
     /// (`outputRowLimit`, `maxOutputEncodedBytes`), plus the rejection flag.
-    fn usage(&self) -> Result<(i64,i64,i64,i64,bool)> {
-        Ok(self.0.query_row("SELECT event_rows,max_event_rows-lifecycle_reserve_rows,output_encoded_bytes,max_output_encoded_bytes,output_rejected FROM storage_meta WHERE singleton=1",[],
+    fn usage(&self) -> Result<(i64,i64,i64,i64,bool)> { Self::usage_of(&self.0) }
+    fn usage_of(db: &Connection) -> Result<(i64,i64,i64,i64,bool)> {
+        Ok(db.query_row("SELECT event_rows,max_event_rows-lifecycle_reserve_rows,output_encoded_bytes,max_output_encoded_bytes,output_rejected FROM storage_meta WHERE singleton=1",[],
             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?)
     }
 
@@ -449,19 +463,27 @@ impl Store {
     /// Older state/resize/output runs become explicit markers; no foreign seq is
     /// covered. This is the escape for retained state/resize-only row exhaustion.
     pub fn compact_final_history(&mut self, ids: &[String]) -> Result<Value> {
-        self.purge_history_inner(ids,Purge::Compact)?.context("Compaction result")
+        self.purge_history_inner(ids,Purge::Compact,None)?.context("Compaction result")
     }
 
-    fn purge_history_inner(&mut self, ids: &[String], mode: Purge) -> Result<Option<Value>> {
+    fn purge_history_inner(&mut self, ids: &[String], mode: Purge, observed: Option<&Value>) -> Result<Option<Value>> {
         let full_history=mode==Purge::Compact;
         let before_metadata=Self::metadata_usage(&self.0)?.1;
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (rows_before,_,bytes_before,_,_)=Self::usage_of(&tx)?;
         if mode==Purge::Automatic {
-            // Revalidate under the write lock: the candidate list was read earlier.
             let id=ids.first().context("Session id required")?;
+            // The observed native row is checkpointed in THIS transaction, so a
+            // purge that fails or is skipped leaves no extra state row behind.
+            if let Some(row)=observed {
+                let data=json!({"status":row["status"],"rows":row["rows"],"cols":row["cols"],"detail":row["detail"]}).to_string();
+                validate_event(id,"state",&data)?;
+                Self::checkpoint_in(&tx,id,row,&data)?;
+            }
+            // Revalidate under the write lock: the candidate list was read earlier.
             let status: Option<String>=tx.query_row("SELECT (SELECT status FROM sessions WHERE id=?)",[id],|r|r.get(0))?;
-            let saved: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND kind='output') OR EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND kind='provider')",[id],|r|r.get(0))?;
-            if !status.as_deref().is_some_and(final_status) || !saved { return Ok(None); }
+            let saved: i64=tx.query_row(SAVED_ROWS_SQL,[id],|r|r.get(0))?;
+            if !status.as_deref().is_some_and(final_status) || saved<=AUTO_PURGE_ROW_COST { return Ok(None); }
         }
         // Validate the whole request before changing anything, including unknown IDs.
         for id in ids {
@@ -517,8 +539,12 @@ impl Store {
         if retained_rows_freed > 0 {
             tx.execute("UPDATE storage_meta SET output_rejected=0 WHERE singleton=1 AND output_encoded_bytes<max_output_encoded_bytes AND event_rows<max_event_rows-lifecycle_reserve_rows", [])?;
         }
+        // Net change of the counted budget (triggers): output rows removed minus
+        // the state rows this transaction added. What the automatic pass reports.
+        let (rows_after,_,bytes_after,_,_)=Self::usage_of(&tx)?;
         tx.commit()?;
         Ok(Some(json!({"purgedOutputEncodedBytes":removed_bytes,"removedEventRows":removed_rows,
+            "netFreedEventRows":rows_before-rows_after,"netFreedOutputEncodedBytes":bytes_before-bytes_after,
             "freedRetainedEventRows":retained_rows_freed,"removedPhysicalEventRows":removed_rows,
             "compactedLifecycleHistory":full_history,"purgedRanges":markers,"replayRequired":markers>0,"replayAfter":0,"retention":self.retention()?})))
     }
@@ -634,6 +660,16 @@ impl Store {
         validate_event(id,"state",&data)?;
         let before=Self::metadata_usage(&self.0)?.1;
         let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::checkpoint_in(&tx,id,session,&data)?;
+        Self::check_metadata_update(&tx,before)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The checkpoint rows of `native_checkpoint`, inside the caller's transaction.
+    /// A stale revision (older, or same revision with less durable or no longer
+    /// complete history) writes nothing.
+    fn checkpoint_in(tx: &Connection, id: &str, session: &Value, data: &str) -> Result<()> {
         let prior:Option<String>=tx.query_row("SELECT (SELECT data FROM events WHERE session_id=? AND kind='state' ORDER BY seq DESC LIMIT 1)",[id],|r|r.get(0))?;
         if let Some(prior)=prior {
             let previous:Value=serde_json::from_str(&prior)?;
@@ -651,8 +687,6 @@ impl Store {
         }
         ensure!(tx.execute("UPDATE sessions SET status=?,rows=?,cols=? WHERE id=?",params![session["status"].as_str(),session["rows"].as_i64(),session["cols"].as_i64(),id])?==1,"Unknown session");
         tx.execute("INSERT INTO events(session_id,kind,data) VALUES(?,'state',?)",params![id,data])?;
-        Self::check_metadata_update(&tx,before)?;
-        tx.commit()?;
         Ok(())
     }
 

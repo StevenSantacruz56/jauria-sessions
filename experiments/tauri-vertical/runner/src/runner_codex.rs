@@ -34,9 +34,16 @@ impl Runner {
                     ensure!(current["status"]=="interrupted","Detén la conexión antes de reanudarla");
                     self.stop_codex(id,current["generation"].as_i64().context("Generación inválida")?)?;
                 }
+                // stop_codex above takes and releases `mutations` itself. From here
+                // the final-state read, its validation and the relaunch (which writes
+                // `starting`) hold the gate the automatic purge takes per victim, so
+                // the purge cannot delete this session's output in between.
+                let _guard=self.mutations.lock().unwrap();
+                ensure!(!self.quitting.load(Ordering::Acquire),"runner is shutting down");
                 let session=self.db.lock().unwrap().session(id)?.context("Sesión desconocida")?;
                 ensure!(matches!(session["status"].as_str(),Some("exited"|"stopped"|"failed"|"interrupted"|"released")),"Inspecciona y libera la sesión incierta antes de reanudar");
-                let _guard=self.mutations.lock().unwrap();
+                #[cfg(test)]
+                if let Some(hook)=&*self.test_hooks.resume_validated.lock().unwrap() { hook()?; }
                 return self.launch_codex(id,&session,Some(current["generation"].as_i64().context("Generación inválida")?));
             }
             let _guard=self.mutations.lock().unwrap();

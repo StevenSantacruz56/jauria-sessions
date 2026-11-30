@@ -169,6 +169,8 @@ pub struct Runner {
     // Per-instance fault injection: never change process-wide environment or inventory.
     #[cfg(test)]
     inventory: Arc<dyn Fn(u32) -> Result<Vec<u32>> + Send + Sync>,
+    #[cfg(test)]
+    test_hooks: auto_purge::TestHooks,
 }
 
 impl Runner {
@@ -247,10 +249,23 @@ impl Runner {
         terminal_streams.set_retention_wake(retention.clone());
         let runner=Self {data_dir, socket, token, generation, terminal_streams, settings, pulso, attention, retention, retention_worker:Mutex::new(None), status_cache:Mutex::new(Value::Null), _lock:lock, db, owned:Mutex::new(HashMap::new()), mutations:Arc::new(Mutex::new(())), workspace_mutations:Mutex::new(()), quitting:AtomicBool::new(false), quota_cache:Mutex::new(json!({"codex":{"available":false,"error":"Pulsa actualizar para consultar"},"claude":{"available":false,"error":"Sin consultar"}})), quota_refreshing:AtomicBool::new(false), quota_task:Mutex::new(None),codex_jobs:Mutex::new(HashMap::new()), resources:Mutex::new(crate::resources::ResourcesSampler::default()),
             #[cfg(test)] inventory: Arc::new(session_survivors),
+            #[cfg(test)] test_hooks: Default::default(),
         };
         // Persisted states are reconciled above; no connection is served yet.
         runner.auto_purge_at_open();
+        // A first status must not depend on the store being free: the worker may
+        // be finishing the opening purge when the window asks.
+        runner.refresh_status_cache(&runner.db.lock().unwrap());
         Ok(runner)
+    }
+
+    /// The store part of `status`. Publish while holding DB -> cache, the same
+    /// order as rename: a pre-rename snapshot cannot overwrite the renamed fallback.
+    fn refresh_status_cache(&self, db: &Store) {
+        let value=(|| -> Result<Value> {
+            Ok(json!({"pid":std::process::id(),"generation":self.generation,"sessions":db.sessions()?,"lastSeq":db.last_seq()?,"statusVersion":2,"pulsoVersion":1,"pulsoBoardVersion":1,"pulsoAvailable":self.pulso.as_ref().is_some_and(|p|p.available()),"nativeResumeVersion":1,"terminalSessionVersion":1,"normalTerminalVersion":1,"claudeNativeConfigVersion":1,"terminalStreamVersion":1,"nativePermissionsVersion":1,"runnerVersion":env!("CARGO_PKG_VERSION"),"telemetryVersion":1,"codexVersion":1,"retention":db.retention()?}))
+        })();
+        if let Ok(value)=value { *self.status_cache.lock().unwrap()=value; }
     }
 
     fn inventory(&self, sid: u32) -> Result<Vec<u32>> {
@@ -513,15 +528,7 @@ impl Runner {
         }
         if op == "diagnostic_preview" { return crate::diagnostics::preview(&self.db.lock().unwrap()); }
         if op == "status" {
-            self.db.try_lock().ok().and_then(|db| {
-                let value=(|| -> Result<Value> {
-                Ok(json!({"pid":std::process::id(),"generation":self.generation,"sessions":db.sessions()?,"lastSeq":db.last_seq()?,"statusVersion":2,"pulsoVersion":1,"pulsoBoardVersion":1,"pulsoAvailable":self.pulso.as_ref().is_some_and(|p|p.available()),"nativeResumeVersion":1,"terminalSessionVersion":1,"normalTerminalVersion":1,"claudeNativeConfigVersion":1,"terminalStreamVersion":1,"nativePermissionsVersion":1,"runnerVersion":env!("CARGO_PKG_VERSION"),"telemetryVersion":1,"codexVersion":1,"retention":db.retention()?}))
-                })().ok()?;
-                // Publish while holding DB -> cache, the same order as rename.
-                // A pre-rename snapshot cannot overwrite the renamed fallback.
-                *self.status_cache.lock().unwrap()=value;
-                Some(())
-            });
+            self.db.try_lock().ok().map(|db| self.refresh_status_cache(&db));
             let mut result=self.status_cache.lock().unwrap().clone();
             ensure!(!result.is_null(),"Storage status unavailable; terminal_live and owned controls remain available");
             // Settings remain current even when SQLite uses the cached fallback.
