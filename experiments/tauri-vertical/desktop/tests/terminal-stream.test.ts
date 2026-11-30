@@ -348,6 +348,80 @@ test('real browser: the gap notice closes for good, says the cause and «Reconst
   } finally {await browser.close();await server.close();}
 });
 
+// 1.4.1 fix: a background view (another tab, the other half of a split) is polled from its ring
+// while the global event cursor brings the same frames from the archive. Both share one cursor;
+// without serialization each paints a frame the other has not acknowledged yet (duplicated text).
+test('real browser: a background view never paints a frame twice when its ring and the archive overlap', {timeout:60000,skip:process.env.TERMINAL_STREAM_BROWSER !== '1'}, async()=>{
+  const {chromium,webkit}=await import('playwright');
+  const {createServer}=await import('vite');
+  const server=await createServer({configFile:false,server:{host:'127.0.0.1',port:0,hmr:false}});
+  await server.listen();
+  const browser=await (process.env.TERMINAL_STREAM_ENGINE==='webkit' ? webkit.launch({headless:true}) : chromium.launch({headless:true,channel:'chrome'})).catch(async error=>{await server.close();throw error;});
+  try {
+    const page=await browser.newPage({viewport:{width:1220,height:800}});
+    const errors:string[]=[];page.on('pageerror',e=>errors.push(e.message));
+    await page.addInitScript(()=>{
+      const w=window as any;
+      const generation='overlap-g';
+      const ring=(id:string)=>({frames:[{index:1,kind:'resize',data:{rows:20,cols:200}}] as any[],history:{state:'recording',durableFrame:1,lastFrame:1} as any});
+      const rings:Record<string,any>={front:ring('front'),back:ring('back')};
+      const sessionOf=(id:string)=>({id,title:id,kind:'fixture',transport:'pty',status:'running',cwd:'/synthetic',rows:20,cols:200,terminalStream:{generation,history:rings[id].history}});
+      const sessions:any[]=[sessionOf('front')];
+      const events:any[]=[];let evidence:any;
+      const status=()=>structuredClone({pid:9,generation,terminalStreamVersion:1,normalTerminalVersion:1,sessionEventsVersion:1,sessions,lastSeq:events.length});
+      Object.defineProperty(document,'hasFocus',{value:()=>false});
+      w.overlapFixture={snapshot:()=>evidence,
+        // A session opened after connect: no per-session archive entry, so the global cursor applies its rows.
+        open(){sessions.push(sessionOf('back'));},
+        // Output reaches the ring and, already durable, the archive at once.
+        emit(id:string,count:number){
+          const r=rings[id];const added:any[]=[];
+          for(let i=0;i<count;i++){const index=r.history.lastFrame+1;added.push({index,kind:'output',data:btoa(`<${index}>`)});r.history.lastFrame=index;}
+          r.frames.push(...added);r.history.durableFrame=r.history.lastFrame;
+          events.push({seq:events.length+1,sessionId:id,kind:'provider',data:JSON.stringify({method:'jauria/terminalFrames',params:{generation,frames:added}})});
+        },
+      };
+      w.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'}},async invoke(cmd:string,args:any){
+        if(cmd==='connect_runner')return{dataDir:'/synthetic-overlap',socket:'/synthetic',status:status(),smoke:true};
+        if(cmd==='probe_tools')return[];
+        if(cmd==='record_ui_evidence'){evidence=args.payload;return;}
+        if(cmd.startsWith('plugin:'))return cmd==='plugin:event|listen'?1:undefined;
+        if(cmd==='runner_request'){
+          const op=args.op;
+          if(op==='status')return{ok:true,result:status()};
+          if(op==='events')return{ok:true,result:{events:events.filter(e=>e.seq>args.args.after).slice(0,args.args.limit),lastSeq:events.length,hasMore:false}};
+          if(op==='session_events')return{ok:true,result:{events:events.filter(e=>e.sessionId===args.args.id&&e.seq>args.args.after),lastSeq:events.length,hasMore:false}};
+          if(op==='terminal_live'){
+            const r=rings[args.args.id];const after=args.args.after;
+            return{ok:true,result:structuredClone({generation,frames:r.frames.filter((f:any)=>f.index>after).slice(0,args.args.limit),gap:null,firstFrame:1,lastFrame:r.history.lastFrame,durableFrame:r.history.durableFrame,hasMore:false,session:sessions.find(s=>s.id===args.args.id),history:r.history})};
+          }
+          if(op==='input')return{ok:true,result:{}};
+          if(op==='resize')return{ok:true,result:{rows:args.args.rows,cols:args.args.cols}};
+          if(op==='telemetry')return{ok:true,result:{}};
+          throw new Error(`Unexpected RPC ${op}`);
+        }
+        throw new Error(`Unexpected invoke ${cmd}`);
+      }};
+    });
+    await page.goto(server.resolvedUrls!.local[0]);
+    const back=()=>page.evaluate(()=>(window as any).overlapFixture.snapshot()?.sessions.find((s:any)=>s.id==='back'));
+    await page.waitForFunction(()=>(window as any).overlapFixture.snapshot()?.sessions?.length===1);
+    await page.evaluate(()=>(window as any).overlapFixture.open());
+    await page.waitForFunction(()=>(window as any).overlapFixture.snapshot()?.sessions?.length===2);
+    for(let round=0;round<12;round++){
+      await page.evaluate(()=>(window as any).overlapFixture.emit('back',3));
+      await page.waitForTimeout(60);
+    }
+    const last=37;
+    await page.waitForFunction(value=>String((window as any).overlapFixture.snapshot()?.sessions.find((s:any)=>s.id==='back')?.lastLines).includes(`<${value}>`),last,{timeout:20000});
+    await page.waitForTimeout(500);
+    const expected=Array.from({length:last-1},(_,i)=>`<${i+2}>`).join('');
+    const text=(await back()).lastLines.filter((line:string)=>line.trim()).join('|');
+    assert.equal(text.trim(),expected,'each frame is painted exactly once, in order');
+    assert.deepEqual(errors,[]);
+  } finally {await browser.close();await server.close();}
+});
+
 test('quota warnings consider row saturation independently of bytes and rearm with hysteresis',()=>{
   const quota=new HistoryQuotaWarnings();
   const retention={outputEncodedBytes:17,maxOutputEncodedBytes:100,eventRows:100,outputRowLimit:100};

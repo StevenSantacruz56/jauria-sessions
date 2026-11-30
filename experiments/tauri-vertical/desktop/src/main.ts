@@ -1444,11 +1444,17 @@ function loadSessionHistory(id: string): Promise<void> {
 }
 type TerminalArchivedOnly = { archivedOnly: true; sessionId: string; generation: string; agent?: unknown };
 type TerminalLive = { archivedOnly?: false; generation: string; frames: TerminalFrame[]; gap: TerminalGap | null; firstFrame: number; lastFrame: number; durableFrame: number; hasMore: boolean; session: Session; history: TerminalHistory; agent?: unknown };
-/** A rebuild of this view owns its parser until it ends; later frames are deduplicated by the new cursor. */
+/**
+ * A rebuild of this view owns its parser until it ends; later frames are deduplicated by the new cursor.
+ * Every caller (ring poll of a focused or background view, the global event cursor, a session's history)
+ * shares one cursor that skips frames by index only after xterm acknowledges them: calls for one view run
+ * one after another, or two of them paint the same frame (duplicated, misplaced text).
+ */
 async function consumeNative(view: View, generation: string, frames: TerminalFrame[], historical: boolean, gap: TerminalGap | null = null) {
   const rebuilding = rebuilds.get(view.session.id);
   if (rebuilding) await rebuilding;
-  const consuming = consumeNativeNow(view, generation, frames, historical, gap);
+  const previous = nativeConsuming.get(view.session.id);
+  const consuming = previous ? previous.then(() => consumeNativeNow(view, generation, frames, historical, gap)) : consumeNativeNow(view, generation, frames, historical, gap);
   const tracked = consuming.catch(() => {});
   nativeConsuming.set(view.session.id, tracked);
   try { await consuming; } finally { if (nativeConsuming.get(view.session.id) === tracked) nativeConsuming.delete(view.session.id); }
