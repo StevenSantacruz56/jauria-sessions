@@ -4,9 +4,9 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 ## [Unreleased]
 
-## [1.4.1] - 2026-11-26
+## [1.4.1] - 2026-11-30
 
-Historial local que avisa antes de llenarse y se puede liberar, sesiones vivas primero al conectar y CPU como porcentaje del equipo. Preparada en local; sin etiqueta ni release todavía.
+Historial local que avisa antes de llenarse y se libera solo, sesiones vivas primero al conectar, vínculo de Pulso corregido al continuar una conversación y CPU como porcentaje del equipo. Compatibilidad y verificación en [las notas de 1.4.1](docs/RELEASE_1.4.1.md).
 
 ### Uso y recursos
 
@@ -22,6 +22,17 @@ Historial local que avisa antes de llenarse y se puede liberar, sesiones vivas p
 - **Reconstruir vista** (en ese aviso y en el menú «…» del panel de una sesión de terminal): reinicia el terminal del panel y vuelve a pintar la salida guardada de esa sesión y la que aún está en memoria, sin reabrir nada ni escribir en la sesión. Si falta un tramo lo marca en el terminal y avisa de que la vista es parcial; el estado de un programa a pantalla completa que dependía de lo perdido no se puede reconstruir.
 - **Lo que ocupa cada sesión lo informa el runner** en una sola lectura (`history_usage`, anunciada con `historyUsageVersion: 1`); con un runner anterior el diálogo lo cuenta leyendo el historial por páginas.
 - **Tope de registros por sesión:** además de los 32 MiB que ya había, una sesión archiva como máximo 40.000 registros; al llegar, solo esa sesión deja de guardar salida («Límite de guardado local») y las demás siguen. Evita que una sola sesión ocupe casi todo el historial, como pasaba con sesiones del formato anterior a 1.3. La salida pequeña e intermitente se agrupa hasta 1 s antes de guardarse (antes 250 ms), lo que reduce los registros de una animación a una cuarta parte; a cambio, una caída del runner puede dejar sin guardar hasta 1 s de salida.
+
+### Pulso
+
+- **Corregido: «No se pudo vincular a …; hazlo desde Pulso» al continuar una conversación.** La ventana componía el identificador del vínculo con el de la sesión nueva y el del proyecto o la fase; con identificadores reales superaba los 80 caracteres que Pulso admite y el vínculo se rechazaba. Lo mismo podía ocurrir al elegir un proyecto en Nueva sesión. Historial, el panel de Pulso y Nueva sesión usan ahora un mismo identificador que siempre cabe; los vínculos ya confirmados siguen reconociéndose.
+
+### Historial
+
+- **Una sesión terminada sin salida guardada lo dice** en lugar de mostrarse vacía: «Esta sesión no tiene salida guardada.» o, si fue porque el historial estaba lleno, «No se guardó salida de esta sesión porque el historial local estaba lleno. La sesión siguió funcionando; esa salida no se puede recuperar aquí.».
+- **La lectura del historial de una sesión se reintenta sola** (hasta tres veces, desde donde quedó) si falla de forma transitoria; antes quedaba en error hasta volver a seleccionar la sesión.
+- El menú «…» de la vista Historial muestra sus acciones completas en lugar de una franja.
+- «Borrar salida…» tarda menos cuando la salida de la sesión está intercalada con la de otras.
 
 ### Conexión
 
