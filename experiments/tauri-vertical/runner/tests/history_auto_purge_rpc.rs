@@ -10,6 +10,9 @@ use std::{fs, io::{BufRead, BufReader, Write}, os::unix::{fs::PermissionsExt, ne
 const WAIT: Duration = Duration::from_secs(20);
 /// Effective output row quota of a real profile: 200,000 minus the 4,096 lifecycle reserve.
 const OUTPUT_ROWS: i64 = 195_904;
+/// Launch to first successful `status`, debug build included: the window's limit
+/// is 4 s from launch and it first spends up to 400 ms probing an old socket.
+const OPEN_BOUND: Duration = Duration::from_millis(3000);
 
 struct Instance { root: tempfile::TempDir, child: Option<Child> }
 
@@ -120,6 +123,9 @@ fn auto_purge_at_open_recovers_an_over_quota_profile_and_new_output_is_saved_aga
     assert_eq!(open["status"], "needs_attention");
     assert_eq!(output_rows(&app.db(), "open"), 100);
     eprintln!("Apertura con purga de 188.880 filas: {opened:?}");
+    // The window gives up 4 s after launching the runner (connect_runner). One victim
+    // as large as the whole row quota is the worst the opening pass can start.
+    assert!(opened < OPEN_BOUND, "opening took {opened:?}, bound {OPEN_BOUND:?}");
     // A new session saves output again.
     app.rpc("start", json!({"id":"fresh","title":"fresh","kind":"fixture","rows":24,"cols":80}));
     app.rpc("input", json!({"id":"fresh","data":"ping\n"}));
@@ -129,12 +135,41 @@ fn auto_purge_at_open_recovers_an_over_quota_profile_and_new_output_is_saved_aga
     assert_eq!(app.rpc("stop", json!({"id":"fresh"}))["status"], "stopped");
 }
 
+/// Worst cases of one opening victim, measured on demand (they write ~130 MB):
+/// `cargo test --test history_auto_purge_rpc -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn measure_opening_with_one_victim_as_large_as_each_quota() {
+    for (label, rows, data) in [("filas", 195_000usize, "QUJDREVGR0g=".to_owned()), ("bytes", 1_560usize, "Q".repeat(85_000))] {
+        let mut app = Instance::new();
+        app.stop();
+        {
+            let mut db = app.db();
+            let tx = db.transaction().unwrap();
+            tx.execute("UPDATE storage_meta SET max_event_rows=1000000,max_output_encoded_bytes=1000000000", []).unwrap();
+            seed(&tx, "huge", "failed", 0);
+            let mut insert = tx.prepare("INSERT INTO events(session_id,kind,data) VALUES('huge','output',?)").unwrap();
+            for _ in 0..rows { insert.execute([&data]).unwrap(); }
+            drop(insert);
+            tx.execute("UPDATE storage_meta SET max_event_rows=200000,max_output_encoded_bytes=134217728", []).unwrap();
+            tx.commit().unwrap();
+        }
+        let started = Instant::now();
+        app.launch();
+        let opened = started.elapsed();
+        assert_eq!(output_rows(&app.db(), "huge"), 0);
+        eprintln!("Apertura con una víctima del tamaño de la cuota de {label}: {opened:?}");
+        assert!(opened < OPEN_BOUND, "{label}: {opened:?}");
+    }
+}
+
 #[test]
 fn ended_session_wakes_the_worker_which_purges_it_once_the_history_is_at_80_percent() {
     let app = Instance::new();
     app.rpc("start", json!({"id":"a","title":"a","kind":"fixture","rows":24,"cols":80}));
     app.rpc("input", json!({"id":"a","data":"ping\n"}));
-    app.wait_for("output archived", |app| output_rows(&app.db(), "a") > 0);
+    // More saved rows than a purge can add (AUTO_PURGE_ROW_COST = 2): the heartbeat adds one per second.
+    app.wait_for("output archived", |app| output_rows(&app.db(), "a") > 3);
     // Shrink the quota so the current rows are at about 90 %, leaving room for the end.
     app.db().execute("UPDATE storage_meta SET max_event_rows=lifecycle_reserve_rows+(event_rows*10+8)/9", []).unwrap();
     assert!(app.retention()["automaticPurgeLast"].is_null());

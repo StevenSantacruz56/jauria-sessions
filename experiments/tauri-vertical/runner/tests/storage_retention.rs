@@ -832,7 +832,7 @@ fn auto_pass(db: &mut Store) -> Result<Vec<String>> {
     if !db.history_pressure()? { return Ok(purged); }
     for id in db.auto_purge_candidates()? {
         if db.below_low_watermark()? { break; }
-        if db.auto_purge_final_output(&id)?.is_some() { purged.push(id); }
+        if db.auto_purge_final_output(&id, None)?.is_some() { purged.push(id); }
     }
     Ok(purged)
 }
@@ -937,19 +937,52 @@ fn auto_purge_never_touches_live_or_uncertain() -> Result<()> {
     assert!(db.auto_purge_candidates()?.is_empty(), "no final session with saved output");
     let before = (db.retention()?, db.last_seq()?);
     for id in ["running", "starting", "needs_attention", "unknown", "empty", "missing"] {
-        assert!(db.auto_purge_final_output(id)?.is_none(), "{id} skipped without writing");
+        assert!(db.auto_purge_final_output(id, None)?.is_none(), "{id} skipped without writing");
     }
     assert_eq!((db.retention()?, db.last_seq()?), before);
     // Revalidated in the transaction: a candidate reopened since the list was read is skipped.
     db.set_test_limits(1024 * 1024, 1000, 1)?;
     session(&mut db, "resumed", "running")?;
-    db.output("resumed", "QUJD")?;
+    for _ in 0..3 { db.output("resumed", "QUJD")?; }
     db.state("resumed", "stopped", json!({}))?;
     assert_eq!(db.auto_purge_candidates()?, ["resumed"]);
     db.restarting("resumed")?;
     let before = (db.retention()?, db.last_seq()?);
-    assert!(db.auto_purge_final_output("resumed")?.is_none());
+    assert!(db.auto_purge_final_output("resumed", None)?.is_none());
     assert_eq!((db.retention()?, db.last_seq()?), before);
+    Ok(())
+}
+
+#[test]
+fn auto_purge_skips_sessions_that_free_nothing_net_and_reports_the_real_change() -> Result<()> {
+    let mut db = Store::open(std::path::Path::new(":memory:"))?;
+    // Rows are the pressure: 40 ended sessions with 2 saved rows each (a purge of
+    // a native one can add 2 state rows), plus their lifecycle.
+    for n in 0..40 {
+        let id = format!("small-{n}");
+        session(&mut db, &id, "running")?;
+        for _ in 0..2 { db.output(&id, "QUJD")?; }
+        db.state(&id, "exited", json!({}))?;
+    }
+    db.set_test_limits(1024 * 1024, 151, 1)?;
+    let before = (db.retention()?, db.last_seq()?);
+    assert!(db.history_pressure()?, "160 of 150 rows: {}", before.0["eventRows"]);
+    assert!(db.auto_purge_candidates()?.is_empty(), "none frees rows net");
+    assert!(auto_pass(&mut db)?.is_empty());
+    for n in 0..40 { assert!(db.auto_purge_final_output(&format!("small-{n}"), None)?.is_none()); }
+    assert_eq!((db.retention()?, db.last_seq()?), before, "nothing deleted, nothing written");
+    assert!(db.output("small-0", "x").is_err());
+    assert_eq!(db.retention()?["outputRejected"], true, "the full diagnosis stays");
+    // A session with more than the cost is purged; the result is the counted change.
+    db.set_test_limits(1024 * 1024, 1000, 1)?;
+    session(&mut db, "big", "running")?;
+    for _ in 0..5 { db.output("big", "QUJD")?; }
+    db.state("big", "exited", json!({}))?;
+    let rows = db.retention()?["eventRows"].as_i64().unwrap();
+    let purged = db.auto_purge_final_output("big", None)?.unwrap();
+    assert_eq!(purged["netFreedEventRows"], rows - db.retention()?["eventRows"].as_i64().unwrap());
+    assert_eq!(purged["netFreedEventRows"], 5);
+    assert_eq!(purged["netFreedOutputEncodedBytes"], 20);
     Ok(())
 }
 
@@ -964,10 +997,10 @@ fn auto_purge_failure_rolls_back() -> Result<()> {
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, bool>(4)?))).unwrap();
     let before = (meta(&db), kinds(&db, "a")?, db.last_seq()?);
     db.0.execute_batch("CREATE TRIGGER fail_auto BEFORE UPDATE OF kind ON events WHEN NEW.kind='purged' BEGIN SELECT RAISE(ABORT,'injected automatic purge failure'); END;")?;
-    assert!(db.auto_purge_final_output("a").is_err());
+    assert!(db.auto_purge_final_output("a", None).is_err());
     assert_eq!((meta(&db), kinds(&db, "a")?, db.last_seq()?), before, "rows and storage_meta intact");
     db.0.execute_batch("DROP TRIGGER fail_auto")?;
-    assert!(db.auto_purge_final_output("a")?.is_some());
+    assert!(db.auto_purge_final_output("a", None)?.is_some());
     assert_eq!(meta(&db).0, 0);
     Ok(())
 }
