@@ -45,6 +45,7 @@ import { createShortcutHandler, installShortcutListeners, isMacPlatform, shortcu
 import { claimFloating, release as releaseFloating } from './floating';
 import { clampShare, clampWidth, defaultSidebarLayout, effectiveSidebarWidth, maxSidebarWidth, projectsMaxHeight, projectsShare, readSidebarLayout, sameLayout, saveSidebarLayout, separatorKey, sidebarOverlayBelow, sidebarWidth, type SidebarLayout } from './sidebar-layout';
 import { readTerminalFont, saveTerminalFont, terminalFontSize } from './terminal-font';
+import { linkRequestId } from './pulso-link-id';
 import { category, categoryLabel, continuation, interruptionDetail, isClosed, isLiveStatus, orderRecent, readDismissed, saveDismissed, withDismissed, readSeenIncidents, saveSeenIncidents, type DismissedSessions } from './session-lifecycle';
 
 type Session = { agent?: unknown; programState?:ProgramState|null; programFinishedUnseen?:boolean; terminalStream?: TerminalStream; detail?: {terminalStream?: TerminalStream; [key:string]:unknown}; transport?:string; codex?:{generation:number;status:string;nativeThreadId:string|null}; id: string; title: string; kind: string; cwd: string | null; workspace?: string | null; status: string; pid?: number; rows: number; cols: number };
@@ -600,7 +601,7 @@ async function inheritPulsoLinks(from: string, to: string) {
     const link = async (args: Record<string, string>, label: string) => {
       try { await requestPulso('link', args); return true; } catch { failed.push(label); return false; }
     };
-    for (const projectId of projectLinks) if (await link({ projectId, sessionId: to, requestId: `resume-link-${to}-project-${projectId}` }, name(projectId))) linked.push(name(projectId));
+    for (const projectId of projectLinks) if (await link({ projectId, sessionId: to, requestId: await linkRequestId('resume', to, 'project', projectId) }, name(projectId))) linked.push(name(projectId));
     for (const projectId of phaseProjects) {
       let phases: { id: string }[] = [];
       try {
@@ -609,7 +610,7 @@ async function inheritPulsoLinks(from: string, to: string) {
       } catch { /* Counted as not found below. */ }
       if (!phases.length) { missing.push(name(projectId)); continue; }
       let done = 0;
-      for (const phase of phases) if (await link({ itemId: phase.id, sessionId: to, requestId: `resume-link-${to}-item-${phase.id}` }, `una fase de ${name(projectId)}`)) done++;
+      for (const phase of phases) if (await link({ itemId: phase.id, sessionId: to, requestId: await linkRequestId('resume', to, 'item', phase.id) }, `una fase de ${name(projectId)}`)) done++;
       if (done) linked.push(`${done === 1 ? 'una fase' : `${done} fases`} de ${name(projectId)}`);
     }
     loadSidebarProjects();
@@ -1836,7 +1837,7 @@ $('#new-session-form').addEventListener('submit', event => {
       try { rememberRecentFolder(localStorage, profileDataDir, folder); } catch { /* Optional view preference. */ }
       // Opened from Pulso «Nuevo proyecto»: that project takes this session as its main one.
       const target = projectSessionTarget; projectSessionTarget = null; target?.(started);
-      if (project) { pendingLink = { sessionId: started, projectId: project.id, title: project.title, requestId: `new-session-link-${started}-${project.id}` }; if (!await linkPendingSession()) return; }
+      if (project) { pendingLink = { sessionId: started, projectId: project.id, title: project.title, requestId: await linkRequestId('new-session', started, 'project', project.id) }; if (!await linkPendingSession()) return; }
       newDialog.close(); focusView(activeView());
     } catch (e) { text('#new-session-error', message(e)); $('#new-session-error').hidden = false; }
     finally { openingSession = false; }

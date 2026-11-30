@@ -35,6 +35,8 @@ export type WorkbenchOptions = {
   purgeConfirms?: boolean;
   /** Runner 1.4.1: announces `historyUsageVersion` and answers `history_usage`. */
   historyUsage?: boolean;
+  /** Project ids in order (default `p0`, `p1`…): real profiles use 33–44 characters. */
+  projectIds?: string[];
 };
 
 export async function installWorkbench(page: Page, options: WorkbenchOptions = {}) {
@@ -45,7 +47,7 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
     for (let i = 0; i < (options.open ?? 2); i++) sessions.push({ id: `open-${i}`, title: `Sesión abierta ${i + 1}`, kind: kinds[i % kinds.length], cwd: `/synthetic/open-${i}`, status: 'running', rows: 24, cols: 80 });
     for (let i = 0; i < (options.closed ?? 1); i++) sessions.push({ id: `closed-${i}`, title: `Historial ${i + 1}`, kind: kinds[i % kinds.length], cwd: `/synthetic/closed-${i}`, status: 'exited', rows: 24, cols: 80 });
     for (const extra of options.sessions ?? []) sessions.push({ rows: 24, cols: 80, ...extra });
-    const projects = Array.from({ length: options.projects ?? 3 }, (_, i) => ({ id: `p${i}`, title: `Proyecto sintético ${i + 1}`, mainSessionId: options.mainSessions?.[`p${i}`] ?? null, done: i % 3, total: 4 }));
+    const projects = Array.from({ length: options.projects ?? 3 }, (_, i) => options.projectIds?.[i] ?? `p${i}`).map((id, i) => ({ id, title: `Proyecto sintético ${i + 1}`, mainSessionId: options.mainSessions?.[id] ?? null, done: i % 3, total: 4 }));
     const links: any[] = [];
     let resumeMode: 'ok' | 'failed' = 'ok';
     const events: any[] = []; const resizes: any[] = []; const inputs: any[] = []; const calls: any[] = []; const native: any[] = [];
@@ -98,6 +100,8 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
         calls.push(a.op);
         if (a.op === 'sidebar_summary') return { ok: true, result: a.args.ifRevision === 1 ? { revision: 1, unchanged: true } : { revision: 1, projects: structuredClone(projects), hasMore: !!options.summaryHasMore, pendingOpen: 2, links: structuredClone(options.pulsoLinks ?? []), linksTruncated: false } };
         if (a.op === 'project') { const p = projects.find(p => p.id === a.args.id); return p ? { ok: true, result: { project: { id: p.id, title: p.title, plan: '', mainSessionId: p.mainSessionId, revision: 1, archived: !!(p as any).archived, createdAt: 1, updatedAt: 1 } } } : { ok: false, error: 'not found or not authorized' }; }
+        // Pulso's identifier rule (runner pulso_store.rs `id()`): at most 80 characters of [A-Za-z0-9_.-].
+        if (a.op === 'link' && !(typeof a.args.requestId === 'string' && a.args.requestId.length <= 80 && /^[A-Za-z0-9_.-]+$/.test(a.args.requestId))) return { ok: false, error: 'invalid requestId length' };
         if (a.op === 'link' && w.workbench.failLinks.includes(a.args.projectId ?? a.args.itemId)) return { ok: false, error: 'Pulso no confirmó el vínculo sintético.' };
         if (a.op === 'link') { links.push(structuredClone(a.args)); return { ok: true, result: { link: { id: `link-${links.length}`, ...a.args } } }; }
         if (a.op === 'revision') return { ok: true, result: { revision: 1 } };
