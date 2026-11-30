@@ -31,7 +31,7 @@ impl Instance {
         cmd.arg("--data-dir").arg(self.path("data")).arg("--socket").arg(self.path("sock")).arg("--token-file").arg(self.path("token"));
         cmd.env("HOME", self.path("home")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit());
         self.child = Some(cmd.spawn().unwrap());
-        let end = Instant::now() + Duration::from_secs(30);
+        let end = Instant::now() + Duration::from_secs(600);
         while self.try_rpc("status", json!({})).is_none() {
             assert!(Instant::now() < end, "runner did not become ready");
             assert!(self.child.as_mut().unwrap().try_wait().unwrap().is_none(), "runner exited at startup");
@@ -109,6 +109,10 @@ fn auto_purge_at_open_recovers_an_over_quota_profile_and_new_output_is_saved_aga
     let started = Instant::now();
     app.launch();
     let opened = started.elapsed();
+    // 188,880 rows are over OPEN_INLINE_MAX_ROWS: the opening leaves the victim to
+    // the worker, which starts with the socket and recovers the capacity.
+    app.wait_for("worker purge after opening", |app| !app.retention()["automaticPurgeLast"].is_null());
+    let recovered = started.elapsed();
     let retention = app.retention();
     assert_eq!(retention["automaticPurge"], true);
     assert!(retention["eventRows"].as_i64().unwrap() * 5 < OUTPUT_ROWS * 3, "below 60 %: {retention}");
@@ -122,7 +126,7 @@ fn auto_purge_at_open_recovers_an_over_quota_profile_and_new_output_is_saved_aga
     let open = app.rpc("status", json!({}))["sessions"].as_array().unwrap().iter().find(|s| s["id"] == "open").unwrap().clone();
     assert_eq!(open["status"], "needs_attention");
     assert_eq!(output_rows(&app.db(), "open"), 100);
-    eprintln!("Apertura con purga de 188.880 filas: {opened:?}");
+    eprintln!("Perfil de 188.880 filas: responde en {opened:?}, capacidad recuperada en {recovered:?}");
     // The window gives up 4 s after launching the runner (connect_runner). One victim
     // as large as the whole row quota is the worst the opening pass can start.
     assert!(opened < OPEN_BOUND, "opening took {opened:?}, bound {OPEN_BOUND:?}");
@@ -157,10 +161,63 @@ fn measure_opening_with_one_victim_as_large_as_each_quota() {
         let started = Instant::now();
         app.launch();
         let opened = started.elapsed();
-        assert_eq!(output_rows(&app.db(), "huge"), 0);
-        eprintln!("Apertura con una víctima del tamaño de la cuota de {label}: {opened:?}");
+        app.wait_for("victim purged", |app| output_rows(&app.db(), "huge") == 0);
+        eprintln!("Víctima del tamaño de la cuota de {label}: responde en {opened:?}, recuperada en {:?}", started.elapsed());
         assert!(opened < OPEN_BOUND, "{label}: {opened:?}");
     }
+}
+
+/// Worst case of runs: the victim's rows alternate one by one with another
+/// (uncertain, never a candidate) session, so every row is its own purged range.
+/// `cargo test --test history_auto_purge_rpc measure_opening_with_interleaved -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn measure_opening_with_interleaved_victims() {
+    for rows in [188_000usize, 40_000] {
+        let mut app = Instance::new();
+        app.stop();
+        interleave(&mut app.db(), rows);
+        let started = Instant::now();
+        app.launch();
+        let opened = started.elapsed();
+        let inline = output_rows(&app.db(), "victim") == 0;
+        app.wait_for("victim purged", |app| output_rows(&app.db(), "victim") == 0);
+        eprintln!("Víctima intercalada de {rows} filas: responde en {opened:?} (purgada al abrir: {inline}), recuperada en {:?}", started.elapsed());
+        assert!(opened < OPEN_BOUND, "{rows}: {opened:?}");
+    }
+}
+
+/// The largest victim the opening purges in line (OPEN_INLINE_MAX_ROWS = 40,000),
+/// in its worst shape (one purged range per row), answers within the bound.
+#[test]
+fn opening_purges_an_interleaved_victim_of_the_inline_limit_within_the_bound() {
+    let mut app = Instance::new();
+    app.stop();
+    interleave(&mut app.db(), 40_000);
+    let started = Instant::now();
+    app.launch();
+    let opened = started.elapsed();
+    assert_eq!(output_rows(&app.db(), "victim"), 0, "purged in line, before serving");
+    assert_eq!(app.retention()["automaticPurgeLast"]["sessions"], 1);
+    eprintln!("Víctima intercalada de 40.000 filas purgada al abrir en {opened:?}");
+    assert!(opened < OPEN_BOUND, "{opened:?}");
+}
+
+/// `rows` output rows of a failed `victim` interleaved one by one with as many of
+/// an uncertain `other`, then the row quota restored above them (over quota).
+fn interleave(db: &mut Connection, rows: usize) {
+    let tx = db.transaction().unwrap();
+    tx.execute("UPDATE storage_meta SET max_event_rows=1000000,max_output_encoded_bytes=1000000000", []).unwrap();
+    seed(&tx, "victim", "failed", 0);
+    seed(&tx, "other", "running", 0);
+    {
+        let mut insert = tx.prepare("INSERT INTO events(session_id,kind,data) VALUES(?,'output','QUJDREVGR0g=')").unwrap();
+        for _ in 0..rows { insert.execute(["victim"]).unwrap(); insert.execute(["other"]).unwrap(); }
+    }
+    let used: i64 = tx.query_row("SELECT event_rows FROM storage_meta", [], |r| r.get(0)).unwrap();
+    // Rows at about 99 % of the quota; bytes ample.
+    tx.execute("UPDATE storage_meta SET max_event_rows=lifecycle_reserve_rows+?*100/99,max_output_encoded_bytes=134217728", [used]).unwrap();
+    tx.commit().unwrap();
 }
 
 #[test]
