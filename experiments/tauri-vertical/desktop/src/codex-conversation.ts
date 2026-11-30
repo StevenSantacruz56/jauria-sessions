@@ -163,7 +163,10 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
       const body = [e.command, e.cwd ? `Directorio: ${e.cwd}` : '', e.body, e.exitCode !== undefined ? `Código de salida: ${e.exitCode}` : ''].filter(Boolean).join('\n');
       if (nodes.body.textContent !== body) nodes.body.textContent = body;
     }
-    empty.hidden = s.entries.size > 0; if (!empty.isConnected) history.append(empty);
+    // A closed conversation (read from Historial) cannot take a message: say what there is, not what to do.
+    const closed = v?.status === 'closed';
+    empty.textContent = closed ? 'Esta conversación no tiene mensajes guardados.' : 'Escribe un mensaje para iniciar un turno en esta conversación.';
+    empty.hidden = s.entries.size > 0 || (closed && s.purged); if (!empty.isConnected) history.append(empty);
     if (nearBottom) history.scrollTop = history.scrollHeight;
   }
   function renderPermissions(s: State): void {

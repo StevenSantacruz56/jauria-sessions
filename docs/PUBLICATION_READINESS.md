@@ -89,3 +89,15 @@ Fecha: 25 de noviembre de 2026. La rama `feat/redesign-1.4` se fusionó en `main
 - **Paquete.** `Jauria_1.4.0_aarch64_unsigned.dmg`, SHA-256 `ff21cd4f7ea1ed9137993d7cd8a76061a5efa3ac93d6eded833788eb52db32b3`, con `SHA256SUMS` y recibo JSON. Contiene la app, LICENSE, NOTICE, la guía de instalación, la referencia al código fuente y `docs/DEPENDENCIES.md`; no incluye ningún perfil de datos. Sin firma Developer ID ni notarización; no se probó Gatekeeper en otro Mac.
 - **App real.** Con el build empaquetado instalado, una sesión de Claude Code y otra de Codex registraron «Trabajando» y «Turno terminado». Siguen sin comprobar en la app real: «Te necesita» ante un permiso, el clic en una notificación de macOS, Guardar Configuración contra el runner real y la lectura de ajustes por un runner 1.3.3.
 - Las revisiones con Codex de esta entrega no son una auditoría integral de seguridad.
+
+## Publicación de 1.4.1
+
+Fecha: 30 de noviembre de 2026. Rama `feat/1.4.1` sobre `main` (`e6684b3`); la entrega se etiqueta `v1.4.1` tras fusionarla.
+
+- **Build.** `python3 scripts/build-macos.py` completo sobre `4760cb6`, sin fallos; los resultados por batería están en [las notas de 1.4.1](RELEASE_1.4.1.md#verificación-de-la-entrega). Los commits posteriores solo tocan documentación.
+- **Secretos.** Gitleaks con redacción completa sobre los commits de `e6684b3..4760cb6`: sin hallazgos.
+- **Paquete.** `Jauria_1.4.1_aarch64_unsigned.dmg`, SHA-256 `d093a63cc7e540f9ddf7fcee0af95181989deae8783ae4a98d344ae4766e3fd9`, verificado con `hdiutil verify`, con `SHA256SUMS` y recibo JSON. Mismo contenido que el de 1.4.0 (app, LICENSE, NOTICE, guía de instalación, referencia al código fuente y `docs/DEPENDENCIES.md`); no incluye ningún perfil de datos. Sin firma Developer ID ni notarización; no se probó Gatekeeper en otro Mac.
+- **Revisión.** El borrado automático pasó cuatro rondas de revisión con Codex; la última lo dio por instalable y dejó anotados los casos de sesiones de más de 40.000 tramos que recogen los límites conocidos de las notas. No es una auditoría integral de seguridad.
+- **App real.** Un build anterior de 1.4.1 (`9ded9d6`, sin el borrado automático ni las correcciones de Pulso e Historial) se usó instalado el 30 de noviembre. El build publicado (`4760cb6`) **no se ha probado instalado**: el interruptor de Configuración → Sesiones, el aviso «Se liberó…», el vínculo de Pulso al continuar y la nota de Historial solo están comprobados con las pruebas automáticas.
+- **Dependencias.** No se añadieron dependencias respecto a 1.4.0; `npm audit` no se repitió para esta entrega. La alerta de Dependabot de GLib sigue igual.
+

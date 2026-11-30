@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { TerminalStreamCursor, HistoryQuotaWarnings, historyUsage, deferTerminalGap, terminalFramesPayload, terminalGapNotice, validateFrames, historyLabel, historyReasonLabel, isLocalHistoryLimit, type TerminalFrame } from '../src/terminal-stream.ts';
+import { TerminalStreamCursor, purgedMarkerText, HistoryQuotaWarnings, historyUsage, deferTerminalGap, terminalFramesPayload, terminalGapNotice, validateFrames, historyLabel, historyReasonLabel, isLocalHistoryLimit, type TerminalFrame } from '../src/terminal-stream.ts';
 const resize = (index = 1): TerminalFrame => ({index,kind:'resize',data:{rows:24,cols:80}});
 const output = (index: number): TerminalFrame => ({index,kind:'output',data:btoa('\x1b[6n')});
 test('history reasons use plain Spanish and never echo unknown backend codes',()=>{
@@ -10,10 +10,19 @@ test('history reasons use plain Spanish and never echo unknown backend codes',()
     ['io','Almacenamiento no disponible'],
     ['queue_overflow','El guardado no siguió el ritmo de la salida'],
     ['explicit_purge','Historial eliminado'],
+    ['automatic_purge','Salida eliminada automáticamente para liberar espacio'],
     ['reader_error','Salida incompleta'],
   ]) assert.equal(historyReasonLabel(reason),label);
   for (const reason of [undefined,'','unknown_tail','unexpected_internal_code','<backend detail>']) {
     assert.equal(historyReasonLabel(reason),'No se pudo conservar toda la salida');
+  }
+});
+test('a purged marker says whether the runner removed it on its own or someone did',()=>{
+  const marker = (reason: string) => JSON.stringify({firstSeq:2,lastSeq:9,reason});
+  assert.match(purgedMarkerText(marker('automatic_history_purge')),/eliminada automáticamente para liberar espacio/);
+  assert.doesNotMatch(purgedMarkerText(marker('automatic_history_purge')),/explícitamente/);
+  for (const data of [marker('explicit_history_purge'),marker('explicit_final_history_compaction'),'{}','not json','null']) {
+    assert.equal(purgedMarkerText(data),'\r\n[Historial eliminado explícitamente; este tramo ya no está disponible.]\r\n',data);
   }
 });
 function sink() {
@@ -100,7 +109,7 @@ test('explicit gap requests ANSI reset and persistent indication; late archive i
   const cursor=new TerminalStreamCursor('g'),consumer=sink();
   await cursor.consume('g',[resize()],consumer);
   await cursor.consume('g',[output(5)],consumer,{firstFrame:2,lastFrame:4});
-  assert.deepEqual(consumer.resets,[terminalGapNotice]);assert.equal(cursor.desynchronized,true);
+  assert.deepEqual(consumer.resets,[terminalGapNotice]);assert.equal(cursor.desynchronized,true);assert.equal(cursor.gaps,1,'each hole is counted so a closed notice can return for a later one');
   await cursor.consume('g',[output(2),resize(3),output(4),output(5)],consumer);
   assert.deepEqual(consumer.applied.map(f=>f.index),[1,5]);assert.equal(cursor.lastFrame,5);
 });
@@ -109,7 +118,7 @@ test('implicit hole resets too; empty live ring acknowledges gap without rollbac
   await cursor.consume('g',[resize(4)],consumer);
   await cursor.consume('g',[],consumer,{firstFrame:5,lastFrame:9});
   await cursor.consume('g',[],consumer,{firstFrame:1,lastFrame:3});
-  assert.equal(cursor.lastFrame,9);assert.equal(consumer.resets.length,2);
+  assert.equal(cursor.lastFrame,9);assert.equal(consumer.resets.length,2);assert.equal(cursor.gaps,2);
   await assert.rejects(cursor.consume('g',[],consumer,{firstFrame:11,lastFrame:10}));
 });
 test('cursor and resize/state barriers wait for parser callback; failed writes are not acknowledged',async()=>{
@@ -225,11 +234,14 @@ test('real browser: native replay is quiet, live survives archive errors, gaps r
     }
     await page.evaluate(()=>(window as any).nativeFixture.gap());
     await page.waitForFunction(()=>(window as any).nativeFixture.afters.includes(14));
-    await page.waitForFunction(()=>document.querySelector('.session-state')?.textContent?.includes('Vista desincronizada'));
+    await page.waitForFunction(()=>document.querySelector('.session-state')?.textContent?.includes('Historial incompleto'));
     assert.equal(await page.locator('#connection-state').textContent(),'Conectado');
     assert.match(await page.locator('#notice-text').textContent()??'',/Vista desincronizada/);
     await page.locator('#dismiss-notice').click();
-    assert.equal(await page.locator('#notice').isVisible(),true,'gap notice remains persistent');
+    // 1.4.1: closing the gap notice is final for this hole; the heading keeps the diagnosis.
+    // The archive is unavailable in this fixture, so its own notice may follow; the gap notice must not.
+    for(const until=Date.now()+1500;Date.now()<until;await page.waitForTimeout(100)) assert.doesNotMatch(await page.locator('#notice').isVisible() ? await page.locator('#notice-text').textContent()??'' : '',/desincronizada/,'a closed gap notice does not come back');
+    assert.match(await page.locator('.session-state').first().textContent()??'',/Historial incompleto/);
     await page.evaluate(()=>(window as any).nativeFixture.finish());
     await page.waitForFunction(()=>(window as any).nativeFixture.afters.includes(15));
     await page.evaluate(()=>{(window as any).nativeFixture.checkpoint();(window as any).nativeFixture.archiveDuplicate();});
@@ -248,6 +260,93 @@ test('real browser: native replay is quiet, live survives archive errors, gaps r
   } finally {await browser.close();await server.close();}
 });
 
+
+test('real browser: the gap notice closes for good, says the cause and «Reconstruir vista» repaints without sending input', {timeout:60000,skip:process.env.TERMINAL_STREAM_BROWSER !== '1'}, async()=>{
+  const {chromium,webkit}=await import('playwright');
+  const {createServer}=await import('vite');
+  const server=await createServer({configFile:false,server:{host:'127.0.0.1',port:0,hmr:false}});
+  await server.listen();
+  const browser=await (process.env.TERMINAL_STREAM_ENGINE==='webkit' ? webkit.launch({headless:true}) : chromium.launch({headless:true,channel:'chrome'})).catch(async error=>{await server.close();throw error;});
+  try {
+    const page=await browser.newPage({viewport:{width:1220,height:800}});
+    const errors:string[]=[];page.on('pageerror',e=>errors.push(e.message));
+    await page.addInitScript(()=>{
+      const w=window as any;
+      const generation='rebuild-g';
+      const history:any={state:'recording',durableFrame:3,lastFrame:3};
+      const session:any={id:'native',title:'Nativa',kind:'fixture',transport:'pty',status:'running',cwd:'/synthetic',rows:20,cols:70,terminalStream:{generation,history}};
+      const out=(index:number,text:string)=>({index,kind:'output',data:btoa(text)});
+      const batch=(frames:any[])=>JSON.stringify({method:'jauria/terminalFrames',params:{generation,frames}});
+      let frames:any[]=[{index:1,kind:'resize',data:{rows:20,cols:70}},out(2,'uno\r\n'),out(3,'dos\x1b[6n\r\n')];
+      const events:any[]=[{seq:1,sessionId:'native',kind:'provider',data:batch(frames.slice())}];
+      const inputs:any[]=[],live:number[]=[];let first=1;let evidence:any;
+      const status=()=>structuredClone({pid:5,generation,terminalStreamVersion:1,normalTerminalVersion:1,sessions:[session],lastSeq:events.length});
+      Object.defineProperty(document,'hasFocus',{value:()=>false});
+      const lose=(from:number,text:string)=>{first=from;frames=[out(from,text)];history.lastFrame=from;history.state='limited';history.reason='quota';};
+      w.rebuildFixture={inputs,live,snapshot:()=>evidence,
+        lose(){lose(6,'seis\r\n');},
+        archiveRest(){events.push({seq:events.length+1,sessionId:'native',kind:'provider',data:batch([out(4,'cuatro\r\n'),out(5,'cinco\r\n'),out(6,'seis\r\n')])});history.durableFrame=6;},
+        loseAgain(){lose(9,'nueve\r\n');},
+      };
+      w.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'}},async invoke(cmd:string,args:any){
+        if(cmd==='connect_runner')return{dataDir:'/synthetic-rebuild',socket:'/synthetic',status:status(),smoke:true};
+        if(cmd==='probe_tools')return[];
+        if(cmd==='record_ui_evidence'){evidence=args.payload;return;}
+        if(cmd.startsWith('plugin:'))return cmd==='plugin:event|listen'?1:undefined;
+        if(cmd==='runner_request'){
+          const op=args.op;
+          if(op==='status')return{ok:true,result:status()};
+          if(op==='events')return{ok:true,result:{events:events.filter(e=>e.seq>args.args.after).slice(0,args.args.limit),lastSeq:events.length,hasMore:false}};
+          if(op==='terminal_live'){
+            const after=args.args.after;live.push(after);
+            return{ok:true,result:structuredClone({generation,frames:frames.filter(f=>f.index>after),gap:after+1<first?{firstFrame:after+1,lastFrame:first-1}:null,firstFrame:first,lastFrame:history.lastFrame,durableFrame:history.durableFrame,hasMore:false,session,history})};
+          }
+          if(op==='input'){inputs.push(args.args);return{ok:true,result:{}};}
+          if(op==='resize')return{ok:true,result:{rows:args.args.rows,cols:args.args.cols}};
+          if(op==='telemetry')return{ok:true,result:{}};
+          throw new Error(`Unexpected RPC ${op}`);
+        }
+        throw new Error(`Unexpected invoke ${cmd}`);
+      }};
+    });
+    const lines=()=>page.evaluate(()=>String((window as any).rebuildFixture.snapshot()?.sessions[0].lastLines.join('|')));
+    const rebuild=async()=>{await page.locator('.pane:nth-child(1) .pane-menu > summary').click();await page.locator('.pane:nth-child(1) [data-action="rebuild"]').click();};
+    await page.goto(server.resolvedUrls!.local[0]);
+    await page.waitForFunction(()=>(window as any).rebuildFixture.live.includes(3));
+    await page.waitForFunction(()=>String((window as any).rebuildFixture.snapshot()?.sessions[0].lastLines).includes('dos'));
+    await page.evaluate(()=>(window as any).rebuildFixture.lose());
+    await page.waitForFunction(()=>document.querySelector('#notice-text')?.textContent?.includes('Vista desincronizada'));
+    assert.equal(await page.locator('#notice-text').textContent(),'Nativa: Vista desincronizada; falta un tramo de salida porque el historial local está lleno. La sesión sigue funcionando; «Reconstruir vista» vuelve a pintar la salida que se conserva.');
+    assert.deepEqual(await page.locator('#notice-actions button').allTextContents(),['Liberar espacio…','Reconstruir vista']);
+    await page.waitForFunction(()=>document.querySelector('.session-state')?.textContent?.includes('Historial incompleto'));
+    await page.locator('#dismiss-notice').click();
+    for(const until=Date.now()+1500;Date.now()<until;await page.waitForTimeout(100)) assert.equal(await page.locator('#notice').isVisible(),false,'closed for this gap');
+    assert.match(await page.locator('.session-state').first().textContent()??'',/Historial incompleto/);
+    await page.waitForFunction(()=>String((window as any).rebuildFixture.snapshot()?.sessions[0].lastLines).includes('seis'));
+    assert.doesNotMatch(await lines(),/uno|dos/,'the gap reset the parser');
+    // Partial: the archive keeps 1–3, the ring 6; 4–5 are gone.
+    await rebuild();
+    await page.waitForFunction(()=>document.querySelector('#notice-text')?.textContent?.includes('vista reconstruida con la salida que se conserva'));
+    await page.waitForFunction(()=>/uno.*dos.*seis/.test(String((window as any).rebuildFixture.snapshot()?.sessions[0].lastLines.join('|'))));
+    assert.doesNotMatch(await lines(),/cuatro/);
+    assert.match(await page.locator('.session-state').first().textContent()??'',/Historial incompleto/,'still partial');
+    // Faithful: the archive now holds every frame.
+    await page.evaluate(()=>(window as any).rebuildFixture.archiveRest());
+    await page.waitForFunction(()=>(window as any).rebuildFixture.snapshot()?.renderedSeq===2);
+    await rebuild();
+    await page.waitForFunction(()=>document.querySelector('#notice-text')?.textContent==='Nativa: vista reconstruida con toda la salida guardada.');
+    await page.waitForFunction(()=>/uno.*dos.*cuatro.*cinco.*seis/.test(String((window as any).rebuildFixture.snapshot()?.sessions[0].lastLines.join('|'))));
+    await page.waitForFunction(()=>!document.querySelector('.session-state')?.textContent?.includes('Historial incompleto'));
+    // A new hole shows the notice again.
+    await page.evaluate(()=>(window as any).rebuildFixture.loseAgain());
+    await page.waitForFunction(()=>document.querySelector('#notice-text')?.textContent?.includes('Vista desincronizada'));
+    await page.locator('.pane:nth-child(1) .xterm-helper-textarea').focus();
+    await page.keyboard.type('k');
+    await page.waitForFunction(()=>(window as any).rebuildFixture.inputs.length===1);
+    assert.deepEqual(await page.evaluate(()=>(window as any).rebuildFixture.inputs.map((i:any)=>i.data)),['k'],'only what the person typed reaches the session; rebuilding sent nothing (no DSR reply)');
+    assert.deepEqual(errors,[]);
+  } finally {await browser.close();await server.close();}
+});
 
 test('quota warnings consider row saturation independently of bytes and rearm with hysteresis',()=>{
   const quota=new HistoryQuotaWarnings();

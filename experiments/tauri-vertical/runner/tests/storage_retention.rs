@@ -824,3 +824,231 @@ fn rename_overbudget_profile_can_shrink_but_cannot_grow()->Result<()> {
     assert_eq!(db.retention()?,before);assert_eq!(db.last_seq()?,seq);
     Ok(())
 }
+
+// ---- Automatic retention (1.4.1). The runner's pass (runner_auto_purge.rs) adds
+// the cache seal and the session gate around exactly these Store calls.
+fn auto_pass(db: &mut Store) -> Result<Vec<String>> {
+    let mut purged = Vec::new();
+    if !db.history_pressure()? { return Ok(purged); }
+    for id in db.auto_purge_candidates()? {
+        if db.below_low_watermark()? { break; }
+        if db.auto_purge_final_output(&id, None)?.is_some() { purged.push(id); }
+    }
+    Ok(purged)
+}
+
+fn kinds(db: &Store, id: &str) -> Result<Vec<String>> {
+    Ok(db.0.prepare("SELECT kind FROM events WHERE session_id=? ORDER BY seq")?
+        .query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
+#[test]
+fn auto_purge_oldest_final_to_low_watermark() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("db");
+    let mut db = Store::open(&path)?;
+    db.set_test_limits(1024 * 1024, 89, 1)?; // 88 retained rows: 80 % = 70.4, 60 % = 52.8
+    // Creation order (first seq): old, live, mid, new. Output interleaved.
+    session(&mut db, "old", "running")?;
+    session(&mut db, "live", "running")?;
+    session(&mut db, "mid", "running")?;
+    session(&mut db, "new", "running")?;
+    for n in 0..30 {
+        if n < 20 { db.output("old", "QUJD")?; db.output("new", "QUJD")?; }
+        db.output("mid", "QUJD")?;
+        if n < 10 { db.output("live", "QUJD")?; }
+    }
+    db.resize("old", 30, 100)?;
+    db.state("new", "stopped", json!({}))?;
+    db.state("old", "exited", json!({"exitCode":0}))?;
+    db.state("mid", "failed", json!({}))?;
+    // 4 inserts + 80 outputs + 1 resize + 3 states = 88: the next output is rejected.
+    assert_eq!(db.retention()?["eventRows"], 88);
+    assert!(db.output("live", "QUJD").is_err());
+    assert_eq!(db.retention()?["outputRejected"], true);
+    assert!(db.history_pressure()?);
+    // Oldest first by first seq, never the live one; not by size or last change.
+    assert_eq!(db.auto_purge_candidates()?, ["old", "mid", "new"]);
+    let lifecycle = |db: &Store, id: &str| kinds(db, id).unwrap().iter().filter(|k| *k == "state" || *k == "resize").count();
+    let before: Vec<_> = ["old", "mid"].iter().map(|id| lifecycle(&db, id)).collect();
+    assert_eq!(auto_pass(&mut db)?, ["old", "mid"], "stops once rows and bytes are below 60 %");
+    assert!(db.below_low_watermark()?);
+    let retention = db.retention()?;
+    assert_eq!(retention["eventRows"], 88 - 50);
+    assert_eq!(retention["outputRejected"], false, "rejection cleared once below quota");
+    // Only output/provider rows went; lifecycle and resize stay; markers say why.
+    for (i, id) in ["old", "mid"].iter().enumerate() {
+        let k = kinds(&db, id)?;
+        assert!(!k.iter().any(|k| k == "output" || k == "provider"), "{id}: {k:?}");
+        assert_eq!(lifecycle(&db, id), before[i]);
+        let reasons: Vec<String> = db.0.prepare("SELECT json_extract(data,'$.reason') FROM events WHERE session_id=? AND kind='purged'")?
+            .query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        assert!(!reasons.is_empty() && reasons.iter().all(|r| r == "automatic_history_purge"), "{reasons:?}");
+    }
+    assert_eq!(kinds(&db, "new")?.iter().filter(|k| *k == "output").count(), 20);
+    assert_eq!(kinds(&db, "live")?.iter().filter(|k| *k == "output").count(), 10);
+    db.ensure_capacity()?;
+    assert!(auto_pass(&mut db)?.is_empty(), "below 80 %: nothing to do");
+    // Reopening keeps counters and markers.
+    let markers: i64 = db.0.query_row("SELECT COUNT(*) FROM events WHERE kind='purged'", [], |r| r.get(0))?;
+    drop(db);
+    let db = Store::open(&path)?;
+    let reopened = db.retention()?;
+    assert_eq!(reopened["eventRows"], retention["eventRows"]);
+    assert_eq!(reopened["outputEncodedBytes"], retention["outputEncodedBytes"]);
+    assert_eq!(reopened["purgedMarkerRows"], markers);
+    assert_eq!(reopened["outputRejected"], false);
+    assert!(db.auto_purge_candidates()?.is_empty(), "below 60 %: no candidate, «new» keeps its output");
+    db.output("live", "QUJD")?;
+
+    // Bytes alone can trigger, and the pass continues until BOTH are below 60 %.
+    let mut db = Store::open(std::path::Path::new(":memory:"))?;
+    db.set_test_limits(1000, 100_000, 1)?;
+    for id in ["a", "b", "c"] { session(&mut db, id, "running")?; }
+    for id in ["a", "b", "c"] { for _ in 0..3 { db.output(id, &"x".repeat(100))?; } }
+    for id in ["a", "b", "c"] { db.state(id, "exited", json!({}))?; }
+    assert!(db.history_pressure()?, "900 of 1000 bytes");
+    assert_eq!(auto_pass(&mut db)?, ["a", "b"], "600 bytes is not below 60 %");
+    assert_eq!(db.retention()?["outputEncodedBytes"], 300);
+    // With no candidate left the diagnosis stays: nothing else is touched.
+    session(&mut db, "d", "running")?;
+    db.set_test_limits(300, 100_000, 1)?;
+    assert!(db.output("d", "y").is_err());
+    assert_eq!(auto_pass(&mut db)?, ["c"]);
+    assert!(db.retention()?["outputRejected"] == false);
+    db.set_test_limits(1, 100_000, 1)?;
+    assert!(db.output("d", "yy").is_err());
+    assert!(auto_pass(&mut db)?.is_empty());
+    assert_eq!(db.retention()?["outputRejected"], true, "still full: diagnosis kept");
+    Ok(())
+}
+
+#[test]
+fn auto_purge_never_touches_live_or_uncertain() -> Result<()> {
+    let mut db = Store::open(std::path::Path::new(":memory:"))?;
+    db.set_test_limits(1024 * 1024, 40, 1)?;
+    for status in ["running", "starting", "needs_attention", "unknown"] {
+        session(&mut db, status, "running")?;
+        for _ in 0..8 { db.output(status, "QUJD")?; }
+        db.0.execute("UPDATE sessions SET status=? WHERE id=?", [status, status])?;
+    }
+    session(&mut db, "empty", "exited")?;
+    assert!(db.history_pressure()?);
+    assert!(db.auto_purge_candidates()?.is_empty(), "no final session with saved output");
+    let before = (db.retention()?, db.last_seq()?);
+    for id in ["running", "starting", "needs_attention", "unknown", "empty", "missing"] {
+        assert!(db.auto_purge_final_output(id, None)?.is_none(), "{id} skipped without writing");
+    }
+    assert_eq!((db.retention()?, db.last_seq()?), before);
+    // Revalidated in the transaction: a candidate reopened since the list was read is skipped.
+    db.set_test_limits(1024 * 1024, 60, 1)?;
+    session(&mut db, "resumed", "running")?;
+    for _ in 0..3 { db.output("resumed", "QUJD")?; }
+    db.state("resumed", "stopped", json!({}))?;
+    assert_eq!(db.auto_purge_candidates()?, ["resumed"]);
+    db.restarting("resumed")?;
+    let before = (db.retention()?, db.last_seq()?);
+    assert!(db.auto_purge_final_output("resumed", None)?.is_none());
+    assert_eq!((db.retention()?, db.last_seq()?), before);
+    Ok(())
+}
+
+#[test]
+fn auto_purge_skips_sessions_that_free_nothing_net_and_reports_the_real_change() -> Result<()> {
+    let mut db = Store::open(std::path::Path::new(":memory:"))?;
+    // Rows are the pressure: 40 ended sessions with 2 saved rows each (a purge of
+    // a native one can add 2 state rows), plus their lifecycle.
+    for n in 0..40 {
+        let id = format!("small-{n}");
+        session(&mut db, &id, "running")?;
+        for _ in 0..2 { db.output(&id, "QUJD")?; }
+        db.state(&id, "exited", json!({}))?;
+    }
+    db.set_test_limits(1024 * 1024, 151, 1)?;
+    let before = (db.retention()?, db.last_seq()?);
+    assert!(db.history_pressure()?, "160 of 150 rows: {}", before.0["eventRows"]);
+    assert!(db.auto_purge_candidates()?.is_empty(), "none frees rows net");
+    assert!(auto_pass(&mut db)?.is_empty());
+    for n in 0..40 { assert!(db.auto_purge_final_output(&format!("small-{n}"), None)?.is_none()); }
+    assert_eq!((db.retention()?, db.last_seq()?), before, "nothing deleted, nothing written");
+    assert!(db.output("small-0", "x").is_err());
+    assert_eq!(db.retention()?["outputRejected"], true, "the full diagnosis stays");
+    // A session with more than the cost is purged; the result is the counted change.
+    db.set_test_limits(1024 * 1024, 251, 1)?;
+    session(&mut db, "big", "running")?;
+    for _ in 0..5 { db.output("big", "QUJD")?; }
+    db.state("big", "exited", json!({}))?;
+    let rows = db.retention()?["eventRows"].as_i64().unwrap();
+    let purged = db.auto_purge_final_output("big", None)?.unwrap();
+    assert_eq!(purged["netFreedEventRows"], rows - db.retention()?["eventRows"].as_i64().unwrap());
+    assert_eq!(purged["netFreedEventRows"], 5);
+    assert_eq!(purged["netFreedOutputEncodedBytes"], 20);
+    Ok(())
+}
+
+#[test]
+fn bytes_pressure_purges_sessions_of_two_big_rows_without_pushing_rows_up() -> Result<()> {
+    let mut db = Store::open(std::path::Path::new(":memory:"))?;
+    db.set_test_limits(1_010_000, 1000, 1)?;
+    // 20 ended sessions with two big blocks each: bytes full, rows ample (100 of 999).
+    for n in 0..20 {
+        let id = format!("big-{n}");
+        session(&mut db, &id, "running")?;
+        for _ in 0..2 { db.output(&id, &"x".repeat(25_000))?; }
+        db.state(&id, "exited", json!({}))?;
+    }
+    session(&mut db, "live", "running")?;
+    assert!(db.output("live", &"y".repeat(25_000)).is_err(), "bytes full: output rejected");
+    assert!(db.history_pressure()?);
+    let candidates = db.auto_purge_candidates()?;
+    assert_eq!(candidates.len(), 20, "two rows are enough when bytes press and rows have room");
+    let rows_before = db.retention()?["eventRows"].as_i64().unwrap();
+    let purged = auto_pass(&mut db)?;
+    assert_eq!(purged, (0..8).map(|n| format!("big-{n}")).collect::<Vec<_>>(), "oldest first, until bytes are below 60 %");
+    let after = db.retention()?;
+    assert!(after["outputEncodedBytes"].as_i64().unwrap() * 5 < 1_010_000 * 3, "{after}");
+    assert!(after["eventRows"].as_i64().unwrap() <= rows_before, "never more rows than before");
+    assert_eq!(after["outputRejected"], false);
+    db.output("live", &"y".repeat(25_000))?;
+    Ok(())
+}
+
+#[test]
+fn bytes_purges_stop_requiring_two_rows_once_rows_reach_the_low_watermark() -> Result<()> {
+    let mut db = Store::open(std::path::Path::new(":memory:"))?;
+    db.set_test_limits(1000 * 1000, 100_000, 1)?;
+    for n in 0..20 {
+        let id = format!("big-{n}");
+        session(&mut db, &id, "running")?;
+        for _ in 0..2 { db.output(&id, &"x".repeat(25_000))?; }
+        db.state(&id, "exited", json!({}))?;
+    }
+    // Rows just under 60 %: a purge that could add AUTO_PURGE_ROW_COST rows would
+    // reach it, so only sessions freeing rows net qualify, and these do not.
+    let rows = db.retention()?["eventRows"].as_i64().unwrap();
+    db.set_test_limits(1000 * 1000, (rows + 2) * 5 / 3 + 1, 1)?;
+    assert!(db.history_pressure()?);
+    assert!(db.auto_purge_candidates()?.is_empty());
+    assert!(auto_pass(&mut db)?.is_empty());
+    assert_eq!(db.retention()?["eventRows"], rows);
+    Ok(())
+}
+
+#[test]
+fn auto_purge_failure_rolls_back() -> Result<()> {
+    let mut db = Store::open(std::path::Path::new(":memory:"))?;
+    db.set_test_limits(1024 * 1024, 20, 1)?;
+    session(&mut db, "a", "running")?;
+    for _ in 0..16 { db.output("a", "QUJD")?; }
+    db.state("a", "failed", json!({}))?;
+    let meta = |db: &Store| db.0.query_row("SELECT output_encoded_bytes,event_rows,physical_event_rows,state_rows,output_rejected FROM storage_meta", [],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, bool>(4)?))).unwrap();
+    let before = (meta(&db), kinds(&db, "a")?, db.last_seq()?);
+    db.0.execute_batch("CREATE TRIGGER fail_auto BEFORE UPDATE OF kind ON events WHEN NEW.kind='purged' BEGIN SELECT RAISE(ABORT,'injected automatic purge failure'); END;")?;
+    assert!(db.auto_purge_final_output("a", None).is_err());
+    assert_eq!((meta(&db), kinds(&db, "a")?, db.last_seq()?), before, "rows and storage_meta intact");
+    db.0.execute_batch("DROP TRIGGER fail_auto")?;
+    assert!(db.auto_purge_final_output("a", None)?.is_some());
+    assert_eq!(meta(&db).0, 0);
+    Ok(())
+}

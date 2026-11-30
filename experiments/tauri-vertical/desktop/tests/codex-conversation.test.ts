@@ -320,3 +320,15 @@ test('selection races keep state polling sequential; stale generations and dispo
   f.view.select({ id: 'c', status: 'running' }); f.emit('notice', { text: 'late event' });
   assert.equal(f.calls.length, count); assert.equal(f.host.children.length, 0); assert.equal(f.timers.size, 0);
 });
+
+test('empty text: an open conversation invites a message; a closed one (Historial) says it has none, and nothing after a purge (1.4.1)', async t => {
+  const f = fixture(t);
+  const empty = () => walk(f.host).find(n => n.tagName === 'p' && /mensaje/.test(n.ownText))!;
+  await f.selected();
+  assert.equal(empty().ownText, 'Escribe un mensaje para iniciar un turno en esta conversación.'); assert.equal(empty().hidden, false);
+  f.snapshot = ready('a', { status: 'closed', turns: [] }); await f.click('Actualizar estado');
+  assert.equal(empty().ownText, 'Esta conversación no tiene mensajes guardados.'); assert.equal(empty().hidden, false);
+  f.view.applyEvent({ seq: 50, sessionId: 'a', kind: 'purged', data: '{}' }); await f.click('Actualizar estado');
+  assert.equal(empty().hidden, true, 'the purge line already explains it');
+  assert.match(f.byClass('codex-conversation-partial')[0].textContent, /eliminada/);
+});

@@ -179,6 +179,52 @@ try {
         assert.deepEqual(await page.evaluate(() => (window as any).workbench.inputs), []);
       });
 
+      await t.test('real-length project and phase ids still link: the request id fits Pulso and is the same one the Pulso panel uses (1.4.1)', async () => {
+        // Profile shapes: projects of 33–44 characters; the new session is claude-<uuid> (43). The old composed id was > 80 and Pulso refused it.
+        const p0 = 'proyecto-0b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d', p1 = 'proyecto-9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e';
+        const item = 'fase-1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d';
+        const page = await open({ ...lifecycle, projectIds: [p0, p1], pulsoLinks: [{ sessionId: 'crash-claude', projectId: p0, via: 'project' }, { sessionId: 'crash-claude', projectId: p1, via: 'item' }],
+          boardItems: [{ id: item, projectId: p1, title: 'Fase sintética', status: 'doing', session: { id: 'crash-claude', source: 'link' }, checkpointCount: 0 }] });
+        await page.locator('#session-list .session-item[data-session-id="crash-claude"]').click();
+        await page.locator('.pane:nth-child(1) [data-recovery="primary"]').click();
+        await page.waitForFunction(() => (document.querySelector('#session-0') as HTMLElement).dataset.sessionId?.startsWith('claude-'));
+        const next = await paneSession(page);
+        await confirmRunning(page, next);
+        await page.waitForFunction(() => /Conversación continuada/.test(document.querySelector('#notice-text')?.textContent ?? ''));
+        const notice = await page.locator('#notice-text').innerText();
+        assert.doesNotMatch(notice, /No se pudo vincular/, notice);
+        const links = await page.evaluate(() => (window as any).workbench.links);
+        assert.equal(links.length, 2, notice);
+        const { linkRequestId } = await import('../../src/pulso-link-id.ts');
+        assert.deepEqual(links, [
+          { projectId: p0, sessionId: next, requestId: await linkRequestId('resume', next, 'project', p0) },
+          { itemId: item, sessionId: next, requestId: await linkRequestId('resume', next, 'item', item) },
+        ]);
+        for (const link of links) { assert.ok(link.requestId.length <= 80); assert.match(link.requestId, /^rl1-[0-9a-f]{64}$/); }
+        assert.match(notice, /vinculada en Pulso como la original/);
+      });
+
+      await t.test('continuing from the Pulso panel sends the very same link request as the common continuation: one link (1.4.1)', async () => {
+        const p0 = 'proyecto-0b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d';
+        const page = await open({ ...lifecycle, projectIds: [p0, 'p1'], mainSessions: { [p0]: 'crash-claude' }, pulsoLinks: [{ sessionId: 'crash-claude', projectId: p0, via: 'project' }] });
+        await page.locator('#open-pulso').click();
+        await page.getByRole('button', { name: /^Abrir tablero Proyecto sintético 1/ }).click();
+        const resume = page.locator('.pulso-board-toolbar').getByRole('button', { name: /Continuar sesión principal/ });
+        await resume.click();
+        await page.waitForFunction(() => (window as any).workbench.sessions.some((s: any) => s.id.startsWith('claude-')));
+        const next: string = await page.evaluate(() => (window as any).workbench.sessions.find((s: any) => s.id.startsWith('claude-')).id);
+        await confirmRunning(page, next);
+        // Both paths link the new session to the project: the panel (its scope) and the common continuation (inherited link).
+        await page.waitForFunction(() => (window as any).workbench.linkCalls.length >= 2, undefined, { timeout: 8000 });
+        await page.waitForTimeout(500);
+        const { linkRequestId } = await import('../../src/pulso-link-id.ts');
+        const expected = { projectId: p0, sessionId: next, requestId: await linkRequestId('resume', next, 'project', p0) };
+        const calls = await page.evaluate(() => (window as any).workbench.linkCalls);
+        assert.equal(calls.length, 2, JSON.stringify(calls));
+        for (const call of calls) assert.deepEqual(call, expected, 'same requestId and same arguments from both paths');
+        assert.deepEqual(await page.evaluate(() => (window as any).workbench.links), [expected], 'one link: the second request reuses the receipt');
+      });
+
       await t.test('a continuation that fails to start is never accepted: the original stays, a retry is a new request (Codex ronda 2, 1)', async () => {
         const page = await open();
         await page.evaluate(() => (window as any).workbench.resumeMode('failed'));

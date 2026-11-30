@@ -69,6 +69,13 @@ async function fixture(browser: Browser, config = '') {
         },
         openNotificationSettings: async () => { f.opened = (f.opened ?? 0) + 1; if (f.openError) throw Error('Synthetic open error'); },
       } : {}),
+      ...(f.autoPurge ? {
+        saveHistoryAutoPurge: async (enabled: boolean) => {
+          f.purgeSaves = [...(f.purgeSaves ?? []), enabled];
+          if (f.saveError) throw Error('Synthetic save error');
+          f.settings = { ...f.settings, historyAutoPurge: enabled }; return structuredClone(f.settings);
+        },
+      } : {}),
       version: '1.0.0', canEdit: () => f.editable,
       onSaved: (settings: any) => f.saved.push(settings),
     });
@@ -115,6 +122,31 @@ for (const engine of [chromium, webkit]) {
       await old.locator('#opener').click(); await ready(old);
       assert.equal(await old.getByLabel('Avisos de Claude Code y Codex').isDisabled(), true);
       assert.match(await old.locator('.settings-notices').innerText(), /Este runner no ofrece estos avisos/);
+    });
+
+    await t.test('Sesiones: automatic deletion of saved output is on by default, saves at once; an old runner disables it and says why', async () => {
+      const label = 'Borrar automáticamente la salida guardada de sesiones terminadas';
+      const page = await mounted('f.autoPurge = true; f.settings.historyAutoPurge = true;');
+      await page.locator('#opener').click(); await ready(page);
+      const toggle = page.getByLabel(label);
+      assert.equal(await toggle.isChecked(), true, 'on by default');
+      assert.equal(await toggle.isDisabled(), false);
+      assert.match(await page.locator('.settings-sessions').innerText(), /llega al 80 %.*más antiguas.*por debajo del 60 %/s);
+      assert.match(await page.locator('.settings-sessions').innerText(), /nunca toca sesiones abiertas ni sin confirmar/);
+      assert.equal(await page.getByText('No disponible con este runner.').isHidden(), true);
+      await toggle.uncheck(); await saved(page, 'Borrado automático de la salida guardada desactivado');
+      assert.deepEqual(await action(page, 'return [f.purgeSaves, f.saves]'), [[false], []], 'only its own call; the limit is not sent');
+      assert.equal(await toggle.isChecked(), false);
+      await action(page, 'f.saveError = true');
+      await toggle.click();
+      await page.waitForFunction(() => !document.querySelector<HTMLElement>('.form-error')!.hidden);
+      assert.equal(await toggle.isChecked(), false, 'a failed save goes back to the runner value');
+      assert.match(await page.locator('.form-error').innerText(), /sigue desactivado/);
+      // A 1.4.0 or 1.3.x runner does not report the setting.
+      const old = await mounted('f.autoPurge = true;');
+      await old.locator('#opener').click(); await ready(old);
+      assert.equal(await old.getByLabel(label).isDisabled(), true);
+      assert.equal(await old.getByText('No disponible con este runner.').isVisible(), true);
     });
 
     await t.test('native focus and Escape; every change applies at once, nothing on open; no Guardar; terminal geometry stable', async () => {

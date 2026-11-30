@@ -4,9 +4,40 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-11-30
+
+Historial local que avisa antes de llenarse y se libera solo, sesiones vivas primero al conectar, vínculo de Pulso corregido al continuar una conversación y CPU como porcentaje del equipo. Compatibilidad y verificación en [las notas de 1.4.1](docs/RELEASE_1.4.1.md).
+
 ### Uso y recursos
 
 - **La CPU se muestra como porcentaje de todo el equipo**, no con 100 % por núcleo: en un Mac de 10 núcleos, lo que antes se leía «CPU 125 %» ahora es «12,5 %». La barra de estado añade cuánto de ese total es de las sesiones, por ejemplo «Jauría · CPU 12,5 % (sesiones 11,8 %) · RAM 3,2 GiB», y el diálogo dice la escala en una línea bajo la tabla. Una cifra pequeña que no es cero se muestra «< 0,1 %». El muestreo del runner y de la ventana publica el número de núcleos (`cpuCount`); si ninguno lo informa, se conserva la escala anterior.
+
+### Historial local
+
+- **Nivel de llenado visible** en Configuración → Acerca de y diagnóstico y en **Uso y recursos**: «Historial local: 96 % lleno (188.900 de 195.904 registros · 21,6 MiB de 128 MiB)», tomando el mayor de los dos porcentajes, con una frase que explica qué es. «Registros» es la palabra para las filas en toda la interfaz. Con un runner 1.3.x se muestra solo lo que su `status.retention` trae.
+- **Avisos antes y al llenarse**, una vez por umbral y con histéresis: al 80 %, al 95 % y cuando el runner ya rechaza salida («El historial local está lleno. Tus sesiones siguen funcionando, pero su salida nueva no se guarda y puede perderse de la vista.»). También al abrir la app con el historial ya en un umbral. Usan la notificación flotante de siempre (el de 80/95 % queda hasta cerrarlo); no cuentan en la campana ni en «te necesita».
+- **Liberar espacio…** (desde el aviso, Configuración y Uso y recursos): lista las sesiones terminadas ordenadas por lo que liberan (nombre, herramienta, registros y tamaño) con un «Borrar salida…» por fila que usa `purge_history` y su confirmación nativa. Nunca lista sesiones abiertas ni «Sin confirmar» y no borra en bloque. El runner no informa el uso por sesión: la ventana lo cuenta leyendo los eventos guardados mientras el diálogo está abierto.
+- **Borrado automático de la salida guardada de sesiones terminadas**, activado por defecto (también en perfiles existentes) y con su interruptor en Configuración → Sesiones. Al abrir el runner y cuando los registros o el tamaño llegan al 80 %, el runner borra la salida guardada de las sesiones terminadas más antiguas, una a una, hasta dejar ambos por debajo del 60 %. Conserva su estado, su carpeta y sus archivos; nunca toca sesiones abiertas ni «Sin confirmar»; usa la misma eliminación y las mismas comprobaciones que «Borrar salida…». La ventana avisa una vez («Se liberó la salida guardada de N sesiones terminadas»), el aviso de lleno se retira y el terminal marca ese tramo como «eliminado automáticamente para liberar espacio». Desactivarlo deja un archivo marcador en el perfil; `app-settings.json` y el esquema de la base no cambian, así que 1.4.0 y 1.3.x siguen abriendo el perfil (sin borrar nada por su cuenta). Con un runner anterior el interruptor aparece deshabilitado: «No disponible con este runner». Requiere un runner 1.4.1 (`historyAutoPurgeVersion: 1`, operación `set_history_auto_purge`). Un fragmento que se rechace porque una ráfaga llena el 20 % restante antes de la limpieza sigue sin guardarse, y el archivo `runner.sqlite` no encoge.
+- **El aviso de vista desincronizada deja de volver al cerrarlo** (vuelve solo para un tramo perdido nuevo); la cabecera del panel conserva «Historial incompleto». Si el historial está lleno lo dice y ofrece «Liberar espacio…».
+- **Reconstruir vista** (en ese aviso y en el menú «…» del panel de una sesión de terminal): reinicia el terminal del panel y vuelve a pintar la salida guardada de esa sesión y la que aún está en memoria, sin reabrir nada ni escribir en la sesión. Si falta un tramo lo marca en el terminal y avisa de que la vista es parcial; el estado de un programa a pantalla completa que dependía de lo perdido no se puede reconstruir.
+- **Lo que ocupa cada sesión lo informa el runner** en una sola lectura (`history_usage`, anunciada con `historyUsageVersion: 1`); con un runner anterior el diálogo lo cuenta leyendo el historial por páginas.
+- **Tope de registros por sesión:** además de los 32 MiB que ya había, una sesión archiva como máximo 40.000 registros; al llegar, solo esa sesión deja de guardar salida («Límite de guardado local») y las demás siguen. Evita que una sola sesión ocupe casi todo el historial, como pasaba con sesiones del formato anterior a 1.3. La salida pequeña e intermitente se agrupa hasta 1 s antes de guardarse (antes 250 ms), lo que reduce los registros de una animación a una cuarta parte; a cambio, una caída del runner puede dejar sin guardar hasta 1 s de salida.
+
+### Pulso
+
+- **Corregido: «No se pudo vincular a …; hazlo desde Pulso» al continuar una conversación.** La ventana componía el identificador del vínculo con el de la sesión nueva y el del proyecto o la fase; con identificadores reales superaba los 80 caracteres que Pulso admite y el vínculo se rechazaba. Lo mismo podía ocurrir al elegir un proyecto en Nueva sesión. Historial, el panel de Pulso y Nueva sesión usan ahora un mismo identificador que siempre cabe; los vínculos ya confirmados siguen reconociéndose.
+
+### Historial
+
+- **Una sesión terminada sin salida guardada lo dice** en lugar de mostrarse vacía: «Esta sesión no tiene salida guardada.» o, si fue porque el historial estaba lleno, «No se guardó salida de esta sesión porque el historial local estaba lleno. La sesión siguió funcionando; esa salida no se puede recuperar aquí.».
+- **La lectura del historial de una sesión se reintenta sola** (hasta tres veces, desde donde quedó) si falla de forma transitoria; antes quedaba en error hasta volver a seleccionar la sesión.
+- El menú «…» de la vista Historial muestra sus acciones completas en lugar de una franja.
+- «Borrar salida…» tarda menos cuando la salida de la sesión está intercalada con la de otras.
+
+### Conexión
+
+- **Las sesiones vivas se siguen desde el primer momento.** Al abrir la ventana o reconectar ya no se reproduce todo el historial guardado antes de leer las sesiones abiertas: el de cada sesión terminada se lee al abrirla (con su propio aviso de progreso si es largo) y el de una sesión viva, solo si a la memoria del runner le falta el principio. En las pruebas, el primer fragmento vivo llega en 3 idas y vueltas al runner con 30 o con 3.000 registros de historial; antes hacían falta 50 con 3.000. Requiere un runner 1.4.1 (`sessionEventsVersion: 1`, operación `session_events`); con uno anterior la ventana se comporta como hasta ahora.
+- **Límite conocido:** una sesión de Codex en modo conversación sigue necesitando espacio en el historial para mostrarse; con el historial lleno su conexión se interrumpe. Los avisos al 80 % y al 95 % están para llegar antes a «Liberar espacio…».
 
 ## [1.4.0] - 2026-11-25
 
@@ -315,7 +346,8 @@ Primera base de desarrollo conservada antes de introducir este changelog.
 - Avisos de sesión, contador en el Dock y notificaciones opcionales de macOS.
 - Correcciones de scroll, geometría, entrada y carga de configuración MCP de Claude Code.
 
-[Unreleased]: https://github.com/StevenSantacruz56/jauria-sessions/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/StevenSantacruz56/jauria-sessions/compare/v1.4.1...HEAD
+[1.4.1]: https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.4.1
 [1.4.0]: https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.4.0
 [1.3.3]: https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.3.3
 [1.3.2]: https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.3.2

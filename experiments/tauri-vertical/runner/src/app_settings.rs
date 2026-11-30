@@ -18,6 +18,9 @@ const DURABILITY_WARNING: &str = "La configuración se guardó, pero no se pudo 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 /// Earlier off switch of the provider hooks; respected as «off» (same name as provider_signals::OFF_FILE).
 pub const PROVIDER_OFF_FILE: &str = "provider-signals-off";
+/// «Borrar automáticamente la salida guardada de sesiones terminadas» is off
+/// while this empty private file exists (1.4.1). Older runners ignore it.
+pub const HISTORY_AUTO_PURGE_OFF_FILE: &str = "history-auto-purge-off";
 
 struct State {
     limit: usize,
@@ -26,6 +29,9 @@ struct State {
     /// Default on. Stored only when off (schemaVersion 3), so a file with it on
     /// stays the schema 2 that runners 1.3.x read.
     provider_signals: bool,
+    /// Automatic purge of final sessions' saved output (auto_purge.rs). Default
+    /// on, for new and existing profiles; off is HISTORY_AUTO_PURGE_OFF_FILE.
+    history_auto_purge: bool,
     warning: Option<&'static str>,
 }
 
@@ -53,10 +59,11 @@ impl AppSettings {
         // «Off» is the `provider-signals-off` file; the settings file stays the
         // schema 2 that every runner (1.3.x included) reads.
         let off = exists_at(&directory, PROVIDER_OFF_FILE) || stored_v3 == Some(false);
+        let history_auto_purge = !exists_at(&directory, HISTORY_AUTO_PURGE_OFF_FILE);
         let settings = Self {
             profile: profile.to_owned(),
             directory,
-            state: Mutex::new(State { limit, pulso_auto_access, provider_signals: !off, warning }),
+            state: Mutex::new(State { limit, pulso_auto_access, provider_signals: !off, history_auto_purge, warning }),
             #[cfg(test)]
             fail_directory_sync: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -65,7 +72,7 @@ impl AppSettings {
         // Migration of the schema 3 an early 1.4.0 build wrote: the off file
         // first, then the settings back to schema 2. Only that case writes on open.
         if stored_v3.is_some() {
-            if off { let _ = settings.set_off_file(true); }
+            if off { let _ = settings.set_off_file(PROVIDER_OFF_FILE, true); }
             let _ = settings.write(None, None);
         }
         Ok(settings)
@@ -89,14 +96,30 @@ impl AppSettings {
     pub fn set_provider_signals(&self, enabled: bool) -> Result<Value> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.validate_profile()?;
-        self.set_off_file(!enabled)?;
+        self.set_off_file(PROVIDER_OFF_FILE, !enabled)?;
         state.provider_signals = enabled;
         state.warning = if self.sync_directory().is_err() { Some(DURABILITY_WARNING) } else { None };
         Ok(snapshot(&state))
     }
 
-    fn set_off_file(&self, off: bool) -> Result<()> {
-        let name = CString::new(PROVIDER_OFF_FILE)?;
+    pub fn history_auto_purge(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).history_auto_purge
+    }
+
+    /// «Borrar automáticamente la salida guardada de sesiones terminadas».
+    /// Off is the empty `history-auto-purge-off` file (created or removed here);
+    /// app-settings.json is not touched, so it stays the schema 2 of 1.3.x.
+    pub fn set_history_auto_purge(&self, enabled: bool) -> Result<Value> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.validate_profile()?;
+        self.set_off_file(HISTORY_AUTO_PURGE_OFF_FILE, !enabled)?;
+        state.history_auto_purge = enabled;
+        state.warning = if self.sync_directory().is_err() { Some(DURABILITY_WARNING) } else { None };
+        Ok(snapshot(&state))
+    }
+
+    fn set_off_file(&self, file: &str, off: bool) -> Result<()> {
+        let name = CString::new(file)?;
         if off {
             match open_at(&self.directory, &name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL) {
                 Ok(file) => { cvt(unsafe { libc::fchmod(file.as_raw_fd(), 0o600) })?; file.sync_all()?; }
@@ -105,7 +128,7 @@ impl AppSettings {
             }
         } else if unsafe { libc::unlinkat(self.directory.as_raw_fd(), name.as_ptr(), 0) } < 0 {
             let error = std::io::Error::last_os_error();
-            ensure!(error.kind() == std::io::ErrorKind::NotFound, "could not remove {PROVIDER_OFF_FILE}: {error}");
+            ensure!(error.kind() == std::io::ErrorKind::NotFound, "could not remove {file}: {error}");
         }
         Ok(())
     }
@@ -187,6 +210,7 @@ fn snapshot(state: &State) -> Value {
         "maxSupportedSessions": 8,
         "pulsoAutoAccess": state.pulso_auto_access,
         "providerSignals": state.provider_signals,
+        "historyAutoPurge": state.history_auto_purge,
         "warning": state.warning,
     })
 }

@@ -250,6 +250,25 @@ fn agent_scope_denies_other_projects_grants_archive_and_stopped_sessions() {
 }
 
 #[test]
+fn agent_credential_cannot_read_session_history() {
+    let app = Instance::new();
+    app.project("history-scope");
+    app.start("history-agent");
+    let grant = app.pulso("grant", json!({"sessionId":"history-agent","projectId":"history-scope","canCreateProjects":true,"remember":false}));
+    let credential: Value = serde_json::from_slice(&fs::read(grant["handle"].as_str().unwrap()).unwrap()).unwrap();
+    let args = json!({"id":"history-agent","after":0,"limit":64});
+    assert_eq!(app.core("session_events", args.clone())["events"].as_array().map(|e| e.is_empty()), Some(false));
+    for op in ["session_events", "events", "terminal_live", "history_usage"] {
+        assert_eq!(app.agent(&credential, op, args.clone())["ok"], false, "agent read {op} through Pulso");
+        assert_eq!(app.wire("tmp/sock", credential["token"].as_str().unwrap(), 1, op, args.clone()).unwrap()["ok"], false, "agent read {op} from the runner");
+    }
+    let ui = fs::read_to_string(app.path("tmp/pulso.token")).unwrap();
+    assert_eq!(app.wire("tmp/sock", &ui, 1, "session_events", args.clone()).unwrap()["ok"], false);
+    assert_eq!(app.request(true, "session_events", args).unwrap()["ok"], false);
+    app.core("stop", json!({"id":"history-agent"}));
+}
+
+#[test]
 fn pulso_mutations_do_not_create_git_workspaces_or_sessions() {
     let app = Instance::new();
     let before = app.core("status", json!({}));

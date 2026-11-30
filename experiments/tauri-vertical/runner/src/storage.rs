@@ -106,7 +106,28 @@ const STORAGE_OBJECTS: [&str; 7] = ["storage_meta", "session_states",
     "storage_insert_guard", "storage_insert_count", "storage_delete_count",
     "storage_update_guard", "storage_update_count"];
 
-fn final_status(status: &str) -> bool {
+/// Most counted rows one automatic purge ADDS: the observed native checkpoint
+/// (only for a session cached by this generation) and the post-purge checkpoint
+/// that marks the archive incomplete (only for native terminal sessions). The
+/// `purged` markers are not counted. Each removed `output`/`provider` row frees
+/// one, so a session is worth purging only with more saved rows than this.
+pub const AUTO_PURGE_ROW_COST: i64 = 2;
+/// `output`/`provider` rows of session ?1, counted only up to COST+1 (index seeks).
+const SAVED_ROWS_SQL: &str = "SELECT COUNT(*) FROM (SELECT 1 FROM events WHERE session_id=?1 AND kind='output' UNION ALL SELECT 1 FROM events WHERE session_id=?1 AND kind='provider' LIMIT 3)";
+
+/// Who removes saved output, recorded in the `purged` marker and the checkpoint.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purge { Explicit, Compact, Automatic }
+impl Purge {
+    fn marker_reason(self) -> &'static str {
+        match self { Purge::Explicit=>"explicit_history_purge", Purge::Compact=>"explicit_final_history_compaction", Purge::Automatic=>"automatic_history_purge" }
+    }
+    fn history_reason(self) -> &'static str {
+        if self==Purge::Automatic {"automatic_purge"} else {"explicit_purge"}
+    }
+}
+
+pub(crate) fn final_status(status: &str) -> bool {
     matches!(status, "exited"|"stopped"|"failed"|"interrupted"|"released")
 }
 
@@ -185,6 +206,18 @@ fn validate_layout(db: &Connection, version: i64, existing: bool) -> Result<()> 
 
 // Validate the serialized wire representation, including JSON escaping and the
 // page envelope. Worst-case sequence width makes this safe for the next insert.
+/// The kinds a session has, by index seeks (one MIN per kind) instead of a scan of its rows.
+const SESSION_KINDS_SQL: &str = "WITH RECURSIVE k(kind) AS (
+    SELECT MIN(kind) FROM events WHERE session_id=?1
+    UNION ALL SELECT (SELECT MIN(kind) FROM events WHERE session_id=?1 AND kind>k.kind) FROM k WHERE k.kind IS NOT NULL)
+    SELECT kind FROM k WHERE kind IS NOT NULL";
+fn session_events_sql(kinds: usize) -> String {
+    if kinds == 0 { return "SELECT seq,session_id,kind,data FROM events WHERE session_id=?1 AND seq>?2 AND 0 LIMIT ?3".into(); }
+    let parts: Vec<String> = (0..kinds).map(|i| format!(
+        "SELECT * FROM (SELECT seq,session_id,kind,data FROM events WHERE session_id=?1 AND kind=?{} AND seq>?2 ORDER BY seq LIMIT ?3)", i + 4)).collect();
+    format!("{} ORDER BY 1 LIMIT ?3", parts.join(" UNION ALL "))
+}
+
 fn validate_event(id: &str, kind: &str, data: &str) -> Result<()> {
     let event = json!({"seq":i64::MAX,"sessionId":id,"kind":kind,"data":data});
     ensure!(serde_json::to_vec(&json!({"events":[event],"lastSeq":i64::MAX,"hasMore":false}))?.len()<=PAGE_BYTES,
@@ -373,7 +406,86 @@ impl Store {
     /// still encounter its marker. Consumers must advance through these markers;
     /// they must never interpret a missing range as silently complete output.
     pub fn purge_history(&mut self, ids: &[String]) -> Result<Value> {
-        self.purge_history_inner(ids,false)
+        self.purge_history_inner(ids,Purge::Explicit,None)?.context("Explicit purge result")
+    }
+
+    /// Automatic retention (1.4.1): the same output-only purge as `purge_history`
+    /// for ONE session, marked `automatic_history_purge`. Revalidated inside the
+    /// transaction: a session that is no longer final, or keeps fewer saved rows
+    /// than `auto_purge_min_rows` asks for at that moment, is skipped without
+    /// writing anything (`Ok(None)`). `observed` is this generation's cached native row;
+    /// its checkpoint commits with the purge or not at all. Never compacts
+    /// lifecycle history and never touches live or uncertain sessions. The
+    /// result's `netFreedEventRows`/`netFreedOutputEncodedBytes` are the real
+    /// change of the counted budget.
+    pub fn auto_purge_final_output(&mut self, id: &str, observed: Option<&Value>) -> Result<Option<Value>> {
+        self.purge_history_inner(&[id.to_owned()],Purge::Automatic,observed)
+    }
+
+    /// Automatic purge candidates, oldest first: sessions whose persisted status is
+    /// final and that keep at least `auto_purge_min_rows` `output`/`provider` rows,
+    /// ordered by the first `seq` of the session (when it started), with the id as
+    /// tiebreak. The last `seq` or state is not a stable end date: renames,
+    /// checkpoints and purges move it. Empty below the low watermark.
+    pub fn auto_purge_candidates(&self) -> Result<Vec<String>> {
+        let Some(min)=Self::auto_purge_min_rows_of(&self.0)? else { return Ok(Vec::new()) };
+        let mut stmt=self.0.prepare(&format!("SELECT id FROM sessions s
+            WHERE status IN ('exited','stopped','failed','interrupted','released')
+              AND ({})>=?1
+            ORDER BY (SELECT MIN(seq) FROM events WHERE session_id=s.id), id", SAVED_ROWS_SQL.replace("?1","s.id")))?;
+        Ok(stmt.query_map([min],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Saved `output`/`provider` rows of one session (index range counts).
+    pub fn saved_output_rows(&self, id: &str) -> Result<i64> {
+        Ok(self.0.query_row("SELECT (SELECT COUNT(*) FROM events WHERE session_id=?1 AND kind='output')+(SELECT COUNT(*) FROM events WHERE session_id=?1 AND kind='provider')",[id],|r|r.get(0))?)
+    }
+
+    /// Purged ranges an output-only purge of this session would leave: runs of its
+    /// `output`/`provider` rows with consecutive seqs (the same grouping as the purge).
+    pub fn purge_ranges(&self, id: &str) -> Result<i64> {
+        Ok(self.0.query_row("SELECT COUNT(DISTINCT run) FROM (SELECT seq-row_number() OVER (ORDER BY seq) AS run
+            FROM events WHERE session_id=?1 AND kind IN ('output','provider'))",[id],|r|r.get(0))?)
+    }
+
+    /// How many saved rows a victim needs now, from the dimension that presses:
+    /// - rows at or above 60 %: more than `AUTO_PURGE_ROW_COST`, so each purge
+    ///   lowers rows net (a session of 1 or 2 rows could only add rows);
+    /// - only bytes at or above 60 %: any saved row frees bytes, provided rows stay
+    ///   below 60 % even after the worst-case `AUTO_PURGE_ROW_COST` added rows.
+    ///   Bytes-driven purges can therefore raise rows to the low watermark at
+    ///   most, never to the 80 % that triggers a pass, and from there on only
+    ///   sessions that free rows net qualify;
+    /// - both below 60 %: none (`None`), the pass is done.
+    fn auto_purge_min_rows_of(db: &Connection) -> Result<Option<i64>> {
+        let (rows,row_limit,bytes,byte_limit,_)=Self::usage_of(db)?;
+        let (row_limit,byte_limit)=(row_limit.max(1),byte_limit.max(1));
+        let rows_hot=rows*5>=row_limit*3;
+        let bytes_hot=bytes*5>=byte_limit*3;
+        Ok(if !rows_hot && !bytes_hot { None }
+            else if rows_hot || (rows+AUTO_PURGE_ROW_COST)*5>=row_limit*3 { Some(AUTO_PURGE_ROW_COST+1) }
+            else { Some(1) })
+    }
+
+    /// Retained output rows and encoded bytes against their effective quotas
+    /// (`outputRowLimit`, `maxOutputEncodedBytes`), plus the rejection flag.
+    fn usage(&self) -> Result<(i64,i64,i64,i64,bool)> { Self::usage_of(&self.0) }
+    fn usage_of(db: &Connection) -> Result<(i64,i64,i64,i64,bool)> {
+        Ok(db.query_row("SELECT event_rows,max_event_rows-lifecycle_reserve_rows,output_encoded_bytes,max_output_encoded_bytes,output_rejected FROM storage_meta WHERE singleton=1",[],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?)
+    }
+
+    /// One primary-key read, cheap enough after every archived batch: rows OR
+    /// bytes at 80 % of their effective quota, or output already rejected.
+    pub fn history_pressure(&self) -> Result<bool> {
+        let (rows,row_limit,bytes,byte_limit,rejected)=self.usage()?;
+        Ok(rejected || rows*5>=row_limit.max(1)*4 || bytes*5>=byte_limit.max(1)*4)
+    }
+
+    /// The automatic purge stops once rows AND bytes are below 60 %.
+    pub fn below_low_watermark(&self) -> Result<bool> {
+        let (rows,row_limit,bytes,byte_limit,_)=self.usage()?;
+        Ok(rows*5<row_limit.max(1)*3 && bytes*5<byte_limit.max(1)*3)
     }
 
     /// Separate, destructive authorization boundary: caller MUST obtain a distinct
@@ -383,12 +495,30 @@ impl Store {
     /// Older state/resize/output runs become explicit markers; no foreign seq is
     /// covered. This is the escape for retained state/resize-only row exhaustion.
     pub fn compact_final_history(&mut self, ids: &[String]) -> Result<Value> {
-        self.purge_history_inner(ids,true)
+        self.purge_history_inner(ids,Purge::Compact,None)?.context("Compaction result")
     }
 
-    fn purge_history_inner(&mut self, ids: &[String], full_history: bool) -> Result<Value> {
+    fn purge_history_inner(&mut self, ids: &[String], mode: Purge, observed: Option<&Value>) -> Result<Option<Value>> {
+        let full_history=mode==Purge::Compact;
         let before_metadata=Self::metadata_usage(&self.0)?.1;
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (rows_before,_,bytes_before,_,_)=Self::usage_of(&tx)?;
+        if mode==Purge::Automatic {
+            let id=ids.first().context("Session id required")?;
+            // The observed native row is checkpointed in THIS transaction, so a
+            // purge that fails or is skipped leaves no extra state row behind.
+            if let Some(row)=observed {
+                let data=json!({"status":row["status"],"rows":row["rows"],"cols":row["cols"],"detail":row["detail"]}).to_string();
+                validate_event(id,"state",&data)?;
+                Self::checkpoint_in(&tx,id,row,&data)?;
+            }
+            // Revalidate under the write lock: the candidate list was read earlier.
+            let status: Option<String>=tx.query_row("SELECT (SELECT status FROM sessions WHERE id=?)",[id],|r|r.get(0))?;
+            // Same rule as the candidate list, on the counters as they are now.
+            let saved: i64=tx.query_row(SAVED_ROWS_SQL,[id],|r|r.get(0))?;
+            let min=Self::auto_purge_min_rows_of(&tx)?;
+            if !status.as_deref().is_some_and(final_status) || min.is_none_or(|min|saved<min) { return Ok(None); }
+        }
         // Validate the whole request before changing anything, including unknown IDs.
         for id in ids {
             let status: String = tx.query_row("SELECT status FROM sessions WHERE id=?", [id], |r| r.get(0))
@@ -408,13 +538,18 @@ impl Store {
                     AND (NOT ?2 OR seq!=COALESCE((SELECT MAX(seq) FROM events WHERE session_id=?1 AND kind='state'),-1)))
                 GROUP BY run ORDER BY MIN(seq)")?.query_map(params![id,full_history], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            // The widest marker this session can get, validated once instead of per run.
+            validate_event(id,"purged",&format!("{{\"firstSeq\":{},\"lastSeq\":{},\"reason\":\"{}\"}}",i64::MIN,i64::MIN,mode.marker_reason()))?;
             for (first,last,bytes,count) in runs {
-                let marker=json!({"firstSeq":first,"lastSeq":last,
-                    "reason":if full_history {"explicit_final_history_compaction"} else {"explicit_history_purge"}}).to_string();
-                validate_event(id,"purged",&marker)?;
-                tx.execute("DELETE FROM events WHERE seq>=? AND seq<? AND session_id=? AND kind!='purged'",params![first,last,id])?;
-                tx.execute("UPDATE events SET kind='purged',data=? WHERE seq=? AND session_id=? AND kind!='purged'",
-                    params![marker,last,id])?;
+                // Same bytes as json!({firstSeq,lastSeq,reason}) (sorted keys), without
+                // building a Value per run; its size is bounded and checked below.
+                let marker=format!("{{\"firstSeq\":{first},\"lastSeq\":{last},\"reason\":\"{}\"}}",mode.marker_reason());
+                // `+session_id` keeps SQLite on the seq (rowid) range: with the
+                // session_states index it scanned all of the session's rows for
+                // every run, quadratic for interleaved output.
+                if first<last { tx.prepare_cached("DELETE FROM events WHERE seq>=? AND seq<? AND +session_id=? AND kind!='purged'")?.execute(params![first,last,id])?; }
+                tx.prepare_cached("UPDATE events SET kind='purged',data=? WHERE seq=? AND +session_id=? AND kind!='purged'")?
+                    .execute(params![marker,last,id])?;
                 removed_bytes += bytes;
                 removed_rows += count-1;
                 retained_rows_freed += count;
@@ -430,7 +565,7 @@ impl Store {
                     stream["revision"]=json!(stream["revision"].as_u64().unwrap_or(0)+1);
                     stream["durableFrame"]=json!(0);
                     stream["history"]["state"]=json!("incomplete");
-                    stream["history"]["reason"]=json!("explicit_purge");
+                    stream["history"]["reason"]=json!(mode.history_reason());
                     stream["history"]["fromFrame"]=json!(1);
                     stream["history"]["durableFrame"]=json!(0);
                     state["detail"]["history"]=state["detail"]["terminalStream"]["history"].clone();
@@ -443,10 +578,14 @@ impl Store {
         if retained_rows_freed > 0 {
             tx.execute("UPDATE storage_meta SET output_rejected=0 WHERE singleton=1 AND output_encoded_bytes<max_output_encoded_bytes AND event_rows<max_event_rows-lifecycle_reserve_rows", [])?;
         }
+        // Net change of the counted budget (triggers): output rows removed minus
+        // the state rows this transaction added. What the automatic pass reports.
+        let (rows_after,_,bytes_after,_,_)=Self::usage_of(&tx)?;
         tx.commit()?;
-        Ok(json!({"purgedOutputEncodedBytes":removed_bytes,"removedEventRows":removed_rows,
+        Ok(Some(json!({"purgedOutputEncodedBytes":removed_bytes,"removedEventRows":removed_rows,
+            "netFreedEventRows":rows_before-rows_after,"netFreedOutputEncodedBytes":bytes_before-bytes_after,
             "freedRetainedEventRows":retained_rows_freed,"removedPhysicalEventRows":removed_rows,
-            "compactedLifecycleHistory":full_history,"purgedRanges":markers,"replayRequired":markers>0,"replayAfter":0,"retention":self.retention()?}))
+            "compactedLifecycleHistory":full_history,"purgedRanges":markers,"replayRequired":markers>0,"replayAfter":0,"retention":self.retention()?})))
     }
 
     #[cfg(test)]
@@ -560,6 +699,16 @@ impl Store {
         validate_event(id,"state",&data)?;
         let before=Self::metadata_usage(&self.0)?.1;
         let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::checkpoint_in(&tx,id,session,&data)?;
+        Self::check_metadata_update(&tx,before)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The checkpoint rows of `native_checkpoint`, inside the caller's transaction.
+    /// A stale revision (older, or same revision with less durable or no longer
+    /// complete history) writes nothing.
+    fn checkpoint_in(tx: &Connection, id: &str, session: &Value, data: &str) -> Result<()> {
         let prior:Option<String>=tx.query_row("SELECT (SELECT data FROM events WHERE session_id=? AND kind='state' ORDER BY seq DESC LIMIT 1)",[id],|r|r.get(0))?;
         if let Some(prior)=prior {
             let previous:Value=serde_json::from_str(&prior)?;
@@ -577,8 +726,6 @@ impl Store {
         }
         ensure!(tx.execute("UPDATE sessions SET status=?,rows=?,cols=? WHERE id=?",params![session["status"].as_str(),session["rows"].as_i64(),session["cols"].as_i64(),id])?==1,"Unknown session");
         tx.execute("INSERT INTO events(session_id,kind,data) VALUES(?,'state',?)",params![id,data])?;
-        Self::check_metadata_update(&tx,before)?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -639,9 +786,37 @@ impl Store {
 
     pub fn events(&self, after: i64, limit: usize) -> Result<Value> {
         if after < 0 || limit == 0 { bail!("invalid events cursor/limit"); }
-        let limit = limit.min(PAGE_ROWS);
         let mut stmt = self.0.prepare("SELECT seq,session_id,kind,data FROM events WHERE seq>? ORDER BY seq LIMIT ?")?;
-        let mut rows = stmt.query(params![after,(limit + 1) as i64])?;
+        Self::event_page(stmt.query(params![after,(limit.min(PAGE_ROWS) + 1) as i64])?, after, limit)
+    }
+
+    /// The same page shape and limits as `events`, restricted to one session.
+    /// One bounded seek per kind on the session_states index (session_id,kind,seq),
+    /// merged by seq. Neither a scan of other sessions' rows (a sparse session in a
+    /// full profile) nor a sort of this session's rows (a session with most of them).
+    pub fn session_events(&self, id: &str, after: i64, limit: usize) -> Result<Value> {
+        if after < 0 || limit == 0 { bail!("invalid events cursor/limit"); }
+        ensure!(self.0.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?)",[id],|r|r.get::<_,bool>(0))?, "Unknown session");
+        let kinds: Vec<String> = self.0.prepare(SESSION_KINDS_SQL)?.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let fetch = (limit.min(PAGE_ROWS) + 1) as i64;
+        let mut values: Vec<rusqlite::types::Value> = vec![id.to_owned().into(), after.into(), fetch.into()];
+        values.extend(kinds.iter().cloned().map(Into::into));
+        let mut stmt = self.0.prepare(&session_events_sql(kinds.len()))?;
+        Self::event_page(stmt.query(rusqlite::params_from_iter(values))?, after, limit)
+    }
+
+    /// What purging each session's saved output would free: its `output` and
+    /// `provider` rows and their encoded bytes, the same rows purge removes.
+    /// One scan of the table, read-only; sessions without saved output are omitted.
+    pub fn history_usage(&self) -> Result<Value> {
+        let mut stmt = self.0.prepare("SELECT session_id,COUNT(*),COALESCE(SUM(length(CAST(data AS BLOB))),0) FROM events WHERE kind IN('output','provider') GROUP BY session_id")?;
+        let sessions = stmt.query_map([], |r| Ok(json!({"id":r.get::<_,String>(0)?,"rows":r.get::<_,i64>(1)?,"bytes":r.get::<_,i64>(2)?})))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({"sessions":sessions}))
+    }
+
+    fn event_page(mut rows: rusqlite::Rows<'_>, after: i64, limit: usize) -> Result<Value> {
+        let limit = limit.min(PAGE_ROWS);
         let mut events = Vec::new();
         let mut event_bytes = 0;
         let mut cursor = after;
@@ -707,6 +882,118 @@ mod tests {
         assert_eq!(db.last_seq()?, 41);
         assert!(db.events(-1, 1).is_err());
         assert!(db.events(0, 0).is_err());
+        Ok(())
+    }
+
+    fn all_session_events(db: &Store, id: &str, limit: usize) -> Result<(Vec<Value>, usize)> {
+        let (mut cursor, mut out, mut pages) = (0, Vec::new(), 0);
+        loop {
+            let page = db.session_events(id, cursor, limit)?;
+            pages += 1;
+            assert!(serde_json::to_vec(&page)?.len() <= PAGE_BYTES);
+            let events = page["events"].as_array().unwrap();
+            assert!(events.len() <= limit.min(PAGE_ROWS));
+            for event in events { assert!(event["seq"].as_i64().unwrap() > cursor); cursor = event["seq"].as_i64().unwrap(); out.push(event.clone()); }
+            assert_eq!(page["lastSeq"], cursor);
+            if page["hasMore"] == false { break; }
+            assert!(!events.is_empty());
+        }
+        Ok((out, pages))
+    }
+
+    #[test]
+    fn purge_ranges_seek_the_seq_range_not_the_session_index() -> Result<()> {
+        // With `session_id=?` SQLite chose the session_states index and walked all of
+        // the session's rows for every range: quadratic for interleaved output
+        // (188,000 interleaved rows took minutes; now about 3 s in release).
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(&dir.path().join("db"))?;
+        for id in ["a", "b"] { db.insert(&json!({"id":id,"title":id,"kind":"fixture","status":"running","rows":24,"cols":80}))?; }
+        for _ in 0..2000 { db.output("a", "QQ==")?; db.output("b", "QQ==")?; }
+        db.0.execute_batch("ANALYZE")?;
+        for sql in ["DELETE FROM events WHERE seq>=? AND seq<? AND +session_id=? AND kind!='purged'",
+            "UPDATE events SET kind='purged',data=? WHERE seq=? AND +session_id=? AND kind!='purged'"] {
+            let plan: Vec<String> = db.0.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                .query_map(params![1, 2, "a"], |r| r.get(3))?.collect::<rusqlite::Result<_>>()?;
+            assert!(plan.iter().any(|s| s.contains("INTEGER PRIMARY KEY")), "{sql}: {plan:?}");
+            assert!(!plan.iter().any(|s| s.contains("session_states")), "{sql}: {plan:?}");
+        }
+        db.state("a", "exited", json!({}))?;
+        let purged = db.purge_history(&["a".to_owned()])?;
+        assert_eq!(purged["purgedRanges"], 2000);
+        Ok(())
+    }
+
+    #[test]
+    fn history_usage_counts_what_a_purge_would_free_per_session() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(&dir.path().join("db"))?;
+        for id in ["old", "native", "quiet"] { db.insert(&json!({"id":id,"title":id,"kind":"fixture","status":"running","rows":24,"cols":80}))?; }
+        for _ in 0..5 { db.output("old", "QUJD")?; }
+        let batch = json!({"method":"jauria/terminalFrames","params":{"generation":"g","frames":[{"index":1,"kind":"output","data":"QQ=="}]}});
+        db.provider_event("native", &batch)?;
+        db.resize("old", 30, 100)?;
+        db.state("quiet", "exited", json!({"exitCode":0}))?;
+        let usage = db.history_usage()?;
+        let mut rows: Vec<(String, i64, i64)> = usage["sessions"].as_array().unwrap().iter()
+            .map(|s| (s["id"].as_str().unwrap().to_owned(), s["rows"].as_i64().unwrap(), s["bytes"].as_i64().unwrap())).collect();
+        rows.sort();
+        assert_eq!(rows, [("native".to_owned(), 1, batch.to_string().len() as i64), ("old".to_owned(), 5, 20)]);
+        let total: i64 = rows.iter().map(|r| r.2).sum();
+        assert_eq!(db.retention()?["outputEncodedBytes"], total, "same bytes the quota counts");
+        Ok(())
+    }
+
+    #[test]
+    fn session_events_pages_one_session_in_global_order_with_every_format() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(&dir.path().join("db"))?;
+        for id in ["old", "native", "other"] { db.insert(&json!({"id":id,"title":id,"kind":"fixture","status":"running","rows":24,"cols":80}))?; }
+        let frames = |from: u64| json!({"method":"jauria/terminalFrames","params":{"generation":"g","frames":[{"index":from,"kind":"output","data":"QQ=="}]}});
+        for i in 0..300u64 {
+            db.output("old", "QUJD")?;
+            db.provider_event("native", &frames(i + 1))?;
+            db.output("other", "Tk8=")?;
+            if i % 100 == 0 { db.resize("old", 30, 100)?; }
+        }
+        db.provider_event("native", &json!({"method":"turn/completed","params":{}}))?;
+        db.state("old", "exited", json!({"exitCode":0}))?;
+        let everything = db.events(0, PAGE_ROWS)?;
+        assert_eq!(everything["hasMore"], true);
+        for (id, limit) in [("old", 64), ("native", 256), ("native", 1000), ("other", 1)] {
+            let (events, pages) = all_session_events(&db, id, limit)?;
+            assert!(events.iter().all(|e| e["sessionId"] == id));
+            let mut expected = Vec::new(); let mut cursor = 0;
+            loop { let page = db.events(cursor, PAGE_ROWS)?; for e in page["events"].as_array().unwrap() { if e["sessionId"] == id { expected.push(e.clone()); } } cursor = page["lastSeq"].as_i64().unwrap(); if page["hasMore"] == false { break; } }
+            assert_eq!(events, expected, "{id}");
+            let per_page = limit.min(PAGE_ROWS);
+            assert!(pages >= expected.len().div_ceil(per_page) && pages <= expected.len().div_ceil(per_page) + 1, "{id} {limit}: {pages}");
+        }
+        let (old, _) = all_session_events(&db, "old", 64)?;
+        assert!(old.iter().any(|e| e["kind"] == "output") && old.iter().any(|e| e["kind"] == "resize") && old.iter().any(|e| e["kind"] == "state"));
+        let (native, _) = all_session_events(&db, "native", 256)?;
+        assert!(native.iter().filter(|e| e["kind"] == "provider").count() == 301);
+        let middle = old[100]["seq"].as_i64().unwrap();
+        assert_eq!(db.session_events("old", middle, 1)?["events"][0], old[101]);
+        let last = db.last_seq()?;
+        assert_eq!(db.session_events("old", last, 64)?, json!({"events":[],"lastSeq":last,"hasMore":false}));
+        assert!(db.session_events("missing", 0, 64).is_err());
+        assert!(db.session_events("old", -1, 64).is_err());
+        assert!(db.session_events("old", 0, 0).is_err());
+        db.state("native", "exited", json!({}))?;
+        db.purge_history(&["native".to_owned()])?;
+        let (purged, _) = all_session_events(&db, "native", 64)?;
+        assert!(purged.iter().any(|e| e["kind"] == "purged"));
+        assert!(purged.iter().all(|e| e["kind"] != "provider"));
+        // Every branch seeks its own rows on the per-session index; nothing scans the table.
+        let mut plan = db.0.prepare(&format!("EXPLAIN QUERY PLAN {}", session_events_sql(2)))?;
+        let steps: Vec<String> = plan.query_map(params!["old", 0, 65, "output", "state"], |r| r.get(3))?.collect::<rusqlite::Result<_>>()?;
+        assert_eq!(steps.iter().filter(|s| s.contains("SEARCH events USING INDEX session_states (session_id=? AND kind=? AND seq>?)")).count(), 2, "{steps:?}");
+        assert!(!steps.iter().any(|s| s.contains("SCAN events")), "{steps:?}");
+        let kinds: Vec<String> = db.0.prepare(SESSION_KINDS_SQL)?.query_map(["old"], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        assert_eq!(kinds, ["output", "resize", "state"]);
+        let kinds_plan: Vec<String> = db.0.prepare(&format!("EXPLAIN QUERY PLAN {SESSION_KINDS_SQL}"))?.query_map(["old"], |r| r.get(3))?.collect::<rusqlite::Result<_>>()?;
+        assert!(!kinds_plan.iter().any(|s| s.contains("SCAN events")), "{kinds_plan:?}");
         Ok(())
     }
 }

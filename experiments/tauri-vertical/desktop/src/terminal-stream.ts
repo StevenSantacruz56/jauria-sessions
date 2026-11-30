@@ -61,6 +61,8 @@ export class TerminalStreamCursor {
   readonly generation: string;
   lastFrame = 0;
   desynchronized = false;
+  /** Holes met so far; a closed gap notice reappears only for a later one. */
+  gaps = 0;
   constructor(generation: string) {
     if (!generation) throw new Error('Missing terminal generation');
     this.generation = generation;
@@ -76,14 +78,14 @@ export class TerminalStreamCursor {
     const missingThrough = gap && gap.firstFrame <= this.lastFrame + 1 ? gap.lastFrame : 0;
     if (missingThrough > this.lastFrame) {
       await consumer.gap(terminalGapNotice);
-      this.desynchronized = true;
+      this.desynchronized = true; this.gaps++;
       this.lastFrame = missingThrough;
     }
     for (const frame of frames) {
       if (frame.index <= this.lastFrame) continue;
       if (frame.index > this.lastFrame + 1) {
         await consumer.gap(terminalGapNotice);
-        this.desynchronized = true;
+        this.desynchronized = true; this.gaps++;
       }
       await consumer.frame(frame);
       this.lastFrame = frame.index;
@@ -101,6 +103,19 @@ export function historyLabel(history?: TerminalHistory): string {
   return { recording: '', limited: 'Historial local parcial', error: 'Error al guardar historial', complete: 'Historial completo', incomplete: 'Historial incompleto', unknown_tail: 'Historial sin confirmar' }[history.state];
 }
 
+/**
+ * What the terminal prints where a `purged` marker sits. Its JSON data carries
+ * the reason: the runner's automatic retention (1.4.1) or an explicit purge
+ * (also any older or unreadable marker).
+ */
+export function purgedMarkerText(data: string): string {
+  let reason: unknown;
+  try { reason = (JSON.parse(data) as { reason?: unknown })?.reason; } catch { reason = undefined; }
+  return reason === 'automatic_history_purge'
+    ? '\r\n[Salida eliminada automáticamente para liberar espacio en el historial local; este tramo ya no está disponible.]\r\n'
+    : '\r\n[Historial eliminado explícitamente; este tramo ya no está disponible.]\r\n';
+}
+
 export function historyReasonLabel(reason?: string): string {
   switch (reason) {
     case 'quota':
@@ -108,6 +123,7 @@ export function historyReasonLabel(reason?: string): string {
     case 'io': return 'Almacenamiento no disponible';
     case 'queue_overflow': return 'El guardado no siguió el ritmo de la salida';
     case 'explicit_purge': return 'Historial eliminado';
+    case 'automatic_purge': return 'Salida eliminada automáticamente para liberar espacio';
     case 'reader_error': return 'Salida incompleta';
     case 'shutdown': return 'Guardado final sin confirmar';
     case 'metadata_limit': return 'Información de cierre incompleta';
@@ -116,6 +132,8 @@ export function historyReasonLabel(reason?: string): string {
 }
 
 export type HistoryRetention = { outputEncodedBytes: number; maxOutputEncodedBytes: number; eventRows: number; outputRowLimit?: number };
+/** Header label of a view that missed part of its output (the gap notice can be closed; this stays). */
+export const terminalGapLabel = 'Historial incompleto';
 export function historyUsage(retention?: HistoryRetention): number {
   if (!retention) return 0;
   const ratio = (used: number, limit?: number) => Number.isFinite(used) && limit !== undefined && Number.isFinite(limit) && limit > 0 ? used / limit : 0;

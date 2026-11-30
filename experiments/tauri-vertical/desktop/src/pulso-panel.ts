@@ -1,5 +1,6 @@
 import { claimFloating, release } from './floating';
 import { isClosed } from './session-lifecycle';
+import { linkRequestId } from './pulso-link-id';
 import './pulso-panel.css';
 import { readLastBoard,saveLastBoard } from './board-preferences';
 import { programStateLabel, type ProgramState } from './program-status';
@@ -950,7 +951,7 @@ export function mountPulsoPanel(options: PulsoPanelOptions): { show(): void; hid
     const scope=selectedItem?{itemId:selectedItem.id}:selectedProject?{projectId:selectedProject.id}:null;let started=false;
     try{
       const next=await options.resumeSession!(id);started=true;bindings.delete(id);
-      if(next&&scope)await request('link',{...scope,sessionId:next,requestId:`resume-link-${next}-${'itemId' in scope?'item':'project'}-${'itemId' in scope?scope.itemId:scope.projectId}`});
+      if(next&&scope){const [target,targetId]:['item'|'project',string]=scope.itemId!==undefined?['item',scope.itemId]:['project',scope.projectId];await request('link',{...scope,sessionId:next,requestId:await linkRequestId('resume',next,target,targetId)});}
       // The common continuation shows its own notice (Pulso links inherited, or why not).
     }catch{
       if(started)options.notice('La sesión se abrió; no se confirmó el vínculo con el plan. Puedes vincularla manualmente.');

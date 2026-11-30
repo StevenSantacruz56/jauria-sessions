@@ -34,9 +34,16 @@ impl Runner {
                     ensure!(current["status"]=="interrupted","Detén la conexión antes de reanudarla");
                     self.stop_codex(id,current["generation"].as_i64().context("Generación inválida")?)?;
                 }
+                // stop_codex above takes and releases `mutations` itself. From here
+                // the final-state read, its validation and the relaunch (which writes
+                // `starting`) hold the gate the automatic purge takes per victim, so
+                // the purge cannot delete this session's output in between.
+                let _guard=self.mutations.lock().unwrap();
+                ensure!(!self.quitting.load(Ordering::Acquire),"runner is shutting down");
                 let session=self.db.lock().unwrap().session(id)?.context("Sesión desconocida")?;
                 ensure!(matches!(session["status"].as_str(),Some("exited"|"stopped"|"failed"|"interrupted"|"released")),"Inspecciona y libera la sesión incierta antes de reanudar");
-                let _guard=self.mutations.lock().unwrap();
+                #[cfg(test)]
+                if let Some(hook)=&*self.test_hooks.resume_validated.lock().unwrap() { hook()?; }
                 return self.launch_codex(id,&session,Some(current["generation"].as_i64().context("Generación inválida")?));
             }
             let _guard=self.mutations.lock().unwrap();
@@ -59,7 +66,9 @@ impl Runner {
             ensure!(control.ready.compare_exchange(true,false,Ordering::AcqRel,Ordering::Acquire).is_ok(),"Codex aún confirma el turno anterior; espera su estado nativo");
             let claim=match ledger::start_turn(&db.0,&input){Ok(value)=>value["result"].clone(),Err(error)=>{if !control.stop.load(Ordering::Acquire){control.ready.store(true,Ordering::Release);}return Err(error);}};
             let event=json!({"method":"userPrompt","params":{"text":args["prompt"]},"turnId":args["turnId"],"attemptId":args["attemptId"],"generation":args["generation"]});
-            let logged=db.provider_event(id,&event);drop(db);
+            let logged=db.provider_event(id,&event);
+            if logged.as_ref().err().is_some_and(|e|Store::history_error_reason(e)=="quota") {self.retention.pressure();}
+            drop(db);
             if logged.is_err() || control.tx.try_send(Intent::Start{claim:claim.clone(),prompt:args["prompt"].as_str().context("Prompt inválido")?.to_owned(),command_id:cid.to_owned()}).is_err() {
                 let db=self.db.lock().unwrap();let mut finish=claim.clone();finish.as_object_mut().unwrap().remove("shouldSend");finish["status"]=json!("failed");finish["nativeTurnId"]=Value::Null;
                 ledger::finish_turn(&db.0,&finish)?;
@@ -96,7 +105,7 @@ impl Runner {
     fn codex_control(&self,id:&str,generation:i64)->Result<Control>{
         let jobs=self.codex_jobs.lock().unwrap();let job=jobs.get(id).context("La conexión no está bajo custodia de este runner; no se reenvía la instrucción")?;
         ensure!(!job.worker.is_finished() && job.control.generation==generation && !job.control.stop.load(Ordering::Acquire),"La conexión cambió o se está cerrando");
-        Ok(Control{stop:job.control.stop.clone(),ready:job.control.ready.clone(),tx:job.control.tx.clone(),generation,attention:job.control.attention.clone(),pid:job.control.pid.clone()})
+        Ok(Control{stop:job.control.stop.clone(),ready:job.control.ready.clone(),tx:job.control.tx.clone(),generation,attention:job.control.attention.clone(),pid:job.control.pid.clone(),retention:job.control.retention.clone()})
     }
     pub(super) fn stop_codex(&self,id:&str,generation:i64)->Result<Value>{
         {
@@ -152,7 +161,7 @@ impl Runner {
                 Some(crate::pulso_mcp_config::PulsoMcp::new(std::env::current_exe()?,self.data_dir.join("pulso-grants").join(format!("{id}.json")))?)
             }else{None}
         }else{None};
-        let (control,rx)=codex_runtime::channel(generation);let worker_control=Control{stop:control.stop.clone(),ready:control.ready.clone(),tx:control.tx.clone(),generation,attention:Some(self.attention.clone()),pid:control.pid.clone()};let owner=self.clone();let sid=id.to_owned();
+        let (control,rx)=codex_runtime::channel(generation);let worker_control=Control{stop:control.stop.clone(),ready:control.ready.clone(),tx:control.tx.clone(),generation,attention:Some(self.attention.clone()),pid:control.pid.clone(),retention:Some(self.retention.clone())};let owner=self.clone();let sid=id.to_owned();
         let worker=thread::Builder::new().name("jauria-codex".into()).spawn(move||{
             let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||codex_runtime::run(owner.db.clone(),owner.mutations.clone(),worker_control,rx,sid.clone(),cwd,pulso_mcp)));
             if let Some(pulso)=&owner.pulso {let _=pulso.revoke_session(&sid);}
@@ -162,6 +171,8 @@ impl Runner {
                     if db.state(&sid,"needs_attention",json!({"reason":"Codex connection ended without confirmed completion; no prompt resend"})).is_err(){owner.quitting.store(true,Ordering::Release);}
                 }
             }
+            // Its persisted end (final or not) may make room for automatic retention.
+            owner.retention.finished();
         });
         let worker=match worker{Ok(worker)=>worker,Err(e)=>{self.db.lock().unwrap().state(id,"failed",json!({"reason":"Connection worker not started"}))?;return Err(e.into());}};
         self.codex_jobs.lock().unwrap().insert(id.to_owned(),CodexJob{control,worker});
