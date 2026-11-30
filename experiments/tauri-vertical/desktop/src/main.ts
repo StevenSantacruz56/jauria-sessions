@@ -51,7 +51,7 @@ import { category, categoryLabel, continuation, interruptionDetail, isClosed, is
 type Session = { agent?: unknown; programState?:ProgramState|null; programFinishedUnseen?:boolean; terminalStream?: TerminalStream; detail?: {terminalStream?: TerminalStream; [key:string]:unknown}; transport?:string; codex?:{generation:number;status:string;nativeThreadId:string|null}; id: string; title: string; kind: string; cwd: string | null; workspace?: string | null; status: string; pid?: number; rows: number; cols: number };
 type RunnerStatus = { agentAttentionVersion?: number; agentAttention?: object; settings?: AppSettings; settingsVersion?: number; pulsoVersion?:number; pulsoBoardVersion?:number; pulsoAvailable?:boolean; pulsoRevision?: number; pulsoRevisionVersion?: number; pulsoSummaryVersion?: number; pulsoBoardCardsVersion?: number; nativeResumeVersion?:number; sessionRenameVersion?: number; terminalStreamVersion?: number; sessionEventsVersion?: number; historyUsageVersion?: number; nativePermissionsVersion?: number; runnerVersion?: string; claudeNativeConfigVersion?: number; normalTerminalVersion?: number; pid: number; generation: string; statusVersion?:number; sessions: Session[]; lastSeq: number; retention?: HistoryRetention };
 type Event = { seq: number; sessionId: string; kind: string; data: string };
-type View = { rebuilding?: boolean; gapDismissed?: number; catchup?: boolean; catchupThrough?: number; archivedOnly?: boolean; stream?: TerminalStreamCursor; streamReplay?: boolean; liveReplayThrough?: number; liveReady?: boolean; session: Session; term: Terminal; fit: FitAddon; host: HTMLDivElement; sentSize: string; lastAttemptSize: string; resizeBusy: boolean; resizeAgain: boolean; input: OrderedInput; disposal: () => void; chat?:ReturnType<typeof mountCodexConversation> };
+type View = { outputSeen?: boolean; purgedSeen?: boolean; rebuilding?: boolean; gapDismissed?: number; catchup?: boolean; catchupThrough?: number; archivedOnly?: boolean; stream?: TerminalStreamCursor; streamReplay?: boolean; liveReplayThrough?: number; liveReady?: boolean; session: Session; term: Terminal; fit: FitAddon; host: HTMLDivElement; sentSize: string; lastAttemptSize: string; resizeBusy: boolean; resizeAgain: boolean; input: OrderedInput; disposal: () => void; chat?:ReturnType<typeof mountCodexConversation> };
 type Pane = { root: HTMLElement; host: HTMLElement; trigger: HTMLButtonElement; picker: SessionPicker; id: string | null };
 
 // Resolve the supplied mono font before xterm measures its cell geometry.
@@ -1303,9 +1303,10 @@ async function applyArchiveEvent(event: Event, batch: ArchiveBatch, historical: 
       await flushArchive(batch);
       const view = views.get(event.sessionId) ?? ensure({ id:event.sessionId, title:event.sessionId, kind:'unknown', cwd:null, status:'recuperando', rows:24, cols:80 });
       await consumeNative(view, payload.generation, payload.frames, true);
-    } else views.get(event.sessionId)?.chat?.applyEvent(event);
+    } else { const view = views.get(event.sessionId); if (view) view.outputSeen = true; view?.chat?.applyEvent(event); }
   } else if (event.kind === 'output') {
     const view = views.get(event.sessionId) ?? ensure({ id: event.sessionId, title: event.sessionId, kind: 'unknown', cwd: null, status: 'recuperando', rows: 24, cols: 80 });
+    view.outputSeen = true;
     if (historicalOutput) { view.streamReplay = true; batch.historical.add(view); }
     else if (!historical) interactivePoll.output();
     const binary = atob(event.data);
@@ -1317,6 +1318,7 @@ async function applyArchiveEvent(event: Event, batch: ArchiveBatch, historical: 
     views.get(event.sessionId)?.chat?.applyEvent(event);
     await flushArchive(batch);
     const view=views.get(event.sessionId);
+    if (view) view.purgedSeen = true;
     if (view && view.session.transport!=='app-server') batch.writes.push(new Promise<void>(resolve=>view.term.write('\r\n[Historial eliminado explícitamente; este tramo ya no está disponible.]\r\n',resolve)));
   } else if (event.kind === 'resize' || event.kind === 'state') {
     // Geometry/state is an ordering barrier for preceding output.
@@ -1485,6 +1487,7 @@ async function consumeNativeNow(view: View, generation: string, frames: Terminal
       },
       frame: async frame => {
         if (frame.kind === 'output') {
+          view.outputSeen = true;
           const bytes = Uint8Array.from(atob(frame.data), c => c.charCodeAt(0));
           await new Promise<void>(resolve => view.term.write(bytes, resolve));
           if (!historical) interactivePoll.output();
@@ -1521,6 +1524,8 @@ async function pollNativeView(view: View, version: number, stale = () => false):
     if (page.archivedOnly === true) {
       if (page.sessionId !== view.session.id) throw new Error('Invalid archived terminal session');
       view.archivedOnly = true; view.liveReady = true;
+      // Its ring is gone in this generation: what it printed is only in the archive, which nothing else reads for it.
+      if (lazyHistory && archives.get(view.session.id)?.state === 'idle') void loadSessionHistory(view.session.id);
       if (source === runnerAttention) runnerAttention.live(view.session.id, page, false, 0);
       ensure(view.session);
       if (runner) runner.sessions = runner.sessions.map(s => s.id === view.session.id ? view.session : s);
@@ -2539,6 +2544,26 @@ function leaveHistory() {
   if (view) focusView(view); else if (!$<HTMLButtonElement>('#welcome-create').disabled) $('#welcome-create').focus(); else $('#open-command-palette').focus();
 }
 function historyView() { return stageView === 'history' && historyId ? views.get(historyId) : undefined; }
+/** The saved output of this view has been read completely (not loading, not failed). */
+function historyReadFinished(view: View) {
+  if (!connected || connecting || replaying || view.rebuilding || view.catchup) return false;
+  const archive = archives.get(view.session.id);
+  if (lazyHistory && archive && (needsArchive(view.session) || view.archivedOnly)) return archive.state === 'done';
+  // A ring of this runner: its first terminal_live page has been painted.
+  if (runner?.terminalStreamVersion === 1 && !needsArchive(view.session) && !view.archivedOnly) return !!view.liveReady;
+  return true;
+}
+/**
+ * Historial of a session with no saved output at all, once its read ends: say why instead of a blank
+ * terminal. A purge already writes its own line; Codex structured has its own empty text.
+ */
+function historyEmptyNote(view: View) {
+  const s = view.session;
+  if (s.transport === 'app-server' || isLive(s) || view.outputSeen || view.purgedSeen || !historyReadFinished(view)) return '';
+  return ['quota', 'session_quota'].includes(streamMetadata(s)?.history.reason ?? '')
+    ? 'No se guardó salida de esta sesión porque el historial local estaba lleno. La sesión siguió funcionando; esa salida no se puede recuperar aquí.'
+    : 'Esta sesión no tiene salida guardada.';
+}
 /** Mounts the read session in the view and paints its header and actions (called by refresh). */
 function syncHistoryView(newSessionBlocked: boolean) {
   const host = $('#history-terminal');
@@ -2566,6 +2591,8 @@ function syncHistoryView(newSessionBlocked: boolean) {
   const trimmed = historyTrimmed(view) && s.transport !== 'app-server';
   $('#history-trimmed').hidden = !trimmed;
   if (trimmed) text('#history-trimmed', `Se muestran las últimas ${view.term.buffer.active.length.toLocaleString('es')} líneas guardadas en pantalla. La salida anterior sigue en el historial del runner, pero no entra en Buscar ni en Copiar salida.`);
+  const empty = historyEmptyNote(view);
+  $('#history-empty').hidden = !empty; if (empty) text('#history-empty', empty);
   if (view.host.parentElement !== host) { host.append(view.host); syncTerminalViewport(view.term); }
   const badge = $('#history-provider'); const provider = providerBadge(s.kind);
   if (badge.dataset.provider !== provider.provider) { badge.dataset.provider = provider.provider; badge.textContent = provider.letter; }

@@ -694,4 +694,6 @@ html[data-theme="dark"] .brand-dark { display: block; }
 .history-menu summary .icon { width: 16px; height: 16px; }
 .history-trimmed { margin: 8px 24px 0; color: var(--muted); font-size: 12px; }
 .history-trimmed[hidden] { display: none; }
-@media (max-width: 760px) { .history-trimmed { margin-inline: 16px; } }
+.history-empty { margin: 16px 24px 0; color: var(--muted); font-size: 13px; max-width: 64ch; }
+.history-empty[hidden] { display: none; }
+@media (max-width: 760px) { .history-trimmed, .history-empty { margin-inline: 16px; } }

@@ -17,7 +17,8 @@ const server = await createServer({ configFile: false, logLevel: 'error', server
 await server.listen();
 const url = server.resolvedUrls!.local[0];
 
-type Options = { lazy: boolean; bulk: number; holdLegacy?: boolean };
+/** `extra` (1.4.1): closed sessions without saved output (one over the local limit) and one whose ring this runner already dropped. */
+type Options = { lazy: boolean; bulk: number; holdLegacy?: boolean; extra?: boolean };
 
 async function install(page: Page, options: Options) {
   await page.addInitScript(options => {
@@ -36,6 +37,10 @@ async function install(page: Page, options: Options) {
     push('old-frames', 'provider', frames('g0', [{ index: 1, kind: 'resize', data: { rows: 24, cols: 80 } }, ...[1, 2, 3, 4].map(i => ({ index: i + 1, kind: 'output', data: b64(`OLDF-${i}\r\n`) }))]));
     for (let i = 1; i <= 5; i++) push('legacy-live', 'output', b64(`LEG-${i}\r\n`));
     for (let i = 0; i < options.bulk; i++) push('bulk', 'output', b64(`BULK-${i}\r\n`));
+    if (options.extra) {
+      push('empty', 'state', JSON.stringify({ id: 'empty', status: 'exited' }));
+      push('evicted', 'provider', frames(generation, [{ index: 1, kind: 'resize', data: { rows: 24, cols: 80 } }, ...[1, 2, 3].map(i => ({ index: i + 1, kind: 'output', data: b64(`EVICTED-${i}\r\n`) }))]));
+    }
     const ring: Record<string, { first: number; frames: any[]; durable: number }> = {
       prior: { first: 10, durable: 9, frames: [1, 2, 3].map(i => ({ index: 9 + i, kind: 'output', data: b64(`NOW-${i}\r\n`) })) },
       live: { first: 1, durable: 0, frames: [{ index: 1, kind: 'resize', data: { rows: 24, cols: 80 } }, { index: 2, kind: 'output', data: b64('LIVE-A\r\n') }] },
@@ -49,6 +54,12 @@ async function install(page: Page, options: Options) {
       { ...base, id: 'old-output', title: 'Formato antiguo', status: 'exited' },
       { ...base, id: 'old-frames', title: 'Marcos guardados', status: 'exited', detail: { terminalStream: { generation: 'g0', history: { state: 'complete', durableFrame: 5, lastFrame: 5 } } } },
       { ...base, id: 'bulk', title: 'Grande', status: 'exited' },
+      ...(options.extra ? [
+        { ...base, id: 'empty', title: 'Sin salida', status: 'exited' },
+        { ...base, id: 'full', title: 'Historial lleno', status: 'exited', terminalStream: { generation: 'g0', history: { state: 'limited', reason: 'session_quota', durableFrame: 0, lastFrame: 0 } } },
+        // Ended in this runner generation; its in-memory ring is gone, so terminal_live answers archivedOnly.
+        { ...base, id: 'evicted', title: 'Expulsada', status: 'exited', terminalStream: { generation, history: { state: 'complete', durableFrame: 4, lastFrame: 4 } } },
+      ] : []),
     ];
     const status = () => structuredClone({ pid: 5, generation, terminalStreamVersion: 1, normalTerminalVersion: 1, ...(options.lazy ? { sessionEventsVersion: 1 } : {}), sessions: sessions(), lastSeq: events.length });
     const calls: any[] = []; const inputs: any[] = [];
@@ -58,7 +69,7 @@ async function install(page: Page, options: Options) {
       return { events: slice, lastSeq: slice.length ? slice.at(-1).seq : after, hasMore: rest.length > slice.length };
     };
     let legacyGate: ((fail: boolean) => void) | null = null;
-    w.archiveFixture = { calls, inputs, events, get firstLive() { return firstLive; }, holdBulk: false, release() { release?.(); release = null; },
+    w.archiveFixture = { calls, inputs, events, get firstLive() { return firstLive; }, holdBulk: false, holdEmpty: false, failEmpty: false, release() { release?.(); release = null; },
       get legacyWaiting() { return !!legacyGate; }, failLegacy() { legacyGate?.(true); legacyGate = null; },
       out(id: string, text: string) { push(id, 'output', b64(text)); },
       purge(id: string) {
@@ -85,9 +96,12 @@ async function install(page: Page, options: Options) {
       if (a.op === 'session_events') {
         if (!sessions().some(s => s.id === args.id)) return { ok: false, error: 'Unknown session' };
         if (args.id === 'bulk' && w.archiveFixture.holdBulk && args.after > 0) await new Promise<void>(resolve => { release = resolve; });
+        if (args.id === 'empty' && w.archiveFixture.holdEmpty) await new Promise<void>(resolve => { release = resolve; });
+        if (args.id === 'empty' && w.archiveFixture.failEmpty) return { ok: false, error: 'Fallo sintético de lectura' };
         if (args.id === 'legacy-live' && options.holdLegacy && await new Promise<boolean>(resolve => { legacyGate = resolve; })) return { ok: false, error: 'Fallo sintético de lectura' };
         return { ok: true, result: page(events.filter(e => e.sessionId === args.id), args.after, Math.min(args.limit, 256)) };
       }
+      if (a.op === 'terminal_live' && args.id === 'evicted') return { ok: true, result: { archivedOnly: true, sessionId: 'evicted', generation } };
       if (a.op === 'terminal_live') {
         const r = ring[args.id]; const session = sessions().find(s => s.id === args.id);
         const list = r.frames.filter(f => f.index > args.after).slice(0, args.limit);
@@ -218,6 +232,51 @@ try {
         assert.deepEqual(await page.evaluate(() => ((window as any).archiveFixture.inputs as any[]).filter(i => i.id !== 'prior')), [], 'nothing reaches the session without its history');
       });
 
+      const note = (page: Page) => page.evaluate(() => { const n = document.querySelector('#history-empty') as HTMLElement; return n.hidden ? null : n.textContent; });
+
+      await t.test('Historial without saved output says so once the read ends; never while it reads, after a failed read or with output (1.4.1)', async () => {
+        const page = await open({ lazy: true, bulk: 30, extra: true });
+        await page.evaluate(() => { (window as any).archiveFixture.holdEmpty = true; });
+        await openHistory(page, 'empty');
+        await page.waitForFunction(() => (window as any).archiveFixture.calls.some((c: any) => c.op === 'session_events' && c.args.id === 'empty'));
+        await page.waitForTimeout(300);
+        assert.equal(await note(page), null, 'no note while the read is in flight');
+        await page.evaluate(() => (window as any).archiveFixture.release());
+        await page.waitForFunction(() => !(document.querySelector('#history-empty') as HTMLElement).hidden);
+        assert.equal(await note(page), 'Esta sesión no tiene salida guardada.');
+        assert.equal(await page.locator('#history-empty').evaluate(n => !!n.closest('#history-view') && !n.closest('.xterm')), true, 'outside xterm, inside the Historial view');
+        await page.locator('#history-back').click();
+        await openHistory(page, 'old-output');
+        await page.waitForFunction(() => document.querySelector('#history-terminal .xterm-rows')?.textContent?.includes('OLD-9'));
+        assert.equal(await note(page), null, 'a session with output has no note');
+      });
+
+      await t.test('Historial without saved output over the local limit says why (session_quota)', async () => {
+        const page = await open({ lazy: true, bulk: 30, extra: true });
+        await openHistory(page, 'full');
+        await page.waitForFunction(() => !(document.querySelector('#history-empty') as HTMLElement).hidden);
+        assert.equal(await note(page), 'No se guardó salida de esta sesión porque el historial local estaba lleno. La sesión siguió funcionando; esa salida no se puede recuperar aquí.');
+      });
+
+      await t.test('a failed history read shows its error, not the empty note', async () => {
+        const page = await open({ lazy: true, bulk: 30, extra: true });
+        await page.evaluate(() => { (window as any).archiveFixture.failEmpty = true; });
+        await openHistory(page, 'empty');
+        await page.waitForFunction(() => document.querySelector('#notice-text')?.textContent?.startsWith('No se pudo recuperar el historial de «Sin salida»'));
+        await page.waitForTimeout(300);
+        assert.equal(await note(page), null);
+      });
+
+      await t.test('a session that ended in this runner and whose ring was dropped reads its output from the archive (archivedOnly)', async () => {
+        const page = await open({ lazy: true, bulk: 30, extra: true });
+        await openHistory(page, 'evicted');
+        await page.waitForFunction(() => document.querySelector('#history-terminal .xterm-rows')?.textContent?.includes('EVICTED-3'), undefined, { timeout: 10000 });
+        const text = await historyText(page);
+        for (let i = 1; i <= 3; i++) assert.equal(count(text, `EVICTED-${i}`), 1, text);
+        assert.equal(await note(page), null);
+        assert.ok((await calls(page)).some(c => c.op === 'session_events' && c.args.id === 'evicted'));
+      });
+
       await t.test('after a purge the window reconnects, still follows live output first and reads the purged session again', async () => {
         const page = await open({ lazy: true, bulk: 3000 });
         await openHistory(page, 'bulk');
@@ -233,6 +292,7 @@ try {
         await page.locator('#history-purge').click();
         await page.waitForFunction(() => document.querySelector('#history-terminal .xterm-rows')?.textContent?.includes('Historial eliminado'), undefined, { timeout: 20000 });
         assert.doesNotMatch(await historyText(page), /BULK-2999/);
+        assert.equal(await page.locator('#history-empty').isHidden(), true, 'a purge keeps its own line; no second note');
         const after = (await calls(page)).slice(before);
         assert.ok(after.some(c => c.op === 'purge_history'));
         const live = after.findIndex(c => c.op === 'terminal_live');
