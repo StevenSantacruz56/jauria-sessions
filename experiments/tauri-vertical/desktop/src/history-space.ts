@@ -107,8 +107,9 @@ export class HistorySpaceAlerts {
 export function staleHistoryAlert(text: string | null | undefined, retention?: HistoryRetention | null): boolean {
   const fill = historyFill(retention);
   if (!text || !fill) return false;
-  if (text === historyFullNotice) return !fill.full;
-  return text.startsWith('El historial local está al ') && !fill.full && fill.percent !== null && fill.percent < 80;
+  // Also when it follows «Se liberó…» in the same notice.
+  if (text.endsWith(historyFullNotice)) return !fill.full;
+  return text.includes('El historial local está al ') && !fill.full && fill.percent !== null && fill.percent < 80;
 }
 
 /** «Se liberó la salida guardada de N sesiones terminadas» (1 → «de 1 sesión terminada»). */

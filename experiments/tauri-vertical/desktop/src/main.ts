@@ -671,7 +671,8 @@ function syncHistorySpace() {
     // The runner's automatic purge (1.4.1): said once per pass; the free-space list recounts.
     const freed = autoPurgeNotices.sample(runner?.generation, retained);
     if (freed) freeSpace?.invalidate();
-    if (alert) notice(historyAlertText(alert, retained), alert === 'full' ? 'error' : 'warning', [{ label: 'Liberar espacio…', run: () => openFreeSpace() }]);
+    // Still over a threshold after the purge: one notice says both, so neither is lost.
+    if (alert) notice(freed ? `${freed} ${historyAlertText(alert, retained)}` : historyAlertText(alert, retained), alert === 'full' ? 'error' : 'warning', [{ label: 'Liberar espacio…', run: () => openFreeSpace() }]);
     else if (freed) notice(freed);
     else if (!$('#notice').hidden && staleHistoryAlert($('#notice-text').textContent, retained)) dismissNotice();
   }
