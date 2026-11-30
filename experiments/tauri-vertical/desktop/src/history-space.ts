@@ -112,6 +112,13 @@ export function staleHistoryAlert(text: string | null | undefined, retention?: H
   return text.includes('El historial local está al ') && !fill.full && fill.percent !== null && fill.percent < 80;
 }
 
+/** The «Se liberó…» part of a notice that combined it with a threshold, or null. */
+export function freedPart(text: string | null | undefined): string | null {
+  if (!text?.startsWith('Se liberó la salida guardada de ')) return null;
+  const end = text.indexOf(' El historial local está ');
+  return end > 0 ? text.slice(0, end) : null;
+}
+
 /** «Se liberó la salida guardada de N sesiones terminadas» (1 → «de 1 sesión terminada»). */
 export function autoPurgeText(sessions: number): string {
   return sessions === 1

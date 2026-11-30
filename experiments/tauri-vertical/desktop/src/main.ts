@@ -13,7 +13,7 @@ import './codex-conversation.css';
 import { validateSequence } from './events';
 import { TerminalStreamCursor, purgedMarkerText, isLocalHistoryLimit, deferTerminalGap, terminalFramesPayload, terminalGapNotice, terminalGapLabel, historyLabel, historyReasonLabel, type TerminalStream, type TerminalFrame, type TerminalGap, type TerminalHistory } from './terminal-stream';
 import { mountTelemetry } from './telemetry';
-import { AutoPurgeNotices, HistorySpaceAlerts, historyAlertText, historyFill, historyFillLine, historyMeaning, staleHistoryAlert, type HistoryRetention } from './history-space';
+import { AutoPurgeNotices, HistorySpaceAlerts, historyAlertText, historyFill, historyFillLine, historyMeaning, staleHistoryAlert, freedPart, type HistoryRetention } from './history-space';
 import { mountFreeSpace } from './free-space';
 import { readArchivedFrames } from './view-rebuild';
 import './telemetry.css';
@@ -674,7 +674,11 @@ function syncHistorySpace() {
     // Still over a threshold after the purge: one notice says both, so neither is lost.
     if (alert) notice(freed ? `${freed} ${historyAlertText(alert, retained)}` : historyAlertText(alert, retained), alert === 'full' ? 'error' : 'warning', [{ label: 'Liberar espacio…', run: () => openFreeSpace() }]);
     else if (freed) notice(freed);
-    else if (!$('#notice').hidden && staleHistoryAlert($('#notice-text').textContent, retained)) dismissNotice();
+    else if (!$('#notice').hidden && staleHistoryAlert($('#notice-text').textContent, retained)) {
+      // A stale threshold goes; a «Se liberó…» it carried stays, on its own.
+      const kept = freedPart($('#notice-text').textContent);
+      if (kept) notice(kept); else dismissNotice();
+    }
   }
   freeSpace?.refresh();
 }
