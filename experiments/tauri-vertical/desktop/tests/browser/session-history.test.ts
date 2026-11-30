@@ -18,7 +18,7 @@ await server.listen();
 const url = server.resolvedUrls!.local[0];
 
 /** `extra` (1.4.1): closed sessions without saved output (one over the local limit) and one whose ring this runner already dropped. */
-type Options = { lazy: boolean; bulk: number; holdLegacy?: boolean; extra?: boolean };
+type Options = { lazy: boolean; bulk: number; holdLegacy?: boolean; extra?: boolean; codex?: boolean; fails?: Record<string, number> };
 
 async function install(page: Page, options: Options) {
   await page.addInitScript(options => {
@@ -60,6 +60,8 @@ async function install(page: Page, options: Options) {
         // Ended in this runner generation; its in-memory ring is gone, so terminal_live answers archivedOnly.
         { ...base, id: 'evicted', title: 'Expulsada', status: 'exited', terminalStream: { generation, history: { state: 'complete', durableFrame: 4, lastFrame: 4 } } },
       ] : []),
+      // A live structured Codex conversation: its history comes only from the archive.
+      ...(options.codex ? [{ ...base, id: 'chat', title: 'Conversación', kind: 'codex', transport: 'app-server', status: 'running', codex: { generation: 1, status: 'idle', nativeThreadId: 'synthetic' } }] : []),
     ];
     const status = () => structuredClone({ pid: 5, generation, terminalStreamVersion: 1, normalTerminalVersion: 1, ...(options.lazy ? { sessionEventsVersion: 1 } : {}), sessions: sessions(), lastSeq: events.length });
     const calls: any[] = []; const inputs: any[] = [];
@@ -69,8 +71,10 @@ async function install(page: Page, options: Options) {
       return { events: slice, lastSeq: slice.length ? slice.at(-1).seq : after, hasMore: rest.length > slice.length };
     };
     let legacyGate: ((fail: boolean) => void) | null = null;
-    w.archiveFixture = { calls, inputs, events, get firstLive() { return firstLive; }, holdBulk: false, holdEmpty: false, failEmpty: false, release() { release?.(); release = null; },
-      get legacyWaiting() { return !!legacyGate; }, failLegacy() { legacyGate?.(true); legacyGate = null; },
+    w.archiveFixture = { calls, inputs, events, get firstLive() { return firstLive; }, holdBulk: false, holdEmpty: false, failEmpty: false, legacyFails: false,
+      /** session_events of these ids fail like a bridge timeout: `fails[id]` times (Infinity: always). */
+      fails: { ...(options.fails ?? {}) } as Record<string, number>, release() { release?.(); release = null; },
+      get legacyWaiting() { return !!legacyGate; }, failLegacy() { w.archiveFixture.legacyFails = true; legacyGate?.(true); legacyGate = null; },
       out(id: string, text: string) { push(id, 'output', b64(text)); },
       purge(id: string) {
         const own = events.filter(e => e.sessionId === id && e.kind !== 'state'); if (!own.length) return;
@@ -98,7 +102,8 @@ async function install(page: Page, options: Options) {
         if (args.id === 'bulk' && w.archiveFixture.holdBulk && args.after > 0) await new Promise<void>(resolve => { release = resolve; });
         if (args.id === 'empty' && w.archiveFixture.holdEmpty) await new Promise<void>(resolve => { release = resolve; });
         if (args.id === 'empty' && w.archiveFixture.failEmpty) return { ok: false, error: 'Fallo sintético de lectura' };
-        if (args.id === 'legacy-live' && options.holdLegacy && await new Promise<boolean>(resolve => { legacyGate = resolve; })) return { ok: false, error: 'Fallo sintético de lectura' };
+        if (args.id === 'legacy-live' && options.holdLegacy && (w.archiveFixture.legacyFails || await new Promise<boolean>(resolve => { legacyGate = resolve; }))) return { ok: false, error: 'Fallo sintético de lectura' };
+        if ((w.archiveFixture.fails[args.id] ?? 0) > 0) { w.archiveFixture.fails[args.id]--; throw new Error('Runner no respondió a tiempo'); }
         return { ok: true, result: page(events.filter(e => e.sessionId === args.id), args.after, Math.min(args.limit, 256)) };
       }
       if (a.op === 'terminal_live' && args.id === 'evicted') return { ok: true, result: { archivedOnly: true, sessionId: 'evicted', generation } };
@@ -112,6 +117,8 @@ async function install(page: Page, options: Options) {
       }
       if (a.op === 'resize') return { ok: true, result: { rows: args.rows, cols: args.cols } };
       if (a.op === 'input') { inputs.push(args); return { ok: true, result: {} }; }
+      if (a.op === 'codex_state') return { ok: true, result: { sessionId: args.id, generation: 1, status: 'idle', nativeThreadId: 'synthetic', acceptingTurns: true, connectionStatus: 'running', hasNativeTurns: true, turns: [], pendingRequestCount: 0, requests: [] } };
+      if (a.op === 'codex_turn') { inputs.push({ id: args.id, turn: args.prompt }); return { ok: true, result: { sessionId: args.id, turnId: args.turnId, attemptId: args.attemptId, generation: 1, shouldSend: false, delivery: 'queued_once' } }; }
       return { ok: false, error: `Unexpected synthetic RPC ${a.op}` };
     }, transformCallback() { return 1; }, unregisterCallback() {} };
   }, options);
@@ -265,6 +272,39 @@ try {
         await page.waitForFunction(() => document.querySelector('#notice-text')?.textContent?.startsWith('No se pudo recuperar el historial de «Sin salida»'));
         await page.waitForTimeout(300);
         assert.equal(await note(page), null);
+      });
+
+      await t.test('a history read that times out is retried from its cursor: painted once, no lasting error (1.4.1)', async () => {
+        const page = await open({ lazy: true, bulk: 30, fails: { 'old-output': 1 } });
+        await openHistory(page, 'old-output');
+        await page.waitForFunction(() => document.querySelector('#history-terminal .xterm-rows')?.textContent?.includes('OLD-9'), undefined, { timeout: 10000 });
+        const text = await historyText(page);
+        for (let i = 1; i <= 9; i++) assert.equal(count(text, `OLD-${i}`), 1, text);
+        const reads = (await calls(page)).filter(c => c.op === 'session_events' && c.args.id === 'old-output');
+        assert.deepEqual(reads.map(c => c.args.after), [0, 0], 'one failure, one retry from the same cursor');
+        assert.doesNotMatch(await page.locator('#notice-text').textContent() ?? '', /No se pudo recuperar el historial/);
+      });
+
+      await t.test('a Codex conversation whose first history read times out takes messages once the retry succeeds (1.4.1)', async () => {
+        const page = await open({ lazy: true, bulk: 30, codex: true, fails: { chat: 1 } });
+        await page.waitForFunction(() => (window as any).archiveFixture.calls.filter((c: any) => c.op === 'session_events' && c.args.id === 'chat').length >= 2, undefined, { timeout: 10000 });
+        await page.locator('button[data-filter="open"]').click();
+        await page.locator('#session-list .session-item[data-session-id="chat"]').click();
+        const field = page.locator('.pane:nth-child(1) .codex-host textarea');
+        await field.waitFor(); await field.fill('Hola');
+        await page.locator('.pane:nth-child(1) .codex-host button', { hasText: 'Enviar' }).click();
+        await page.waitForFunction(() => ((window as any).archiveFixture.inputs as any[]).some(i => i.id === 'chat' && i.turn === 'Hola'), undefined, { timeout: 10000 });
+        assert.doesNotMatch(await page.locator('#notice-text').textContent() ?? '', /No se pudo recuperar el historial|recuperando historial/);
+      });
+
+      await t.test('a read that keeps failing gives up after its retries with one error, and no loop (1.4.1)', async () => {
+        const page = await open({ lazy: true, bulk: 30, codex: true, fails: { chat: 1e9 } });
+        await page.waitForFunction(() => document.querySelector('#notice-text')?.textContent?.startsWith('No se pudo recuperar el historial de «Conversación»'), undefined, { timeout: 15000 });
+        const reads = () => page.evaluate(() => (window as any).archiveFixture.calls.filter((c: any) => c.op === 'session_events' && c.args.id === 'chat').length);
+        assert.equal(await reads(), 4, 'one read and three retries');
+        await page.waitForTimeout(4000);
+        assert.equal(await reads(), 4, 'nothing more on its own');
+        assert.equal(await page.locator('#connection-state').textContent(), 'Conectado');
       });
 
       await t.test('a session that ended in this runner and whose ring was dropped reads its output from the archive (archivedOnly)', async () => {
