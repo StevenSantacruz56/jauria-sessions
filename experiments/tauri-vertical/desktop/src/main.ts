@@ -1367,6 +1367,13 @@ async function applyArchiveEvent(event: Event, batch: ArchiveBatch, historical: 
  * One read at a time per session; resolves once the archive is caught up. Rows stored meanwhile
  * are read again here, never applied out of order. Writes nothing to the session.
  */
+/**
+ * Waits before each retry of a failed `session_events` request: three retries,
+ * 0,5 s, 1,5 s and 3 s. A busy store (automatic retention purging a large
+ * interleaved session holds it about 3,6 s) makes the bridge give up after 3 s;
+ * the next attempt finds it free. An invalid answer is never retried.
+ */
+const archiveRetryDelays = [500, 1500, 3000];
 function loadSessionHistory(id: string): Promise<void> {
   const archive = archives.get(id);
   if (!lazyHistory || !archive || archive.state === 'done') return Promise.resolve();
@@ -1376,12 +1383,25 @@ function loadSessionHistory(id: string): Promise<void> {
   const progress = `Recuperando el historial de «${title}»…`;
   let shown = false;
   archive.state = 'loading';
+  const failure = `No se pudo recuperar el historial de «${title}»: `;
+  const stale = () => version !== loopVersion || disposed || !views.has(id);
+  /** One page; a failed request (a busy store answers late) is retried after each delay, from the same cursor. */
+  const readPage = async (): Promise<ArchivePage | null> => {
+    for (let attempt = 0; ; attempt++) {
+      try { return await request<ArchivePage>('session_events', { id, after: archive.seq, limit: 128 }); }
+      catch (e) {
+        if (attempt >= archiveRetryDelays.length) throw e;
+        await new Promise(resolve => setTimeout(resolve, archiveRetryDelays[attempt]));
+        if (stale()) return null;
+      }
+    }
+  };
   const run = async () => {
     try {
       for (;;) {
         archive.missed = false;
-        const page = await request<ArchivePage>('session_events', { id, after: archive.seq, limit: 128 });
-        if (version !== loopVersion || disposed || !views.has(id)) return;
+        const page = await readPage();
+        if (!page || stale()) return;
         if (!Array.isArray(page?.events) || typeof page.hasMore !== 'boolean') throw new Error('Respuesta de historial inválida.');
         if (page.hasMore && !shown) { shown = true; notice(progress, 'progress'); }
         // Serialized with terminal_live for the same view: one response at a time enters its parser.
@@ -1406,12 +1426,15 @@ function loadSessionHistory(id: string): Promise<void> {
         if (version !== loopVersion) return;
         if (!page.hasMore && !archive.missed) { archive.state = 'done'; break; }
       }
+      // A later read that succeeds takes back the error an earlier one left.
+      if ($('#notice-text').textContent?.startsWith(failure)) { archiveUnavailable = false; dismissNotice(); }
       refresh();
     } catch (e) {
       if (version !== loopVersion) return;
       archive.state = 'idle';
-      // Only this session: the others keep their own reads and their input.
-      archiveUnavailable = true; notice(`No se pudo recuperar el historial de «${title}»: ${message(e)}`, true); refresh();
+      // Only this session: the others keep their own reads and their input. Reached
+      // once the retries are spent or the answer is invalid (never retried).
+      archiveUnavailable = true; notice(`${failure}${message(e)}`, true); refresh();
     } finally {
       archive.promise = undefined;
       if (shown && $('#notice').dataset.kind === 'progress' && $('#notice-text').textContent === progress) dismissNotice();
