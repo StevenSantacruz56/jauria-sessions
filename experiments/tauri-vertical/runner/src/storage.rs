@@ -411,9 +411,9 @@ impl Store {
 
     /// Automatic retention (1.4.1): the same output-only purge as `purge_history`
     /// for ONE session, marked `automatic_history_purge`. Revalidated inside the
-    /// transaction: a session that is no longer final, or keeps no more than
-    /// `AUTO_PURGE_ROW_COST` `output`/`provider` rows, is skipped without writing
-    /// anything (`Ok(None)`). `observed` is this generation's cached native row;
+    /// transaction: a session that is no longer final, or keeps fewer saved rows
+    /// than `auto_purge_min_rows` asks for at that moment, is skipped without
+    /// writing anything (`Ok(None)`). `observed` is this generation's cached native row;
     /// its checkpoint commits with the purge or not at all. Never compacts
     /// lifecycle history and never touches live or uncertain sessions. The
     /// result's `netFreedEventRows`/`netFreedOutputEncodedBytes` are the real
@@ -423,16 +423,41 @@ impl Store {
     }
 
     /// Automatic purge candidates, oldest first: sessions whose persisted status is
-    /// final and that keep more than `AUTO_PURGE_ROW_COST` `output`/`provider` rows
-    /// (so purging them frees rows net), ordered by the first `seq` of the session
-    /// (when it started), with the id as tiebreak. The last `seq` or state is not a
-    /// stable end date: renames, checkpoints and purges move it.
+    /// final and that keep at least `auto_purge_min_rows` `output`/`provider` rows,
+    /// ordered by the first `seq` of the session (when it started), with the id as
+    /// tiebreak. The last `seq` or state is not a stable end date: renames,
+    /// checkpoints and purges move it. Empty below the low watermark.
     pub fn auto_purge_candidates(&self) -> Result<Vec<String>> {
+        let Some(min)=Self::auto_purge_min_rows_of(&self.0)? else { return Ok(Vec::new()) };
         let mut stmt=self.0.prepare(&format!("SELECT id FROM sessions s
             WHERE status IN ('exited','stopped','failed','interrupted','released')
-              AND ({})>?1
+              AND ({})>=?1
             ORDER BY (SELECT MIN(seq) FROM events WHERE session_id=s.id), id", SAVED_ROWS_SQL.replace("?1","s.id")))?;
-        Ok(stmt.query_map([AUTO_PURGE_ROW_COST],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<_>>()?)
+        Ok(stmt.query_map([min],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Saved `output`/`provider` rows of one session (index range counts).
+    pub fn saved_output_rows(&self, id: &str) -> Result<i64> {
+        Ok(self.0.query_row("SELECT (SELECT COUNT(*) FROM events WHERE session_id=?1 AND kind='output')+(SELECT COUNT(*) FROM events WHERE session_id=?1 AND kind='provider')",[id],|r|r.get(0))?)
+    }
+
+    /// How many saved rows a victim needs now, from the dimension that presses:
+    /// - rows at or above 60 %: more than `AUTO_PURGE_ROW_COST`, so each purge
+    ///   lowers rows net (a session of 1 or 2 rows could only add rows);
+    /// - only bytes at or above 60 %: any saved row frees bytes, provided rows stay
+    ///   below 60 % even after the worst-case `AUTO_PURGE_ROW_COST` added rows.
+    ///   Bytes-driven purges can therefore raise rows to the low watermark at
+    ///   most, never to the 80 % that triggers a pass, and from there on only
+    ///   sessions that free rows net qualify;
+    /// - both below 60 %: none (`None`), the pass is done.
+    fn auto_purge_min_rows_of(db: &Connection) -> Result<Option<i64>> {
+        let (rows,row_limit,bytes,byte_limit,_)=Self::usage_of(db)?;
+        let (row_limit,byte_limit)=(row_limit.max(1),byte_limit.max(1));
+        let rows_hot=rows*5>=row_limit*3;
+        let bytes_hot=bytes*5>=byte_limit*3;
+        Ok(if !rows_hot && !bytes_hot { None }
+            else if rows_hot || (rows+AUTO_PURGE_ROW_COST)*5>=row_limit*3 { Some(AUTO_PURGE_ROW_COST+1) }
+            else { Some(1) })
     }
 
     /// Retained output rows and encoded bytes against their effective quotas
@@ -482,8 +507,10 @@ impl Store {
             }
             // Revalidate under the write lock: the candidate list was read earlier.
             let status: Option<String>=tx.query_row("SELECT (SELECT status FROM sessions WHERE id=?)",[id],|r|r.get(0))?;
+            // Same rule as the candidate list, on the counters as they are now.
             let saved: i64=tx.query_row(SAVED_ROWS_SQL,[id],|r|r.get(0))?;
-            if !status.as_deref().is_some_and(final_status) || saved<=AUTO_PURGE_ROW_COST { return Ok(None); }
+            let min=Self::auto_purge_min_rows_of(&tx)?;
+            if !status.as_deref().is_some_and(final_status) || min.is_none_or(|min|saved<min) { return Ok(None); }
         }
         // Validate the whole request before changing anything, including unknown IDs.
         for id in ids {
@@ -504,13 +531,18 @@ impl Store {
                     AND (NOT ?2 OR seq!=COALESCE((SELECT MAX(seq) FROM events WHERE session_id=?1 AND kind='state'),-1)))
                 GROUP BY run ORDER BY MIN(seq)")?.query_map(params![id,full_history], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            // The widest marker this session can get, validated once instead of per run.
+            validate_event(id,"purged",&format!("{{\"firstSeq\":{},\"lastSeq\":{},\"reason\":\"{}\"}}",i64::MIN,i64::MIN,mode.marker_reason()))?;
             for (first,last,bytes,count) in runs {
-                let marker=json!({"firstSeq":first,"lastSeq":last,
-                    "reason":mode.marker_reason()}).to_string();
-                validate_event(id,"purged",&marker)?;
-                tx.execute("DELETE FROM events WHERE seq>=? AND seq<? AND session_id=? AND kind!='purged'",params![first,last,id])?;
-                tx.execute("UPDATE events SET kind='purged',data=? WHERE seq=? AND session_id=? AND kind!='purged'",
-                    params![marker,last,id])?;
+                // Same bytes as json!({firstSeq,lastSeq,reason}) (sorted keys), without
+                // building a Value per run; its size is bounded and checked below.
+                let marker=format!("{{\"firstSeq\":{first},\"lastSeq\":{last},\"reason\":\"{}\"}}",mode.marker_reason());
+                // `+session_id` keeps SQLite on the seq (rowid) range: with the
+                // session_states index it scanned all of the session's rows for
+                // every run, quadratic for interleaved output.
+                if first<last { tx.prepare_cached("DELETE FROM events WHERE seq>=? AND seq<? AND +session_id=? AND kind!='purged'")?.execute(params![first,last,id])?; }
+                tx.prepare_cached("UPDATE events SET kind='purged',data=? WHERE seq=? AND +session_id=? AND kind!='purged'")?
+                    .execute(params![marker,last,id])?;
                 removed_bytes += bytes;
                 removed_rows += count-1;
                 retained_rows_freed += count;
@@ -860,6 +892,29 @@ mod tests {
             assert!(!events.is_empty());
         }
         Ok((out, pages))
+    }
+
+    #[test]
+    fn purge_ranges_seek_the_seq_range_not_the_session_index() -> Result<()> {
+        // With `session_id=?` SQLite chose the session_states index and walked all of
+        // the session's rows for every range: quadratic for interleaved output
+        // (188,000 interleaved rows took minutes; now about 3 s in release).
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(&dir.path().join("db"))?;
+        for id in ["a", "b"] { db.insert(&json!({"id":id,"title":id,"kind":"fixture","status":"running","rows":24,"cols":80}))?; }
+        for _ in 0..2000 { db.output("a", "QQ==")?; db.output("b", "QQ==")?; }
+        db.0.execute_batch("ANALYZE")?;
+        for sql in ["DELETE FROM events WHERE seq>=? AND seq<? AND +session_id=? AND kind!='purged'",
+            "UPDATE events SET kind='purged',data=? WHERE seq=? AND +session_id=? AND kind!='purged'"] {
+            let plan: Vec<String> = db.0.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                .query_map(params![1, 2, "a"], |r| r.get(3))?.collect::<rusqlite::Result<_>>()?;
+            assert!(plan.iter().any(|s| s.contains("INTEGER PRIMARY KEY")), "{sql}: {plan:?}");
+            assert!(!plan.iter().any(|s| s.contains("session_states")), "{sql}: {plan:?}");
+        }
+        db.state("a", "exited", json!({}))?;
+        let purged = db.purge_history(&["a".to_owned()])?;
+        assert_eq!(purged["purgedRanges"], 2000);
+        Ok(())
     }
 
     #[test]

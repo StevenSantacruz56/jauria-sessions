@@ -16,10 +16,16 @@ const REST: Duration = Duration::from_secs(2);
 /// Time the pass at opening may spend before it starts another victim. The
 /// window gives the runner 4 s from launch to its first `status`
 /// (desktop/src-tauri/src/main.rs, connect_runner); a victim already started
-/// cannot be interrupted, so the budget leaves room for one more of the
-/// largest possible size (the whole row quota, measured in
-/// tests/history_auto_purge_rpc.rs). The rest goes to the worker at once.
+/// cannot be interrupted. The rest goes to the worker at once.
 pub(super) const OPEN_BUDGET: Duration = Duration::from_millis(1500);
+/// Largest victim (saved rows) the opening purges in line; bigger ones go to
+/// the worker right after the socket is served. Measured worst case, output
+/// interleaved row by row with another session (one purged range per row):
+/// 40,000 rows take 0.25 s in release and 0.54 s in debug, while 188,000 take
+/// 2.9 s and 4.9 s, too close to or over the window's 4 s
+/// (tests/history_auto_purge_rpc.rs, measure_opening_with_interleaved_victims).
+/// 40,000 is also the native per-session archive cap.
+pub(super) const OPEN_INLINE_MAX_ROWS: i64 = 40_000;
 
 #[derive(Debug, Default)]
 pub(super) struct Pass {
@@ -29,7 +35,7 @@ pub(super) struct Pass {
     pub bytes: i64,
     /// Still at or above the low watermark with no candidate left to try now.
     pub exhausted: bool,
-    /// Stopped by the opening budget with candidates left.
+    /// Opening only: candidates left for the worker (time budget or size).
     pub deferred: bool,
 }
 
@@ -61,6 +67,9 @@ impl Runner {
             if self.db.lock().unwrap().below_low_watermark()? { return Ok(pass); }
             if self.retention.failed(&id) { continue; }
             if deadline.is_some_and(|d| Instant::now() >= d) { pass.deferred = true; return Ok(pass); }
+            // Opening: a victim too large to purge in time is the worker's, and so is
+            // everything after it (the order stays oldest first).
+            if deadline.is_some() && self.db.lock().unwrap().saved_output_rows(&id)? > OPEN_INLINE_MAX_ROWS { pass.deferred = true; return Ok(pass); }
             #[cfg(test)]
             if let Some(hook) = &*self.test_hooks.before_victim_gate.lock().unwrap() { hook(); }
             let _guard = self.mutations.lock().unwrap();
@@ -89,7 +98,7 @@ impl Runner {
                 Ok((None, _)) => self.terminal_streams.cancel_purge(&id),
                 Err(error) => {
                     // Rolled back with its checkpoint. Not retried until a session
-                    // ends or the setting is turned on again (Wake::finished).
+                    // ends, the setting is turned on again or the backup check.
                     self.terminal_streams.cancel_purge(&id);
                     self.retention.mark_failed(&id);
                     eprintln!("Borrado automático del historial: no se pudo liberar una sesión: {error:#}");
@@ -131,8 +140,9 @@ impl Runner {
             loop {
                 let woken = wake.wait(crate::auto_purge::BACKUP_CHECK);
                 if woken.stop { return; }
-                // Without candidates, wait until some session ends (or the setting changes).
-                if woken.finished { exhausted = false; } else if exhausted { continue; }
+                // Without candidates, wait until some session ends, the setting changes
+                // or the backup check (which also retries failed sessions).
+                if woken.finished || woken.backup { exhausted = false; } else if exhausted { continue; }
                 let Some(runner) = weak.upgrade() else { return };
                 match runner.auto_purge_pass() {
                     Ok(pass) => { wake.record(pass.sessions, pass.rows, pass.bytes); exhausted = pass.exhausted; }

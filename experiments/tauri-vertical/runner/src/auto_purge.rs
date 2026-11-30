@@ -17,9 +17,10 @@ struct Flags { pressure: bool, finished: bool, stop: bool }
 #[derive(Default)]
 struct Summary { revision: u64, sessions: u64, rows: i64, bytes: i64 }
 
-/// What woke the worker. A timeout is reported as `pressure` (backup check).
+/// What woke the worker. A timeout is the backup check: it counts as `pressure`
+/// and sets `backup`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Woken { pub pressure: bool, pub finished: bool, pub stop: bool }
+pub struct Woken { pub pressure: bool, pub finished: bool, pub stop: bool, pub backup: bool }
 
 #[derive(Default)]
 pub struct Wake { flags: Mutex<Flags>, cv: Condvar, summary: Mutex<Summary>, failed: Mutex<HashSet<String>> }
@@ -34,7 +35,9 @@ impl Wake {
         self.failed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.set(|f| f.finished = true);
     }
-    /// A purge of this session failed (and rolled back): skip it until `finished`.
+    /// A purge of this session failed (and rolled back): skip it until `finished`
+    /// or the next backup check, so a persistent failure costs at most one
+    /// attempt per BACKUP_CHECK and a transient one recovers on its own.
     pub fn mark_failed(&self, id: &str) { self.failed.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned()); }
     pub fn failed(&self, id: &str) -> bool { self.failed.lock().unwrap_or_else(|e| e.into_inner()).contains(id) }
     pub fn stop(&self) { self.set(|f| f.stop = true); }
@@ -44,15 +47,20 @@ impl Wake {
         self.cv.notify_all();
     }
 
-    /// Waits for a signal (or `timeout`, reported as pressure) and clears it.
+    /// Waits for a signal (or `timeout`: the backup check, reported as pressure,
+    /// which also forgets failed sessions) and clears it.
     pub fn wait(&self, timeout: Duration) -> Woken {
         let mut flags = self.flags.lock().unwrap_or_else(|e| e.into_inner());
+        let mut backup = false;
         if !(flags.pressure || flags.finished || flags.stop) {
             let (next, result) = self.cv.wait_timeout(flags, timeout).unwrap_or_else(|e| e.into_inner());
             flags = next;
-            if result.timed_out() { flags.pressure = true; }
+            if result.timed_out() {
+                flags.pressure = true; backup = true;
+                self.failed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
         }
-        let woken = Woken { pressure: flags.pressure, finished: flags.finished, stop: flags.stop };
+        let woken = Woken { pressure: flags.pressure, finished: flags.finished, stop: flags.stop, backup };
         flags.pressure = false; flags.finished = false;
         woken
     }
@@ -90,11 +98,27 @@ mod tests {
     fn signals_are_consumed_once_and_timeout_is_a_backup_check() {
         let wake = Wake::default();
         wake.finished();
-        assert_eq!(wake.wait(Duration::from_secs(5)), Woken { pressure: false, finished: true, stop: false });
-        assert_eq!(wake.wait(Duration::from_millis(1)), Woken { pressure: true, finished: false, stop: false });
+        assert_eq!(wake.wait(Duration::from_secs(5)), Woken { pressure: false, finished: true, stop: false, backup: false });
+        assert_eq!(wake.wait(Duration::from_millis(1)), Woken { pressure: true, finished: false, stop: false, backup: true });
         wake.stop();
         assert!(wake.wait(Duration::from_secs(5)).stop);
         assert!(wake.wait(Duration::from_millis(1)).stop, "stop is sticky");
+    }
+
+    #[test]
+    fn failed_sessions_are_forgotten_at_the_backup_check_not_on_pressure() {
+        let wake = Wake::default();
+        wake.mark_failed("s");
+        wake.pressure();
+        let woken = wake.wait(Duration::from_secs(5));
+        assert!(woken.pressure && !woken.backup);
+        assert!(wake.failed("s"), "a pressure signal does not retry it");
+        let woken = wake.wait(Duration::from_millis(1));
+        assert!(woken.backup && woken.pressure);
+        assert!(!wake.failed("s"), "the backup check (every BACKUP_CHECK) tries it again");
+        wake.mark_failed("s");
+        wake.finished();
+        assert!(!wake.failed("s"));
     }
 
     #[test]
