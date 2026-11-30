@@ -1,8 +1,9 @@
 /**
  * «Liberar espacio…» (1.4.1): the ended sessions ordered by what deleting their
  * saved output frees, one «Borrar salida…» per row. Each deletion goes through
- * the existing `purge_history` flow and its native confirmation; nothing is
- * deleted in bulk or on its own, and live or unconfirmed sessions never appear.
+ * the existing `purge_history` flow and its native confirmation; this dialog
+ * deletes nothing in bulk, and live or unconfirmed sessions never appear. The
+ * runner's own automatic retention (1.4.1, a Configuración switch) is separate.
  *
  * A runner that announces `historyUsageVersion` reports per-session usage in one
  * read (`history_usage`). An older one does not, so the dialog counts it from the
@@ -49,7 +50,7 @@ export function mountFreeSpace(options: Options) {
   const heading = element('header', 'dialog-heading'); const copy = element('div');
   const fill = element('p', 'free-space-fill'); fill.id = 'free-space-fill';
   copy.append(title, fill); heading.append(copy);
-  const help = element('p', 'free-space-help', `${historyMeaning} Borrar la salida de una sesión terminada conserva su estado, su carpeta y sus archivos; macOS pide confirmación para cada una. Las sesiones abiertas y las que están sin confirmar no aparecen.`);
+  const help = element('p', 'free-space-help', `${historyMeaning} Borrar la salida de una sesión terminada conserva su estado, su carpeta y sus archivos; aquí macOS pide confirmación para cada una. Si en Configuración está activado «Borrar automáticamente la salida guardada de sesiones terminadas», Jauría también la borra sin preguntar, empezando por las más antiguas, cuando el historial llega al 80 %. Las sesiones abiertas y las que están sin confirmar no aparecen ni se borran.`);
   const status = element('p', 'free-space-status'); status.id = 'free-space-status'; status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
   const list = element('ul', 'free-space-list'); list.id = 'free-space-list'; list.setAttribute('aria-labelledby', title.id);
   const footer = element('footer', 'dialog-footer');
@@ -157,6 +158,8 @@ export function mountFreeSpace(options: Options) {
     },
     /** Status changed (retention, sessions, connection): repaint and count new events. */
     refresh() { if (!isOpen()) return; render(); if (!scanning) void scan(); },
+    /** The runner deleted saved output on its own: count again (purges may not move lastSeq). */
+    invalidate() { countedGeneration = null; scanTarget = 0; listKey = ''; if (isOpen() && !scanning) void scan(); },
     close() { if (isOpen()) dialog.close(); },
     dispose() { if (disposed) return; disposed = true; if (dialog.open) dialog.close(); dialog.remove(); },
   };

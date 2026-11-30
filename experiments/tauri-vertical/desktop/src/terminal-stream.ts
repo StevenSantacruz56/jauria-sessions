@@ -103,6 +103,19 @@ export function historyLabel(history?: TerminalHistory): string {
   return { recording: '', limited: 'Historial local parcial', error: 'Error al guardar historial', complete: 'Historial completo', incomplete: 'Historial incompleto', unknown_tail: 'Historial sin confirmar' }[history.state];
 }
 
+/**
+ * What the terminal prints where a `purged` marker sits. Its JSON data carries
+ * the reason: the runner's automatic retention (1.4.1) or an explicit purge
+ * (also any older or unreadable marker).
+ */
+export function purgedMarkerText(data: string): string {
+  let reason: unknown;
+  try { reason = (JSON.parse(data) as { reason?: unknown })?.reason; } catch { reason = undefined; }
+  return reason === 'automatic_history_purge'
+    ? '\r\n[Salida eliminada automáticamente para liberar espacio en el historial local; este tramo ya no está disponible.]\r\n'
+    : '\r\n[Historial eliminado explícitamente; este tramo ya no está disponible.]\r\n';
+}
+
 export function historyReasonLabel(reason?: string): string {
   switch (reason) {
     case 'quota':
@@ -110,6 +123,7 @@ export function historyReasonLabel(reason?: string): string {
     case 'io': return 'Almacenamiento no disponible';
     case 'queue_overflow': return 'El guardado no siguió el ritmo de la salida';
     case 'explicit_purge': return 'Historial eliminado';
+    case 'automatic_purge': return 'Salida eliminada automáticamente para liberar espacio';
     case 'reader_error': return 'Salida incompleta';
     case 'shutdown': return 'Guardado final sin confirmar';
     case 'metadata_limit': return 'Información de cierre incompleta';

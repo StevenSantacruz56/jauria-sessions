@@ -95,6 +95,8 @@ fn bridge_fields(op: &str) -> Option<&'static [&'static str]> {
         "set_settings" => &["maxConcurrentSessions","pulsoAutoAccess"],
         // «Avisos de Claude Code y Codex» (runner providerSignals).
         "set_provider_signals" => &["enabled"],
+        // «Borrar automáticamente la salida guardada…» (runner historyAutoPurgeVersion 1).
+        "set_history_auto_purge" => &["enabled"],
         "rename_session" => &["id","title"],
         "native_binding" => &["id"],
         "resume_native" => &["id","sourceId","rows","cols"],
@@ -131,6 +133,9 @@ fn validate(op: &str, args: &Value) -> Result<()> {
     }
     if op == "set_provider_signals" && !obj.get("enabled").is_some_and(Value::is_boolean) {
         return Err("Los avisos de Claude Code y Codex deben ser verdadero o falso".into());
+    }
+    if op == "set_history_auto_purge" && !obj.get("enabled").is_some_and(Value::is_boolean) {
+        return Err("El borrado automático de la salida guardada debe ser verdadero o falso".into());
     }
     if op == "rename_session" {
         let title = args["title"].as_str().ok_or("Falta título de sesión")?;
@@ -614,6 +619,13 @@ mod tests {
         for enabled in [true, false] { assert!(validate("set_provider_signals", &json!({"enabled":enabled})).is_ok()); }
         for bad in [json!({}), json!({"enabled":1}), json!({"enabled":"true"}), json!({"enabled":null}), json!({"enabled":true,"path":"/tmp"})] {
             assert!(validate("set_provider_signals", &bad).is_err(), "{bad}");
+        }
+    }
+    #[test]
+    fn history_auto_purge_takes_exactly_one_boolean() {
+        for enabled in [true, false] { assert!(validate("set_history_auto_purge", &json!({"enabled":enabled})).is_ok()); }
+        for bad in [json!({}), json!({"enabled":0}), json!({"enabled":"false"}), json!({"enabled":null}), json!({"enabled":true,"id":"s"})] {
+            assert!(validate("set_history_auto_purge", &bad).is_err(), "{bad}");
         }
     }
     #[test]
