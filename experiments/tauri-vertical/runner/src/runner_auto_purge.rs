@@ -343,9 +343,21 @@ mod tests {
         assert_eq!((pass.sessions, saved(&r, "victim"), saved(&r, "young")), (1, LIVE_MAX_RANGES + 5, 0), "the young one goes, the costly one waits");
         // Once no session is live, it is purged at the next pass a session end triggers.
         r.terminal_streams.finish("live", "exited", json!({"exitCode":0}));
-        r.retention.finished();
-        pressure(&r)?;
-        assert_eq!(r.auto_purge_pass()?.sessions, 1);
+        // Its final checkpoint is written asynchronously: wait for it, so whether «live»
+        // is skipped (still draining) or purged does not depend on timing.
+        let until = Instant::now() + Duration::from_secs(5);
+        while r.db.lock().unwrap().session("live")?.unwrap()["status"] != "exited" || r.terminal_streams.ensure_purgeable("live").is_err() {
+            assert!(Instant::now() < until, "final checkpoint not persisted");
+            thread::sleep(Duration::from_millis(20));
+        }
+        r.terminal_streams.cancel_purge("live");
+        // Oldest first: the ended «live» session may go before it; the victim no longer waits.
+        for _ in 0..2 {
+            if saved(&r, "victim") == 0 { break; }
+            r.retention.finished();
+            pressure(&r)?;
+            assert!(r.auto_purge_pass()?.sessions >= 1);
+        }
         assert_eq!(saved(&r, "victim"), 0);
         Ok(())
     }
