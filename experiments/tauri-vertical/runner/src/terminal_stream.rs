@@ -23,7 +23,12 @@ const LATENCY: Duration = Duration::from_secs(1);
 /// Archived rows per session, beside the 32 MiB byte quota. The shared budget
 /// is 195,904 output rows; this keeps any one session to about a fifth of it
 /// (about 11 h of continuous small output at one row per second).
+/// Reaching either quota no longer stops the archive (1.4.1): like a terminal
+/// scrollback, the writer drops that session's oldest rows down to
+/// `rolling_target` (75 %: 30,000 rows / 24 MiB) and keeps archiving.
 pub const SESSION_ARCHIVE_ROWS: usize = 40_000;
+/// What a rolling trim leaves of a per-session quota: three quarters of it.
+fn rolling_target(limit: usize) -> usize { limit / 4 * 3 }
 const RETRY: Duration = Duration::from_secs(2);
 const RELEASE_REASON: &str = "explicit operator acknowledgement; no process was signaled; history retained";
 const DRAIN: Duration = Duration::from_millis(500);
@@ -89,6 +94,9 @@ struct Session {
     durable: u64,
     archived_bytes: usize,
     archived_rows: usize,
+    /// Last frame the rolling trim discarded from the archive (0: none). The
+    /// archive keeps frames after it; `history.retainedFromFrame` is this + 1.
+    trimmed: u64,
     missing: Option<u64>, // One conservative range [missing, last], never a range list.
     reason: Option<&'static str>,
     finished: bool,
@@ -189,7 +197,7 @@ impl TerminalStreams {
             ring: VecDeque::new(), ring_bytes: 0, pending: VecDeque::new(),
             pending_bytes: 0, pending_frames: 0, pending_raw: 0, since: None,
             barrier: false, last: 0, durable: 0, archived_bytes: 0, archived_rows: 0,
-            missing: None, reason: None, finished: false, complete: false,
+            trimmed: 0, missing: None, reason: None, finished: false, complete: false,
             marker_dirty: true, revision: 0, saved_revision: None,
             marker_inflight: false, purging: false, created });
         publish(&self.shared, &mut m, &id, "resize", json!({"rows":rows,"cols":cols}), 0, true);
@@ -352,6 +360,7 @@ impl TerminalStreams {
         let s = m.sessions.get_mut(id).unwrap();
         s.missing = Some(1);
         s.reason = Some(reason);
+        s.trimmed = 0;
         s.durable = 0;
         s.complete = false;
         s.revision += 1;
@@ -420,14 +429,22 @@ impl Drop for TerminalStreams {
     fn drop(&mut self) { self.shutdown(); }
 }
 
+/// `fromFrame` keeps its meaning: output is missing FROM that frame on. A
+/// rolling trim (`reason: session_rolling`) instead drops a PREFIX and keeps
+/// recording: a live session stays `recording`, and `retainedFromFrame` is the
+/// first frame the archive still holds. A finished trimmed session is never
+/// `complete` (frames 1..retainedFromFrame-1 are gone) but `incomplete` with
+/// that same reason. A real loss (quota, I/O, queue...) reports its own reason.
 fn history(s: &Session) -> Value {
     let state = if s.complete { "complete" }
         else if s.reason == Some("io") || s.reason == Some("invalid") { "error" }
         else if s.missing.is_some() { if s.finished { "incomplete" } else { "limited" } }
+        else if s.trimmed > 0 && s.finished { "incomplete" }
         else { "recording" };
     let mut value = json!({"state":state,"durableFrame":s.durable,"lastFrame":s.last});
-    if let Some(reason) = s.reason { value["reason"] = json!(reason); }
+    if let Some(reason) = s.reason.or((s.trimmed > 0).then_some("session_rolling")) { value["reason"] = json!(reason); }
     if let Some(first) = s.missing { value["fromFrame"] = json!(first); }
+    if s.trimmed > 0 { value["retainedFromFrame"] = json!(s.trimmed + 1); }
     value
 }
 fn stream(shared: &Shared, s: &Session) -> Value {
@@ -564,7 +581,7 @@ fn work(shared: &Shared, m: &mut Memory) -> Work {
             s.marker_dirty = false;
             s.marker_inflight = true;
             return Work::Marker(Marker { id, row: decorated(shared, s), revision: s.revision,
-                can_complete: s.finished && s.missing.is_none() && s.durable == s.last });
+                can_complete: s.finished && s.missing.is_none() && s.trimmed == 0 && s.durable == s.last });
         }
     }
     if m.stop.is_some() { Work::Stop } else { Work::Wait }
@@ -596,12 +613,50 @@ fn writer(weak: Weak<Shared>, mut store: Store) {
     }
 }
 
+fn over_quota(c: &Config, s: &Session, encoded: usize) -> bool {
+    s.archived_bytes + encoded > c.archive_bytes || s.archived_rows >= c.archive_rows
+}
+
 fn archive(shared: &Shared, store: &mut Store, batch: Batch) {
+    let c = &shared.config;
+    // Rolling trim: at either per-session quota, drop this session's oldest
+    // rows down to 75 % in one bounded transaction (at most a quarter of the
+    // quota), outside the memory mutex, then archive the batch as usual. Only
+    // a batch too large to fit even after a trim keeps the old `session_quota`.
+    let trim = {
+        let m = shared.lock();
+        let s = &m.sessions[&batch.id];
+        (over_quota(c, s, batch.encoded) && batch.encoded + rolling_target(c.archive_bytes) <= c.archive_bytes)
+            .then(|| (s.archived_rows.saturating_sub(rolling_target(c.archive_rows)),
+                s.archived_bytes.saturating_sub(rolling_target(c.archive_bytes))))
+    };
+    let mut trim_failed = false;
+    if let Some((free_rows, free_bytes)) = trim {
+        let mut freed = (0, 0, 0);
+        let result = retry_busy(shared, || { freed = store.trim_session_output(&batch.id, free_rows, free_bytes)?; Ok(()) });
+        trim_failed = result.is_err();
+        let mut m = shared.lock();
+        let s = m.sessions.get_mut(&batch.id).unwrap();
+        if result.is_ok() && freed.0 > 0 {
+            s.archived_rows = s.archived_rows.saturating_sub(freed.0);
+            s.archived_bytes = s.archived_bytes.saturating_sub(freed.1);
+            s.trimmed = s.trimmed.max(freed.2);
+            // No checkpoint per trim: a `state` row between two trims would keep
+            // their markers from folding. status/terminal_live report it now; the
+            // next lifecycle checkpoint (at the latest the final one) saves it.
+            s.revision += 1;
+        }
+    }
+    // A trim that could not run (the store stayed busy past the 2 s retry, e.g.
+    // during a long automatic purge) must not end the archive for good: the
+    // batch may overshoot by up to a quarter of the quota while the next batch
+    // retries the trim. Past that margin, the old `session_quota` stop applies.
     let local_limit = {
         let m = shared.lock();
         let s = &m.sessions[&batch.id];
-        s.archived_bytes + batch.encoded > shared.config.archive_bytes ||
-            s.archived_rows >= shared.config.archive_rows
+        over_quota(c, s, batch.encoded) && !(trim_failed &&
+            s.archived_bytes + batch.encoded <= c.archive_bytes + c.archive_bytes / 4 &&
+            s.archived_rows < c.archive_rows + c.archive_rows / 4)
     };
     let result = if local_limit { None } else { Some(retry_busy(shared, || store.provider_event(&batch.id, &batch.payload))) };
     // Automatic retention: one primary-key read after a committed batch, never
@@ -1454,55 +1509,173 @@ mod tests {
         store.0.query_row("SELECT count(*) FROM events WHERE kind='state' AND session_id=?", [id], |r| r.get::<_,i64>(0)).unwrap() as usize
     }
 
+    /// The desktop's `validateSequence` over the global `events` cursor: every
+    /// seq follows the previous one, or is a `purged` marker that bridges the hole.
+    fn global_sequence_is_bridged(store: &Store) {
+        let mut cursor = 0i64;
+        loop {
+            let page = store.events(cursor, 256).unwrap();
+            for e in page["events"].as_array().unwrap() {
+                let seq = e["seq"].as_i64().unwrap();
+                if seq != cursor + 1 || e["kind"] == "purged" {
+                    assert_eq!(e["kind"], "purged", "hole before {seq} after {cursor}");
+                    let range: Value = serde_json::from_str(e["data"].as_str().unwrap()).unwrap();
+                    assert!(range["firstSeq"].as_i64().unwrap() <= cursor + 1 && range["lastSeq"].as_i64() == Some(seq), "{range} after {cursor}");
+                }
+                cursor = seq;
+            }
+            if page["hasMore"] == false { break; }
+        }
+    }
+    /// Frames still archived for `id`, in order, and its rolling markers.
+    fn archived(store: &Store, id: &str) -> (Vec<u64>, Vec<Value>) {
+        let (mut frames, mut markers, mut after) = (Vec::new(), Vec::new(), 0);
+        loop {
+            let page = store.session_events(id, after, 256).unwrap();
+            for e in page["events"].as_array().unwrap() {
+                let data: Value = serde_json::from_str(e["data"].as_str().unwrap()).unwrap();
+                if e["kind"] == "purged" { assert!(frames.is_empty(), "a rolling marker after kept output"); markers.push(data); }
+                else if e["kind"] == "provider" { frames.extend(data["params"]["frames"].as_array().unwrap().iter().map(|f| f["index"].as_u64().unwrap())); }
+                after = e["seq"].as_i64().unwrap();
+            }
+            if page["hasMore"] == false { break; }
+        }
+        (frames, markers)
+    }
+
+    /// 1.4.1: the per-session quota rolls like a terminal scrollback instead of
+    /// stopping the archive (it used to leave `limited`/`session_quota` forever).
     #[test]
-    fn row_quota_limits_only_the_flooding_session_and_keeps_its_lifecycle() {
+    fn row_quota_rolls_only_the_flooding_session_and_keeps_its_lifecycle() {
         let t = manual(Config { archive_rows: 8, ..Config::default() });
         let mut store = db(&["a","b"]);
         t.register(row("a")).unwrap();
         t.register(row("b")).unwrap();
         drain(&t, &mut store);
         for n in 0..40 {
-            t.output("a", b"\r|");
+            t.output("a", format!("{n}|").as_bytes());
             if n % 20 == 0 { t.output("b", b"other session"); }
             drain(&t, &mut store);
+            assert!(provider_rows(&store, "a") <= 8, "never above the per-session quota");
         }
         let a = t.session("a").unwrap();
         assert_eq!(a["status"], "running");
-        assert_eq!(a["history"]["state"], "limited");
-        assert_eq!(a["history"]["reason"], "session_quota");
-        assert_eq!(a["history"]["fromFrame"], 9);
-        assert_eq!(a["history"]["durableFrame"], 8);
-        assert_eq!(provider_rows(&store, "a"), 8);
+        assert_eq!(a["history"]["state"], "recording", "{}", a["history"]);
+        assert_eq!(a["history"]["reason"], "session_rolling");
+        assert!(a["history"]["fromFrame"].is_null(), "nothing is missing after the retained start");
+        let last = a["history"]["lastFrame"].as_u64().unwrap();
+        assert_eq!(a["history"]["durableFrame"], last, "every new frame is still archived");
+        let (frames, markers) = archived(&store, "a");
+        assert_eq!(a["history"]["retainedFromFrame"], frames[0]);
+        assert_eq!(frames, (frames[0]..=last).collect::<Vec<_>>(), "a contiguous retained suffix");
+        assert!(frames[0] > 1 && provider_rows(&store, "a") >= 6, "trimmed down to 75 %: {}", provider_rows(&store, "a"));
+        assert!(!markers.is_empty() && markers.iter().all(|m| m["reason"] == crate::storage::ROLLING_MARKER_REASON), "{markers:?}");
+        // Folded: ~16 trims leave one marker per stretch between rows that stay
+        // (a's first checkpoints, b's two rows), not one per trim.
+        assert!(markers.len() <= 4, "{markers:?}");
+        assert!(markers.iter().any(|m| m["lastSeq"].as_i64().unwrap() - m["firstSeq"].as_i64().unwrap() >= 10), "{markers:?}");
+        global_sequence_is_bridged(&store);
         assert!(t.shared.lock().global_failure.is_none());
         assert_eq!(t.session("b").unwrap()["history"]["state"], "recording");
-        assert_eq!(t.session("b").unwrap()["history"]["durableFrame"], t.session("b").unwrap()["history"]["lastFrame"]);
+        assert!(t.session("b").unwrap()["history"]["reason"].is_null());
+        assert_eq!(provider_rows(&store, "b"), 3);
 
-        // The limited session still publishes live output and geometry.
-        let last = a["terminalStream"]["lastFrame"].as_u64().unwrap();
+        // Live output and geometry keep flowing and keep being archived.
         t.resize("a", 30, 100);
-        t.output("a", b"after the limit");
+        t.output("a", b"after the roll");
         let page = t.live("a", last, 64).unwrap();
         let kinds: Vec<_> = page["frames"].as_array().unwrap().iter().map(|f| f["kind"].clone()).collect();
         assert_eq!(kinds, [json!("resize"), json!("output")]);
-        assert_eq!(page["history"]["reason"], "session_quota");
+        assert_eq!(page["history"]["reason"], "session_rolling");
 
-        // Lifecycle checkpoints are not output rows and still reach the profile.
         let states_a = state_rows(&store, "a");
-        t.output("b", b"still archived after a hit its limit");
         t.finish("a", "exited", json!({"exitCode":0}));
         t.finish("b", "exited", json!({"exitCode":0}));
         drain(&t, &mut store);
-        assert_eq!(state_rows(&store, "a"), states_a + 1);
-        assert_eq!(provider_rows(&store, "a"), 8);
+        assert!(state_rows(&store, "a") > states_a);
         let saved = store.session("a").unwrap().unwrap();
         assert_eq!(saved["status"], "exited");
         assert_eq!(saved["rows"], 30);
         assert_eq!(saved["cols"], 100);
-        assert_eq!(saved["detail"]["terminalStream"]["history"]["reason"], "session_quota");
-        assert_eq!(t.session("a").unwrap()["history"]["state"], "incomplete");
+        let history = &saved["detail"]["terminalStream"]["history"];
+        assert_eq!(history["state"], "incomplete", "never complete from frame 1: {history}");
+        assert_eq!(history["reason"], "session_rolling");
+        let (frames, _) = archived(&store, "a");
+        assert_eq!(history["retainedFromFrame"], frames[0]);
+        assert_eq!(*frames.last().unwrap(), t.session("a").unwrap()["history"]["lastFrame"].as_u64().unwrap(), "the final state frame is archived too");
+        assert_eq!(history["durableFrame"], history["lastFrame"]);
         assert_eq!(t.session("b").unwrap()["history"]["state"], "complete");
         assert_eq!(store.session("b").unwrap().unwrap()["detail"]["terminalStream"]["history"]["state"], "complete");
+        global_sequence_is_bridged(&store);
+
+        // An explicit purge afterwards removes the rest: no retained start remains anywhere.
+        t.ensure_purgeable("a").unwrap();
+        store.purge_history(&["a".to_owned()]).unwrap();
+        t.purged("a");
+        drain(&t, &mut store);
+        for history in [&t.session("a").unwrap()["history"], &store.session("a").unwrap().unwrap()["detail"]["terminalStream"]["history"]] {
+            assert_eq!(history["reason"], "explicit_purge");
+            assert!(history["retainedFromFrame"].is_null(), "{history}");
+        }
+        global_sequence_is_bridged(&store);
         check_bounds(&t);
+    }
+
+    /// A trim that fails (here a non-busy error; a store busy past 2 s does the
+    /// same) lets the session overshoot by at most a quarter, retrying the trim
+    /// on the next batch; it never ends that session's archive on its own.
+    #[test]
+    fn failed_trim_overshoots_boundedly_and_the_next_batch_trims() {
+        let t = manual(Config { archive_rows: 8, ..Config::default() });
+        let mut store = db(&["a"]);
+        t.register(row("a")).unwrap();
+        let step = |t: &TerminalStreams, store: &mut Store, n: usize| { t.output("a", format!("{n}|").as_bytes()); drain(t, store); };
+        let mut n = 0;
+        while provider_rows(&store, "a") < 8 { step(&t, &mut store, n); n += 1; }
+        store.0.execute_batch("CREATE TRIGGER fail_trim BEFORE UPDATE OF kind ON events WHEN NEW.kind='purged' BEGIN SELECT RAISE(ABORT,'test failed trim'); END;").unwrap();
+        for _ in 0..2 { step(&t, &mut store, n); n += 1; }
+        assert_eq!(provider_rows(&store, "a"), 10, "two batches over the quota, within its quarter");
+        let a = t.session("a").unwrap();
+        assert_eq!(a["history"]["state"], "recording");
+        assert!(a["history"]["reason"].is_null(), "{}", a["history"]);
+        store.0.execute_batch("DROP TRIGGER fail_trim").unwrap();
+        step(&t, &mut store, n);
+        let a = t.session("a").unwrap();
+        assert_eq!(a["history"]["reason"], "session_rolling");
+        assert_eq!(a["history"]["durableFrame"], a["history"]["lastFrame"]);
+        assert_eq!(provider_rows(&store, "a"), 7, "trimmed to 6, then the batch");
+        global_sequence_is_bridged(&store);
+        // Still failing past the margin: the old stop, never an unbounded session.
+        store.0.execute_batch("CREATE TRIGGER fail_trim BEFORE UPDATE OF kind ON events WHEN NEW.kind='purged' BEGIN SELECT RAISE(ABORT,'test failed trim'); END;").unwrap();
+        for _ in 0..6 { n += 1; step(&t, &mut store, n); }
+        assert_eq!(provider_rows(&store, "a"), 10);
+        assert_eq!(t.session("a").unwrap()["history"]["reason"], "session_quota");
+    }
+
+    #[test]
+    fn byte_quota_rolls_and_an_oversized_batch_still_stops_at_session_quota() {
+        // Each row here is one batch of ~1.3 KB encoded; 8 KB holds about six.
+        let t = manual(Config { archive_bytes: 8 * 1024, ..Config::default() });
+        let mut store = db(&["a"]);
+        t.register(row("a")).unwrap();
+        for _ in 0..30 { t.output("a", &[7; 900]); drain(&t, &mut store); }
+        let encoded: i64 = store.0.query_row("SELECT SUM(length(CAST(data AS BLOB))) FROM events WHERE session_id='a' AND kind='provider'", [], |r| r.get(0)).unwrap();
+        assert!(encoded as usize <= 8 * 1024, "{encoded}");
+        let a = t.session("a").unwrap();
+        assert_eq!(a["history"]["state"], "recording");
+        assert_eq!(a["history"]["reason"], "session_rolling");
+        assert_eq!(a["history"]["durableFrame"], a["history"]["lastFrame"]);
+        let m = t.shared.lock();
+        assert_eq!(m.sessions["a"].archived_bytes as i64, encoded, "the writer's counters follow the database");
+        assert_eq!(m.sessions["a"].archived_rows, provider_rows(&store, "a"));
+        drop(m);
+        // A single batch bigger than a quarter of the quota cannot fit after a trim.
+        t.output("a", &[9; 40 * 1024]);
+        drain(&t, &mut store);
+        let a = t.session("a").unwrap();
+        assert_eq!(a["history"]["state"], "limited");
+        assert_eq!(a["history"]["reason"], "session_quota");
+        global_sequence_is_bridged(&store);
     }
 
     /// Drives the production batching on a simulated millisecond clock: the

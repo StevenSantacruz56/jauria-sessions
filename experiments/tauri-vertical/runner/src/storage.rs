@@ -115,6 +115,10 @@ pub const AUTO_PURGE_ROW_COST: i64 = 2;
 /// `output`/`provider` rows of session ?1, counted only up to COST+1 (index seeks).
 const SAVED_ROWS_SQL: &str = "SELECT COUNT(*) FROM (SELECT 1 FROM events WHERE session_id=?1 AND kind='output' UNION ALL SELECT 1 FROM events WHERE session_id=?1 AND kind='provider' LIMIT 3)";
 
+/// Reason of the `purged` markers left by the rolling per-session trim
+/// (`trim_session_output`); the checkpoint history says `session_rolling`.
+pub const ROLLING_MARKER_REASON: &str = "session_rolling_history_trim";
+
 /// Who removes saved output, recorded in the `purged` marker and the checkpoint.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purge { Explicit, Compact, Automatic }
@@ -498,6 +502,69 @@ impl Store {
         self.purge_history_inner(ids,Purge::Compact,None)?.context("Compaction result")
     }
 
+    /// Rolling per-session trim (1.4.1): drops the OLDEST `provider` rows of one
+    /// session, live or not, until at least `free_rows` rows AND `free_bytes`
+    /// encoded bytes are gone (or none is left), in ONE immediate transaction.
+    /// The removed rows become `purged` markers exactly as an output-only purge
+    /// leaves them (one per run of adjacent seqs, `purged-ranges-v1`), with the
+    /// reason `ROLLING_MARKER_REASON`. When the first run starts right after a
+    /// rolling marker of this session, that marker is folded into the new one,
+    /// so a session that is not interleaved keeps a single marker. Never touches
+    /// `state`/`resize` rows, other sessions or the latest checkpoint: the caller
+    /// (the archive writer) checkpoints its own history afterwards.
+    /// Returns the freed rows, freed encoded bytes and the last terminal frame
+    /// index of the removed rows (0 when it is not a terminal frames row).
+    pub fn trim_session_output(&mut self, id: &str, free_rows: usize, free_bytes: usize) -> Result<(usize, usize, u64)> {
+        let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut selected: Vec<(i64, i64)> = Vec::new();
+        let (mut rows, mut bytes) = (0usize, 0usize);
+        {
+            let mut stmt = tx.prepare_cached("SELECT seq,length(CAST(data AS BLOB)) FROM events WHERE session_id=? AND kind='provider' ORDER BY seq")?;
+            let mut query = stmt.query([id])?;
+            while rows < free_rows || bytes < free_bytes {
+                let Some(row) = query.next()? else { break };
+                let (seq, len): (i64, i64) = (row.get(0)?, row.get(1)?);
+                selected.push((seq, len));
+                rows += 1;
+                bytes += len as usize;
+            }
+        }
+        let Some(&(last_seq, _)) = selected.last() else { return Ok((0, 0, 0)) };
+        let last_data: String = tx.query_row("SELECT data FROM events WHERE seq=?", [last_seq], |r| r.get(0))?;
+        let through = serde_json::from_str::<Value>(&last_data).ok()
+            .and_then(|v| v["params"]["frames"].as_array().and_then(|f| f.last()).and_then(|f| f["index"].as_u64()))
+            .unwrap_or(0);
+        validate_event(id,"purged",&format!("{{\"firstSeq\":{},\"lastSeq\":{},\"reason\":\"{ROLLING_MARKER_REASON}\"}}",i64::MIN,i64::MIN))?;
+        let mut index = 0;
+        let mut first_run = true;
+        while index < selected.len() {
+            let mut end = index;
+            while end + 1 < selected.len() && selected[end + 1].0 == selected[end].0 + 1 { end += 1; }
+            let (mut first, last) = (selected[index].0, selected[end].0);
+            if first_run {
+                // Fold the previous rolling marker of this session when it ends right before.
+                let previous: Option<String> = tx.query_row("SELECT (SELECT data FROM events WHERE seq=? AND session_id=? AND kind='purged')", params![first - 1, id], |r| r.get(0))?;
+                if let Some(range) = previous.and_then(|d| serde_json::from_str::<Value>(&d).ok()) {
+                    if range["reason"] == ROLLING_MARKER_REASON && range["lastSeq"].as_i64() == Some(first - 1) {
+                        if let Some(older) = range["firstSeq"].as_i64().filter(|f| *f > 0 && *f < first) {
+                            tx.prepare_cached("DELETE FROM events WHERE seq=? AND +session_id=? AND kind='purged'")?.execute(params![first - 1, id])?;
+                            first = older;
+                        }
+                    }
+                }
+                first_run = false;
+            }
+            let marker = format!("{{\"firstSeq\":{first},\"lastSeq\":{last},\"reason\":\"{ROLLING_MARKER_REASON}\"}}");
+            if first < last { tx.prepare_cached("DELETE FROM events WHERE seq>=? AND seq<? AND +session_id=? AND kind!='purged'")?.execute(params![first,last,id])?; }
+            tx.prepare_cached("UPDATE events SET kind='purged',data=? WHERE seq=? AND +session_id=? AND kind!='purged'")?
+                .execute(params![marker,last,id])?;
+            index = end + 1;
+        }
+        tx.execute("UPDATE storage_meta SET output_rejected=0 WHERE singleton=1 AND output_encoded_bytes<max_output_encoded_bytes AND event_rows<max_event_rows-lifecycle_reserve_rows", [])?;
+        tx.commit()?;
+        Ok((rows, bytes, through))
+    }
+
     fn purge_history_inner(&mut self, ids: &[String], mode: Purge, observed: Option<&Value>) -> Result<Option<Value>> {
         let full_history=mode==Purge::Compact;
         let before_metadata=Self::metadata_usage(&self.0)?.1;
@@ -568,6 +635,8 @@ impl Store {
                     stream["history"]["reason"]=json!(mode.history_reason());
                     stream["history"]["fromFrame"]=json!(1);
                     stream["history"]["durableFrame"]=json!(0);
+                    // Nothing is retained any more: a rolling trim's start no longer applies.
+                    if let Some(history)=stream["history"].as_object_mut() { history.remove("retainedFromFrame"); }
                     state["detail"]["history"]=state["detail"]["terminalStream"]["history"].clone();
                     let data=state.to_string();validate_event(id,"state",&data)?;
                     tx.execute("INSERT INTO events(session_id,kind,data) VALUES(?,'state',?)",params![id,data])?;
@@ -921,6 +990,56 @@ mod tests {
         db.state("a", "exited", json!({}))?;
         let purged = db.purge_history(&["a".to_owned()])?;
         assert_eq!(purged["purgedRanges"], 2000);
+        Ok(())
+    }
+
+    /// Rolling trim (1.4.1) on the worst shape: a live session's output
+    /// interleaved row by row with another one (one `purged` range per row),
+    /// 40,000 rows of each. The trim runs on the archive writer, which gives a
+    /// busy write 2 s, so it must stay far below that. A session that is not
+    /// interleaved keeps ONE marker across trims.
+    #[test]
+    fn rolling_trim_of_40000_interleaved_rows_is_bounded_and_bridged() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(&dir.path().join("db"))?;
+        for id in ["a", "b", "c"] { db.insert(&json!({"id":id,"title":id,"kind":"fixture","status":"running","rows":24,"cols":80}))?; }
+        let row = |n: u64| json!({"method":"jauria/terminalFrames","params":{"generation":"g","frames":[{"index":n,"kind":"output","data":"QUJDREVGR0g="}]}});
+        {
+            let tx = db.0.transaction()?;
+            for n in 1..=40_000u64 {
+                for id in ["a", "b"] { tx.execute("INSERT INTO events(session_id,kind,data) VALUES(?,'provider',?)", params![id, row(n).to_string()])?; }
+            }
+            tx.commit()?;
+        }
+        let (rows_before, _, bytes_before, _, _) = db.usage()?;
+        let started = std::time::Instant::now();
+        let (rows, bytes, through) = db.trim_session_output("a", 10_000, 0)?;
+        let elapsed = started.elapsed();
+        eprintln!("rolling trim of 10,000 of 40,000 interleaved rows: {elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+        assert_eq!((rows, through), (10_000, 10_000));
+        let (rows_after, _, bytes_after, _, _) = db.usage()?;
+        assert_eq!((rows_before - rows_after, bytes_before - bytes_after), (10_000, bytes as i64), "the counted budget drops by what the trim reports");
+        assert_eq!(db.saved_output_rows("a")?, 30_000);
+        assert_eq!(db.saved_output_rows("b")?, 40_000, "never another session's rows");
+        let markers: i64 = db.0.query_row("SELECT COUNT(*) FROM events WHERE session_id='a' AND kind='purged' AND json_extract(data,'$.reason')=?", [ROLLING_MARKER_REASON], |r| r.get(0))?;
+        assert_eq!(markers, 10_000, "interleaved: one range per row, as an output-only purge");
+        let first: String = db.0.query_row("SELECT data FROM events WHERE session_id='a' AND kind='provider' ORDER BY seq LIMIT 1", [], |r| r.get(0))?;
+        assert_eq!(serde_json::from_str::<Value>(&first)?["params"]["frames"][0]["index"], 10_001);
+        // The byte target alone also bounds the trim.
+        let (rows, bytes, _) = db.trim_session_output("a", 0, 1)?;
+        assert_eq!(rows, 1); assert!(bytes > 0);
+        // Not interleaved: successive trims fold into the same marker.
+        for n in 1..=100u64 { db.provider_event("c", &row(n))?; }
+        db.trim_session_output("c", 10, 0)?;
+        db.trim_session_output("c", 10, 0)?;
+        let ranges: Vec<String> = db.0.prepare("SELECT data FROM events WHERE session_id='c' AND kind='purged'")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        assert_eq!(ranges.len(), 1, "{ranges:?}");
+        let range: Value = serde_json::from_str(&ranges[0])?;
+        assert_eq!(range["lastSeq"].as_i64().unwrap() - range["firstSeq"].as_i64().unwrap(), 19);
+        assert_eq!(db.saved_output_rows("c")?, 80);
+        // Nothing to trim is a no-op.
+        assert_eq!(db.trim_session_output("missing", 5, 5)?, (0, 0, 0));
         Ok(())
     }
 
