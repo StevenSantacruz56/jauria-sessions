@@ -156,8 +156,13 @@ test('rebuild of a session trimmed by the runner keeps only the retained frames 
   assert.deepEqual(into.frames.map((f: { index: number }) => f.index), [50, 51]);
   assert.equal(into.rolled, true);
   assert.equal(into.purged, false, 'a rolling trim is not a purge or a hole');
-  collectArchivedFrames(into, { seq: 7, sessionId: 'a', kind: 'purged', data: '{"firstSeq":7,"lastSeq":7,"reason":"explicit_history_purge"}' }, 'a', 'g');
+  assert.equal(into.marker, rolling, 'the rebuilt view opens with the rolling line');
+  // An explicit purge after the trim: the LAST marker's reason opens the view (Codex review).
+  const explicit = '{"firstSeq":7,"lastSeq":7,"reason":"explicit_history_purge"}';
+  collectArchivedFrames(into, { seq: 7, sessionId: 'a', kind: 'purged', data: explicit }, 'a', 'g');
   assert.equal(into.purged, true);
+  assert.equal(into.rolled, false);
+  assert.equal(into.marker, explicit);
 });
 
 test('rebuild collects one generation in order, ignores other sessions and flags purged ranges', () => {

@@ -11,7 +11,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { mountCodexConversation } from './codex-conversation';
 import './codex-conversation.css';
 import { validateSequence } from './events';
-import { TerminalStreamCursor, purgedMarkerText, isLocalHistoryLimit, isQuietHistory, isRollingMarker, rollingMarkerText, deferTerminalGap, terminalFramesPayload, terminalGapNotice, terminalGapLabel, historyLabel, historyReasonLabel, type TerminalStream, type TerminalFrame, type TerminalGap, type TerminalHistory } from './terminal-stream';
+import { TerminalStreamCursor, purgedMarkerText, isLocalHistoryLimit, isQuietHistory, isRollingMarker, deferTerminalGap, terminalFramesPayload, terminalGapNotice, terminalGapLabel, historyLabel, historyReasonLabel, type TerminalStream, type TerminalFrame, type TerminalGap, type TerminalHistory } from './terminal-stream';
 import { mountTelemetry } from './telemetry';
 import { AutoPurgeNotices, HistorySpaceAlerts, historyAlertText, historyFill, historyFillLine, historyMeaning, staleHistoryAlert, freedPart, type HistoryRetention } from './history-space';
 import { mountFreeSpace } from './free-space';
@@ -51,7 +51,7 @@ import { category, categoryLabel, continuation, interruptionDetail, isClosed, is
 type Session = { agent?: unknown; programState?:ProgramState|null; programFinishedUnseen?:boolean; terminalStream?: TerminalStream; detail?: {terminalStream?: TerminalStream; [key:string]:unknown}; transport?:string; codex?:{generation:number;status:string;nativeThreadId:string|null}; id: string; title: string; kind: string; cwd: string | null; workspace?: string | null; status: string; pid?: number; rows: number; cols: number };
 type RunnerStatus = { agentAttentionVersion?: number; agentAttention?: object; settings?: AppSettings; settingsVersion?: number; pulsoVersion?:number; pulsoBoardVersion?:number; pulsoAvailable?:boolean; pulsoRevision?: number; pulsoRevisionVersion?: number; pulsoSummaryVersion?: number; pulsoBoardCardsVersion?: number; nativeResumeVersion?:number; sessionRenameVersion?: number; terminalStreamVersion?: number; sessionEventsVersion?: number; historyUsageVersion?: number; historyAutoPurgeVersion?: number; nativePermissionsVersion?: number; runnerVersion?: string; claudeNativeConfigVersion?: number; normalTerminalVersion?: number; pid: number; generation: string; statusVersion?:number; sessions: Session[]; lastSeq: number; retention?: HistoryRetention };
 type Event = { seq: number; sessionId: string; kind: string; data: string };
-type View = { outputSeen?: boolean; purgedSeen?: boolean; /** A rolling-trim marker arrived before this view had a cursor. */ trimPending?: boolean; /** Last purge marker printed with no output since. */ purgedText?: string; rebuilding?: boolean; gapDismissed?: number; catchup?: boolean; catchupThrough?: number; archivedOnly?: boolean; stream?: TerminalStreamCursor; streamReplay?: boolean; liveReplayThrough?: number; liveReady?: boolean; session: Session; term: Terminal; fit: FitAddon; host: HTMLDivElement; sentSize: string; lastAttemptSize: string; resizeBusy: boolean; resizeAgain: boolean; input: OrderedInput; disposal: () => void; chat?:ReturnType<typeof mountCodexConversation> };
+type View = { outputSeen?: boolean; purgedSeen?: boolean; /** A rolling-trim marker arrived before this view had a cursor: the retained start it expects (0: unknown). */ trimPending?: number; /** Last purge marker printed with no output since. */ purgedText?: string; rebuilding?: boolean; gapDismissed?: number; catchup?: boolean; catchupThrough?: number; archivedOnly?: boolean; stream?: TerminalStreamCursor; streamReplay?: boolean; liveReplayThrough?: number; liveReady?: boolean; session: Session; term: Terminal; fit: FitAddon; host: HTMLDivElement; sentSize: string; lastAttemptSize: string; resizeBusy: boolean; resizeAgain: boolean; input: OrderedInput; disposal: () => void; chat?:ReturnType<typeof mountCodexConversation> };
 type Pane = { root: HTMLElement; host: HTMLElement; trigger: HTMLButtonElement; picker: SessionPicker; id: string | null };
 
 // Resolve the supplied mono font before xterm measures its cell geometry.
@@ -1331,7 +1331,10 @@ async function applyArchiveEvent(event: Event, batch: ArchiveBatch, historical: 
     const view=views.get(event.sessionId);
     if (view) view.purgedSeen = true;
     // The runner's rolling trim (1.4.1) kept the newer frames: the jump to them is said by this line, not a hole.
-    if (view && isRollingMarker(event.data)) { if (view.stream) view.stream.expectTrim(); else view.trimPending = true; }
+    if (view && isRollingMarker(event.data)) {
+      const retained = streamMetadata(view.session)?.history?.retainedFromFrame ?? 0;
+      if (view.stream) view.stream.expectTrim(retained); else view.trimPending = retained;
+    }
     // A purge leaves one marker per run of adjacent rows, so a session interleaved with others gets
     // hundreds of them in a row: print a reason once until output (or a reset) comes between.
     const text = purgedMarkerText(event.data);
@@ -1492,11 +1495,14 @@ async function rebuildView(view: View) {
     await nativeConsuming.get(id);
     if (stale()) return;
     view.term.reset(); view.purgedText = undefined;
-    view.stream = new TerminalStreamCursor(generation); view.trimPending = false;
-    // Rolling trim: one line at the top, then the retained frames from where they start.
-    if (archive.rolled) {
-      await new Promise<void>(resolve => view.term.write(rollingMarkerText.replace(/^\r\n/, ''), resolve));
-      view.purgedText = rollingMarkerText; view.stream.expectTrim();
+    view.stream = new TerminalStreamCursor(generation); view.trimPending = undefined;
+    // The reason of the LAST marker opens the view (a purge after a trim says purge); after a
+    // rolling trim the retained frames follow from where they start.
+    if (archive.marker !== undefined) {
+      const text = purgedMarkerText(archive.marker);
+      await new Promise<void>(resolve => view.term.write(text.replace(/^\r\n/, ''), resolve));
+      view.purgedText = text;
+      if (archive.rolled) view.stream.expectTrim(streamMetadata(view.session)?.history?.retainedFromFrame);
     }
     await consumeNativeNow(view, generation, archive.frames, true, null, true);
     const metadata = view.session.terminalStream;
@@ -1529,7 +1535,7 @@ async function consumeNativeNow(view: View, generation: string, frames: Terminal
   const metadata = streamMetadata(view.session);
   if (metadata && metadata.generation !== generation) throw new Error('Terminal generation changed');
   view.stream ??= new TerminalStreamCursor(generation);
-  if (view.trimPending) { view.stream.expectTrim(); view.trimPending = false; }
+  if (view.trimPending !== undefined) { view.stream.expectTrim(view.trimPending); view.trimPending = undefined; }
   view.streamReplay = historical;
   // Output frames are queued to xterm without waiting for each parser callback: xterm parses its
   // queue in order, so the last callback acknowledges every earlier write. Awaiting each frame cost

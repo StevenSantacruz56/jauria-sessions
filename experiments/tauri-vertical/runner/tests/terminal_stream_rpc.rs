@@ -436,3 +436,49 @@ fn per_session_quota_rolls_and_keeps_archiving_new_output() {
     assert_eq!(app.session("roll")["terminalStream"]["history"]["reason"], "session_rolling");
     assert!(app.alive());
 }
+
+/// Codex review 2: the runner dies after a rolling trim and before any
+/// checkpoint records it. On reopening, the recovered session's history comes
+/// from the archive: `session_rolling`, `retainedFromFrame` = first retained
+/// frame, `durableFrame` = last archived frame.
+#[test]
+fn crash_after_a_rolling_trim_recovers_the_trim_from_the_archive() {
+    let mut app = Instance::new();
+    let mut live = ready(&app, "crash");
+    live.await_durable(&app);
+    let mut rolled = false;
+    for _ in 0..9 {
+        let mark = live.output.len();
+        app.input("crash", "flood\n");
+        live.wait_text(&app, mark, "FLOOD_END crash");
+        live.await_durable(&app);
+        if live.last["history"]["reason"] == "session_rolling" { rolled = true; break; }
+    }
+    assert!(rolled, "never rolled: {}", live.last["history"]);
+    // No lifecycle event since the trim: the saved checkpoint does not know it.
+    let saved: String = app.db().query_row("SELECT data FROM events WHERE session_id='crash' AND kind='state' ORDER BY seq DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+    assert!(serde_json::from_str::<Value>(&saved).unwrap()["detail"]["terminalStream"]["history"]["retainedFromFrame"].is_null(), "precondition: {saved}");
+    let child = app.child.as_mut().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    app.launch();
+    let (mut after, mut frames) = (0i64, Vec::new());
+    loop {
+        let page = app.rpc("session_events", json!({"id":"crash","after":after,"limit":256}));
+        for e in page["events"].as_array().unwrap() {
+            if e["kind"] == "provider" {
+                let data: Value = serde_json::from_str(e["data"].as_str().unwrap()).unwrap();
+                frames.extend(data["params"]["frames"].as_array().unwrap().iter().map(|f| f["index"].as_i64().unwrap()));
+            }
+            after = e["seq"].as_i64().unwrap();
+        }
+        if page["hasMore"] == false { break; }
+    }
+    let session = app.session("crash");
+    let history = &session["detail"]["terminalStream"]["history"];
+    assert_eq!(history["state"], "unknown_tail", "{session}");
+    assert_eq!(history["reason"], "session_rolling", "{history}");
+    assert_eq!(history["retainedFromFrame"], frames[0], "{history}");
+    assert_eq!(history["durableFrame"], *frames.last().unwrap(), "{history}");
+    assert!(history["lastFrame"].as_i64().unwrap() >= *frames.last().unwrap());
+}

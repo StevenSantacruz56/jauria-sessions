@@ -632,15 +632,16 @@ fn archive(shared: &Shared, store: &mut Store, batch: Batch) {
     };
     let mut trim_failed = false;
     if let Some((free_rows, free_bytes)) = trim {
-        let mut freed = (0, 0, 0);
+        let mut freed = crate::storage::Trim::default();
         let result = retry_busy(shared, || { freed = store.trim_session_output(&batch.id, free_rows, free_bytes)?; Ok(()) });
+        // A refusal at ROLLING_MARKER_CAP is not a failure: the old stop applies.
         trim_failed = result.is_err();
         let mut m = shared.lock();
         let s = m.sessions.get_mut(&batch.id).unwrap();
-        if result.is_ok() && freed.0 > 0 {
-            s.archived_rows = s.archived_rows.saturating_sub(freed.0);
-            s.archived_bytes = s.archived_bytes.saturating_sub(freed.1);
-            s.trimmed = s.trimmed.max(freed.2);
+        if result.is_ok() && freed.rows > 0 {
+            s.archived_rows = s.archived_rows.saturating_sub(freed.rows);
+            s.archived_bytes = s.archived_bytes.saturating_sub(freed.bytes);
+            s.trimmed = s.trimmed.max(freed.through);
             // No checkpoint per trim: a `state` row between two trims would keep
             // their markers from folding. status/terminal_live report it now; the
             // next lifecycle checkpoint (at the latest the final one) saves it.
@@ -1650,6 +1651,29 @@ mod tests {
         for _ in 0..6 { n += 1; step(&t, &mut store, n); }
         assert_eq!(provider_rows(&store, "a"), 10);
         assert_eq!(t.session("a").unwrap()["history"]["reason"], "session_quota");
+    }
+
+    /// Codex review 1a: a session that already holds ROLLING_MARKER_CAP marker
+    /// rows no longer trims; it stops archiving as before 1.4.1.
+    #[test]
+    fn marker_cap_falls_back_to_session_quota() {
+        let t = manual(Config { archive_rows: 8, ..Config::default() });
+        let mut store = db(&["a"]);
+        {
+            let tx = store.0.transaction().unwrap();
+            for n in 0..crate::storage::ROLLING_MARKER_CAP {
+                tx.execute("INSERT INTO events(session_id,kind,data) VALUES('a','purged',?)",
+                    [format!("{{\"firstSeq\":{n},\"lastSeq\":{n},\"reason\":\"{}\"}}", crate::storage::ROLLING_MARKER_REASON)]).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        t.register(row("a")).unwrap();
+        for n in 0..12 { t.output("a", format!("{n}|").as_bytes()); drain(&t, &mut store); }
+        let a = t.session("a").unwrap();
+        assert_eq!(a["history"]["state"], "limited", "{}", a["history"]);
+        assert_eq!(a["history"]["reason"], "session_quota");
+        assert_eq!(provider_rows(&store, "a"), 8);
+        assert_eq!(a["status"], "running");
     }
 
     #[test]

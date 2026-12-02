@@ -46,7 +46,7 @@ test('a rolling trim (1.4.1) prints its own line, is labelled plainly and is nev
 });
 test('after a rolling marker the jump to the first retained frame is not a hole; a later one still is', async () => {
   const cursor = new TerminalStreamCursor('g'), consumer = sink();
-  cursor.expectTrim();
+  cursor.expectTrim(50);
   await cursor.consume('g', [{index:50,kind:'output',data:btoa('kept')}, {index:51,kind:'output',data:btoa('more')}], consumer);
   assert.equal(cursor.lastFrame, 51); assert.equal(cursor.desynchronized, false); assert.deepEqual(consumer.resets, []);
   await cursor.consume('g', [{index:60,kind:'output',data:btoa('hole')}], consumer);
@@ -54,6 +54,13 @@ test('after a rolling marker the jump to the first retained frame is not a hole;
   const plain = new TerminalStreamCursor('g'), other = sink();
   await plain.consume('g', [{index:50,kind:'output',data:btoa('kept')}], other);
   assert.equal(plain.desynchronized, true, 'without the marker the same jump is a hole');
+  // Codex review: the jump is excused only to exactly retainedFromFrame.
+  for (const declared of [50, undefined]) {
+    const strict = new TerminalStreamCursor('g'), seen = sink();
+    strict.expectTrim(declared);
+    await strict.consume('g', [{index:60,kind:'output',data:btoa('later')}], seen);
+    assert.equal(strict.desynchronized, true, `frames 50-59 are missing (declared ${declared})`); assert.equal(seen.resets.length, 1);
+  }
 });
 function sink() {
   const applied: TerminalFrame[] = [], resets: string[] = [];
@@ -411,7 +418,9 @@ test('real browser: a session trimmed by the runner shows one line, then its ret
         const status=()=>structuredClone({pid:5,generation,terminalStreamVersion:1,normalTerminalVersion:1,...(lazy?{sessionEventsVersion:1}:{}),sessions:[session],lastSeq:6});
         Object.defineProperty(document,'hasFocus',{value:()=>false});
         const page=(list:any[],after:number,limit:number)=>{const rest=list.filter(e=>e.seq>after);const slice=rest.slice(0,limit);return{events:slice,lastSeq:slice.length?slice.at(-1).seq:after,hasMore:rest.length>slice.length};};
-        w.rollingFixture={inputs,snapshot:()=>evidence};
+        w.rollingFixture={inputs,snapshot:()=>evidence,
+          /** «Borrar salida…» after the trim: the retained row becomes an explicit marker. */
+          purge(){const row=events.at(-1);row.kind='purged';row.data=JSON.stringify({firstSeq:6,lastSeq:6,reason:'explicit_history_purge'});history.reason='explicit_purge';delete history.retainedFromFrame;}};
         w.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'}},async invoke(cmd:string,args:any){
           if(cmd==='connect_runner')return{dataDir:'/synthetic-rolling',socket:'/synthetic',status:status(),smoke:true};
           if(cmd==='probe_tools')return[];
@@ -451,6 +460,14 @@ test('real browser: a session trimmed by the runner shows one line, then its ret
       await page.waitForFunction(()=>document.querySelector('#notice-text')?.textContent==='Rodante: vista reconstruida con la salida guardada; la más antigua se descartó para seguir guardando la nueva.');
       await page.waitForFunction(line=>String((window as any).rollingFixture.snapshot()?.sessions[0].lastLines[0]).startsWith(line),line,{timeout:5000}).catch(async()=>assert.fail(`rebuild: the line is at the top: ${await lines()}`));
       await expectView('rebuild');
+      // Codex review: after an explicit purge the rebuilt view opens with the purge line, not the rolling one.
+      await page.evaluate(()=>(window as any).rollingFixture.purge());
+      await page.locator('#dismiss-notice').click().catch(()=>{});
+      await page.locator('.pane:nth-child(1) .pane-menu > summary').click();
+      await page.locator('.pane:nth-child(1) [data-action="rebuild"]').click();
+      await page.waitForFunction(()=>document.querySelector('#notice-text')?.textContent?.includes('vista reconstruida con la salida que se conserva'));
+      await page.waitForFunction(()=>String((window as any).rollingFixture.snapshot()?.sessions[0].lastLines[0]).startsWith('[Historial eliminado explícitamente'),undefined,{timeout:5000}).catch(async()=>assert.fail(`purge line first: ${await lines()}`));
+      assert.doesNotMatch(await lines(),/Se descartó la salida más antigua|cincuenta y dos/);
       assert.deepEqual(await page.evaluate(()=>(window as any).rollingFixture.inputs),[],'nothing reaches the session');
       assert.deepEqual(errors,[]);
       await page.close();

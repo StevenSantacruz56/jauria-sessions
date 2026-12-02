@@ -47,9 +47,11 @@ async function install(page: Page, options: Options) {
       for (let i = 0; i < 5; i++) push('runs', 'purged', marker('automatic_history_purge'));
     }
     if (options.rolled) {
-      // Interleaved with another session: one rolling marker per run, then the retained frames 50..52.
-      const marker = () => JSON.stringify({ firstSeq: events.length + 1, lastSeq: events.length + 1, reason: 'session_rolling_history_trim' });
-      for (let i = 0; i < 30; i++) { push('rolled', 'purged', marker()); push('bulk', 'output', b64(`BETWEEN-${i}\r\n`)); }
+      // Interleaved with another session. The runner's session_events answers the run of rolling markers
+      // as ONE synthetic marker spanning the other session's rows (firstSeq of the first, seq of the last).
+      const start = events.length + 1;
+      for (let i = 0; i < 30; i++) push('bulk', 'output', b64(`BETWEEN-${i}\r\n`));
+      push('rolled', 'purged', JSON.stringify({ firstSeq: start, lastSeq: events.length + 1, reason: 'session_rolling_history_trim' }));
       push('rolled', 'provider', frames('g0', [50, 51, 52].map((index, i) => ({ index, kind: 'output', data: b64(`ROLLED-${i + 1}\r\n`) }))));
       push('rolled', 'state', JSON.stringify({ id: 'rolled', status: 'exited', rows: 24, cols: 120 }));
     }

@@ -66,14 +66,15 @@ export class TerminalStreamCursor {
   desynchronized = false;
   /** Holes met so far; a closed gap notice reappears only for a later one. */
   gaps = 0;
-  /** A rolling-trim marker came first: the next forward jump is that trim, already said, not a hole. */
-  private trimmed = false;
+  /** A rolling-trim marker came first: a jump to exactly this frame (`retainedFromFrame`) is that trim, already said, not a hole. */
+  private trimmed?: number;
   constructor(generation: string) {
     if (!generation) throw new Error('Missing terminal generation');
     this.generation = generation;
   }
-  /** The archive dropped this session's oldest frames (rolling trim); its retained frames start later. */
-  expectTrim() { this.trimmed = true; }
+  /** The archive dropped this session's oldest frames (rolling trim); its retained frames start at `retainedFromFrame`.
+   * Without that frame (an older checkpoint), or when the first frame is another one, the jump stays a hole. */
+  expectTrim(retainedFromFrame?: number) { this.trimmed = integer(retainedFromFrame, 1) ? retainedFromFrame : undefined; }
   async consume(generation: string, frames: TerminalFrame[], consumer: {
     frame: (frame: TerminalFrame) => Promise<void>;
     // Must reset ANSI/parser state (terminal.reset), never inject provider input.
@@ -90,11 +91,11 @@ export class TerminalStreamCursor {
     }
     for (const frame of frames) {
       if (frame.index <= this.lastFrame) continue;
-      if (frame.index > this.lastFrame + 1 && !this.trimmed) {
+      if (frame.index > this.lastFrame + 1 && frame.index !== this.trimmed) {
         await consumer.gap(terminalGapNotice);
         this.desynchronized = true; this.gaps++;
       }
-      this.trimmed = false;
+      this.trimmed = undefined;
       await consumer.frame(frame);
       this.lastFrame = frame.index;
     }

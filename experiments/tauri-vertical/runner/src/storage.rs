@@ -118,6 +118,29 @@ const SAVED_ROWS_SQL: &str = "SELECT COUNT(*) FROM (SELECT 1 FROM events WHERE s
 /// Reason of the `purged` markers left by the rolling per-session trim
 /// (`trim_session_output`); the checkpoint history says `session_rolling`.
 pub const ROLLING_MARKER_REASON: &str = "session_rolling_history_trim";
+/// Most `purged` rows one session may hold for the rolling trim to go on. A
+/// session interleaved row by row with others leaves one marker per discarded
+/// row (markers can only merge over adjacent seqs, or 1.4.0's validateSequence
+/// breaks); past this the trim refuses and the session stops archiving as
+/// before 1.4.1 (`session_quota`). 100,000 markers are ~8 MiB of JSON and, at
+/// one small row per second, about a day of fully interleaved output after the
+/// first trim.
+pub const ROLLING_MARKER_CAP: i64 = 100_000;
+
+/// Outcome of `trim_session_output`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Trim {
+    pub rows: usize,
+    pub bytes: usize,
+    /// Last terminal frame index of the removed rows (0 when unknown).
+    pub through: u64,
+    /// Nothing removed: it would take the session past `ROLLING_MARKER_CAP`.
+    pub capped: bool,
+}
+
+fn is_rolling_marker(data: &str) -> bool {
+    data.ends_with(&format!(",\"reason\":\"{ROLLING_MARKER_REASON}\"}}"))
+}
 
 /// Who removes saved output, recorded in the `purged` marker and the checkpoint.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -211,6 +234,7 @@ fn validate_layout(db: &Connection, version: i64, existing: bool) -> Result<()> 
 // Validate the serialized wire representation, including JSON escaping and the
 // page envelope. Worst-case sequence width makes this safe for the next insert.
 /// The kinds a session has, by index seeks (one MIN per kind) instead of a scan of its rows.
+type Row = (i64, String, String, String);
 const SESSION_KINDS_SQL: &str = "WITH RECURSIVE k(kind) AS (
     SELECT MIN(kind) FROM events WHERE session_id=?1
     UNION ALL SELECT (SELECT MIN(kind) FROM events WHERE session_id=?1 AND kind>k.kind) FROM k WHERE k.kind IS NOT NULL)
@@ -514,7 +538,7 @@ impl Store {
     /// (the archive writer) checkpoints its own history afterwards.
     /// Returns the freed rows, freed encoded bytes and the last terminal frame
     /// index of the removed rows (0 when it is not a terminal frames row).
-    pub fn trim_session_output(&mut self, id: &str, free_rows: usize, free_bytes: usize) -> Result<(usize, usize, u64)> {
+    pub fn trim_session_output(&mut self, id: &str, free_rows: usize, free_bytes: usize) -> Result<Trim> {
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut selected: Vec<(i64, i64)> = Vec::new();
         let (mut rows, mut bytes) = (0usize, 0usize);
@@ -529,7 +553,12 @@ impl Store {
                 bytes += len as usize;
             }
         }
-        let Some(&(last_seq, _)) = selected.last() else { return Ok((0, 0, 0)) };
+        let Some(&(last_seq, _)) = selected.last() else { return Ok(Trim::default()) };
+        // Hard bound on marker rows (index count on session_states): refuse
+        // rather than let an interleaved session grow markers without limit.
+        let markers: i64 = tx.query_row("SELECT COUNT(*) FROM events WHERE session_id=? AND kind='purged'", [id], |r| r.get(0))?;
+        let runs = 1 + selected.windows(2).filter(|w| w[1].0 != w[0].0 + 1).count() as i64;
+        if markers + runs > ROLLING_MARKER_CAP { return Ok(Trim { capped: true, ..Trim::default() }); }
         let last_data: String = tx.query_row("SELECT data FROM events WHERE seq=?", [last_seq], |r| r.get(0))?;
         let through = serde_json::from_str::<Value>(&last_data).ok()
             .and_then(|v| v["params"]["frames"].as_array().and_then(|f| f.last()).and_then(|f| f["index"].as_u64()))
@@ -562,7 +591,7 @@ impl Store {
         }
         tx.execute("UPDATE storage_meta SET output_rejected=0 WHERE singleton=1 AND output_encoded_bytes<max_output_encoded_bytes AND event_rows<max_event_rows-lifecycle_reserve_rows", [])?;
         tx.commit()?;
-        Ok((rows, bytes, through))
+        Ok(Trim { rows, bytes, through, capped: false })
     }
 
     fn purge_history_inner(&mut self, ids: &[String], mode: Purge, observed: Option<&Value>) -> Result<Option<Value>> {
@@ -871,7 +900,75 @@ impl Store {
         let mut values: Vec<rusqlite::types::Value> = vec![id.to_owned().into(), after.into(), fetch.into()];
         values.extend(kinds.iter().cloned().map(Into::into));
         let mut stmt = self.0.prepare(&session_events_sql(kinds.len()))?;
-        Self::event_page(stmt.query(rusqlite::params_from_iter(values))?, after, limit)
+        let rows: Vec<Row> = stmt.query_map(rusqlite::params_from_iter(values), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        // Only the 1.4.1 window reads this op: a run of consecutive rolling
+        // markers of this session comes back as ONE synthetic marker (seq and
+        // lastSeq of the last, firstSeq of the first, same reason), so an
+        // interleaved session needs a few pages, not one per discarded row.
+        // `events` (what 1.4.0 replays and validates) keeps the real rows.
+        let mut more = rows.len() as i64 == fetch;
+        let mut out: Vec<Row> = Vec::with_capacity(rows.len());
+        let mut i = 0;
+        while i < rows.len() {
+            if !(rows[i].2 == "purged" && is_rolling_marker(&rows[i].3)) { out.push(rows[i].clone()); i += 1; continue; }
+            let first = serde_json::from_str::<Value>(&rows[i].3)?["firstSeq"].as_i64().unwrap_or(rows[i].0);
+            let mut j = i;
+            while j + 1 < rows.len() && rows[j + 1].2 == "purged" && is_rolling_marker(&rows[j + 1].3) { j += 1; }
+            let mut last = rows[j].0;
+            if j + 1 == rows.len() {
+                // The run may go on past this fetch: follow it on the index.
+                let (end, beyond) = self.rolling_run_end(id, last, &kinds)?;
+                last = end; more = beyond;
+            }
+            out.push((last, id.to_owned(), "purged".into(),
+                format!("{{\"firstSeq\":{first},\"lastSeq\":{last},\"reason\":\"{ROLLING_MARKER_REASON}\"}}")));
+            i = j + 1;
+        }
+        Self::event_page_rows(out, after, limit, more)
+    }
+
+    /// Last seq of the run of rolling markers of `id` that continues after
+    /// `from`, and whether any event of the session follows it.
+    fn rolling_run_end(&self, id: &str, from: i64, kinds: &[String]) -> Result<(i64, bool)> {
+        let mut next: Option<i64> = None;
+        for kind in kinds.iter().filter(|k| *k != "purged") {
+            let seq: Option<i64> = self.0.query_row("SELECT MIN(seq) FROM events WHERE session_id=? AND kind=? AND seq>?", params![id, kind, from], |r| r.get(0))?;
+            next = match (next, seq) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) };
+        }
+        let mut stmt = self.0.prepare("SELECT seq,data FROM events WHERE session_id=? AND kind='purged' AND seq>? AND seq<? ORDER BY seq")?;
+        let mut rows = stmt.query(params![id, from, next.unwrap_or(i64::MAX)])?;
+        let mut last = from;
+        while let Some(r) = rows.next()? {
+            if !is_rolling_marker(&r.get::<_, String>(1)?) { return Ok((last, true)); }
+            last = r.get(0)?;
+        }
+        Ok((last, next.is_some()))
+    }
+
+    /// Rolling trim as the archive says it (startup recovery after a crash
+    /// between a trim and its checkpoint): when this session's markers include
+    /// rolling ones, the first frame of its first provider row after them and
+    /// the last frame of its last provider row. `None` without rolling markers.
+    pub fn rolling_archive(&self, id: &str) -> Result<Option<(Option<u64>, u64)>> {
+        let marker: Option<i64> = {
+            let mut stmt = self.0.prepare("SELECT seq,data FROM events WHERE session_id=? AND kind='purged' ORDER BY seq DESC")?;
+            let mut rows = stmt.query([id])?;
+            let mut found = None;
+            while let Some(r) = rows.next()? { if is_rolling_marker(&r.get::<_, String>(1)?) { found = Some(r.get(0)?); break; } }
+            found
+        };
+        let Some(marker) = marker else { return Ok(None) };
+        let frame = |sql: &str, last: bool| -> Result<Option<u64>> {
+            let data: Option<String> = self.0.query_row(sql, params![id, marker], |r| r.get(0))?;
+            Ok(data.and_then(|d| serde_json::from_str::<Value>(&d).ok()).and_then(|v| {
+                let frames = v["params"]["frames"].as_array()?;
+                (if last { frames.last() } else { frames.first() })?["index"].as_u64()
+            }))
+        };
+        let first = frame("SELECT (SELECT data FROM events WHERE session_id=? AND kind='provider' AND seq>? ORDER BY seq LIMIT 1)", false)?;
+        let last = frame("SELECT (SELECT data FROM events WHERE session_id=? AND kind='provider' AND seq>? ORDER BY seq DESC LIMIT 1)", true)?;
+        Ok(Some((first, last.unwrap_or(0))))
     }
 
     /// What purging each session's saved output would free: its `output` and
@@ -885,14 +982,21 @@ impl Store {
     }
 
     fn event_page(mut rows: rusqlite::Rows<'_>, after: i64, limit: usize) -> Result<Value> {
+        let mut items = Vec::new();
+        while let Some(r) = rows.next()? { items.push((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)); }
+        Self::event_page_rows(items, after, limit, false)
+    }
+
+    /// `more`: events exist beyond `items` (a page that fits all of them still says hasMore).
+    fn event_page_rows(items: Vec<Row>, after: i64, limit: usize, more: bool) -> Result<Value> {
         let limit = limit.min(PAGE_ROWS);
         let mut events = Vec::new();
         let mut event_bytes = 0;
         let mut cursor = after;
         let mut has_more = false;
-        while let Some(r) = rows.next()? {
-            let event = json!({"seq":r.get::<_,i64>(0)?,"sessionId":r.get::<_,String>(1)?,
-                "kind":r.get::<_,String>(2)?,"data":r.get::<_,String>(3)?});
+        let total = items.len();
+        for (n, (seq, sid, kind, data)) in items.into_iter().enumerate() {
+            let event = json!({"seq":seq,"sessionId":sid,"kind":kind,"data":data});
             let size = serde_json::to_vec(&event)?.len();
             let seq=event["seq"].as_i64().unwrap();
             let envelope=serde_json::to_vec(&json!({"events":[],"lastSeq":seq,"hasMore":false}))?.len();
@@ -907,6 +1011,7 @@ impl Store {
             event_bytes += size;
             cursor = event["seq"].as_i64().unwrap();
             events.push(event);
+            if n + 1 == total { has_more = more; }
         }
         Ok(json!({"events":events,"lastSeq":cursor,"hasMore":has_more}))
     }
@@ -1013,7 +1118,7 @@ mod tests {
         }
         let (rows_before, _, bytes_before, _, _) = db.usage()?;
         let started = std::time::Instant::now();
-        let (rows, bytes, through) = db.trim_session_output("a", 10_000, 0)?;
+        let Trim { rows, bytes, through, .. } = db.trim_session_output("a", 10_000, 0)?;
         let elapsed = started.elapsed();
         eprintln!("rolling trim of 10,000 of 40,000 interleaved rows: {elapsed:?}");
         assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
@@ -1027,7 +1132,7 @@ mod tests {
         let first: String = db.0.query_row("SELECT data FROM events WHERE session_id='a' AND kind='provider' ORDER BY seq LIMIT 1", [], |r| r.get(0))?;
         assert_eq!(serde_json::from_str::<Value>(&first)?["params"]["frames"][0]["index"], 10_001);
         // The byte target alone also bounds the trim.
-        let (rows, bytes, _) = db.trim_session_output("a", 0, 1)?;
+        let Trim { rows, bytes, .. } = db.trim_session_output("a", 0, 1)?;
         assert_eq!(rows, 1); assert!(bytes > 0);
         // Not interleaved: successive trims fold into the same marker.
         for n in 1..=100u64 { db.provider_event("c", &row(n))?; }
@@ -1039,7 +1144,88 @@ mod tests {
         assert_eq!(range["lastSeq"].as_i64().unwrap() - range["firstSeq"].as_i64().unwrap(), 19);
         assert_eq!(db.saved_output_rows("c")?, 80);
         // Nothing to trim is a no-op.
-        assert_eq!(db.trim_session_output("missing", 5, 5)?, (0, 0, 0));
+        assert_eq!(db.trim_session_output("missing", 5, 5)?, Trim::default());
+        Ok(())
+    }
+
+    fn rolling(first: i64, last: i64) -> String { format!("{{\"firstSeq\":{first},\"lastSeq\":{last},\"reason\":\"{ROLLING_MARKER_REASON}\"}}") }
+
+    /// Codex review 1a: markers are bounded. A trim that would take the session
+    /// past ROLLING_MARKER_CAP changes nothing and says so.
+    #[test]
+    fn rolling_trim_refuses_past_the_marker_cap() -> Result<()> {
+        let mut db = Store::open(Path::new(":memory:"))?;
+        for id in ["a", "b"] { db.insert(&json!({"id":id,"title":id,"kind":"fixture","status":"running","rows":24,"cols":80}))?; }
+        {
+            let tx = db.0.transaction()?;
+            for n in 0..ROLLING_MARKER_CAP - 2 {
+                tx.execute("INSERT INTO events(session_id,kind,data) VALUES('a','purged',?)", [rolling(n * 2 + 1, n * 2 + 1)])?;
+                tx.execute("INSERT INTO events(session_id,kind,data) VALUES('b','output','QQ==')", [])?;
+            }
+            for _ in 0..5 { tx.execute("INSERT INTO events(session_id,kind,data) VALUES('a','provider','{}')", [])?; tx.execute("INSERT INTO events(session_id,kind,data) VALUES('b','output','QQ==')", [])?; }
+            tx.commit()?;
+        }
+        let before = db.saved_output_rows("a")?;
+        assert_eq!(db.trim_session_output("a", 3, 0)?, Trim { capped: true, ..Trim::default() }, "3 more interleaved markers would pass the cap");
+        assert_eq!(db.saved_output_rows("a")?, before, "nothing removed");
+        assert!(!db.trim_session_output("a", 2, 0)?.capped, "2 more still fit");
+        Ok(())
+    }
+
+    /// Codex review 1b: `session_events` returns a run of rolling markers as
+    /// one synthetic marker (the 1.4.1 window's reconnect reads few pages);
+    /// `events`, what 1.4.0 replays and validates, keeps every real row.
+    #[test]
+    fn session_events_collapse_100000_interleaved_rolling_markers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(&dir.path().join("db"))?;
+        for id in ["a", "b"] { db.insert(&json!({"id":id,"title":id,"kind":"fixture","status":"running","rows":24,"cols":80}))?; }
+        let frames = |n: u64| json!({"method":"jauria/terminalFrames","params":{"generation":"g","frames":[{"index":n,"kind":"output","data":"QQ=="}]}}).to_string();
+        {
+            let tx = db.0.transaction()?;
+            for _ in 0..100_000 {
+                let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0)+1 FROM events", [], |r| r.get(0))?;
+                tx.execute("INSERT INTO events(session_id,kind,data) VALUES('a','purged',?)", [rolling(seq, seq)])?;
+                tx.execute("INSERT INTO events(session_id,kind,data) VALUES('b','output','QQ==')", [])?;
+            }
+            for n in 1..=10 { tx.execute("INSERT INTO events(session_id,kind,data) VALUES('a','provider',?)", [frames(100 + n)])?; }
+            tx.execute("INSERT INTO events(session_id,kind,data) VALUES('a','purged','{\"firstSeq\":9,\"lastSeq\":9,\"reason\":\"explicit_history_purge\"}')", [])?;
+            tx.commit()?;
+        }
+        let started = std::time::Instant::now();
+        let (mut after, mut pages, mut seen) = (0i64, 0, Vec::new());
+        loop {
+            let page = db.session_events("a", after, 128)?;
+            pages += 1;
+            for e in page["events"].as_array().unwrap() { seen.push(e.clone()); after = e["seq"].as_i64().unwrap(); }
+            if page["hasMore"] == false { break; }
+            assert!(pages < 100, "runaway paging");
+        }
+        let elapsed = started.elapsed();
+        eprintln!("session_events over 100,000 interleaved rolling markers: {pages} pages, {elapsed:?}");
+        assert!(pages <= 2, "{pages}");
+        // The two `state` rows of the inserts come first (seqs 1 and 2).
+        let seen: Vec<Value> = seen.into_iter().filter(|e| e["kind"] != "state").collect();
+        assert_eq!(seen.len(), 12, "one synthetic marker, ten provider rows, the explicit marker: {:?}", seen.iter().map(|e| (e["seq"].clone(), e["kind"].clone())).collect::<Vec<_>>());
+        let synthetic: Value = serde_json::from_str(seen[0]["data"].as_str().unwrap())?;
+        assert_eq!(synthetic["reason"], ROLLING_MARKER_REASON);
+        assert_eq!(synthetic["firstSeq"], 3);
+        assert_eq!(synthetic["lastSeq"], seen[0]["seq"]);
+        assert_eq!(seen[0]["seq"], 200_001, "the seq of the last real marker");
+        assert!(seen[1..11].iter().all(|e| e["kind"] == "provider"));
+        assert_eq!(seen[11]["kind"], "purged");
+        assert!(seen[11]["data"].as_str().unwrap().contains("explicit_history_purge"), "another reason is never folded in");
+        // A page that starts inside the run continues it from there.
+        let page = db.session_events("a", 5_001, 128)?;
+        let first: Value = serde_json::from_str(page["events"][0]["data"].as_str().unwrap())?;
+        assert_eq!((first["firstSeq"].as_i64(), page["events"][0]["seq"].as_i64()), (Some(5_003), Some(200_001)));
+        // The global cursor still returns the real rows.
+        let real: i64 = db.0.query_row("SELECT COUNT(*) FROM events WHERE session_id='a' AND kind='purged'", [], |r| r.get(0))?;
+        assert_eq!(real, 100_001);
+        assert_eq!(db.events(0, 256)?["events"].as_array().unwrap().len(), 256);
+        // Recovery reads the trim from the archive.
+        assert_eq!(db.rolling_archive("a")?, Some((Some(101), 110)));
+        assert_eq!(db.rolling_archive("b")?, None);
         Ok(())
     }
 

@@ -15,7 +15,7 @@ type Request = <T>(op: string, args: object) => Promise<T>;
  * `rolled`: the runner's rolling trim (1.4.1) dropped this session's oldest frames to keep archiving;
  * `frames` then start at the first retained one. That is not a hole: the caller says it in one line.
  */
-export type ArchivedFrames = { frames: TerminalFrame[]; purged: boolean; trimmed: boolean; rolled?: boolean };
+export type ArchivedFrames = { frames: TerminalFrame[]; purged: boolean; trimmed: boolean; rolled?: boolean; /** Data of the LAST `purged` marker read: the line the rebuilt view starts with. */ marker?: string };
 
 const PAGE = 256;
 /** Kept in memory while rebuilding; the runner's own per-session archive budget is smaller. */
@@ -27,11 +27,12 @@ export function collectArchivedFrames(into: ArchivedFrames, event: Event, id: st
   if (event.kind === 'purged') {
     // A rolling trim only drops a prefix: anything read before its marker (a trim that ran
     // during this read) is older than what it keeps, so the result restarts there.
+    into.marker = event.data;
     if (isRollingMarker(event.data)) {
       into.rolled = true;
       for (const frame of into.frames) if (frame.kind === 'output') sizes.chars -= frame.data.length;
       into.frames = [];
-    } else into.purged = true;
+    } else { into.purged = true; into.rolled = false; }
     return;
   }
   if (event.kind !== 'provider') return;
