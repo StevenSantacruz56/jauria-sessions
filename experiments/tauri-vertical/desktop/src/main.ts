@@ -1528,8 +1528,11 @@ async function consumeNativeNow(view: View, generation: string, frames: Terminal
   // of thousands of frames took minutes, and a session printing faster than that never left
   // «Recuperando salida guardada…». Geometry, state, a gap and the end of the call wait for the queue,
   // and calls for one view are serialized (consumeNative), so no other caller sees unparsed frames.
+  // The queue is bounded: xterm discards writes (and throws) past 50 MB pending, which a rebuild of up
+  // to 64 MiB could reach, so wait for the parser every few MiB queued.
   let written: Promise<void> | undefined;
-  const drain = async () => { const last = written; written = undefined; if (last) await last; };
+  let queued = 0;
+  const drain = async () => { const last = written; written = undefined; queued = 0; if (last) await last; };
   try {
     await view.stream.consume(generation, frames, {
       gap: async () => {
@@ -1546,7 +1549,9 @@ async function consumeNativeNow(view: View, generation: string, frames: Terminal
           view.outputSeen = true; view.purgedText = undefined;
           const bytes = Uint8Array.from(atob(frame.data), c => c.charCodeAt(0));
           written = new Promise<void>(resolve => view.term.write(bytes, resolve));
+          queued += bytes.length;
           if (!historical) interactivePoll.output();
+          if (queued >= 4 * 1024 * 1024) await drain();
           return;
         }
         await drain();
