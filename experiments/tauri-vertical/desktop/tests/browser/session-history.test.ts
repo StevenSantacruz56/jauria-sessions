@@ -18,7 +18,8 @@ await server.listen();
 const url = server.resolvedUrls!.local[0];
 
 /** `extra` (1.4.1): closed sessions without saved output (one over the local limit) and one whose ring this runner already dropped. */
-type Options = { lazy: boolean; bulk: number; holdLegacy?: boolean; extra?: boolean; codex?: boolean; fails?: Record<string, number>; purgeRuns?: boolean };
+/** `rolled` (1.4.1): a closed session whose oldest output the runner's rolling trim dropped. */
+type Options = { lazy: boolean; bulk: number; holdLegacy?: boolean; extra?: boolean; codex?: boolean; fails?: Record<string, number>; purgeRuns?: boolean; rolled?: boolean };
 
 async function install(page: Page, options: Options) {
   await page.addInitScript(options => {
@@ -45,6 +46,13 @@ async function install(page: Page, options: Options) {
       for (let i = 0; i < 3; i++) push('runs', 'purged', marker('explicit_history_purge'));
       for (let i = 0; i < 5; i++) push('runs', 'purged', marker('automatic_history_purge'));
     }
+    if (options.rolled) {
+      // Interleaved with another session: one rolling marker per run, then the retained frames 50..52.
+      const marker = () => JSON.stringify({ firstSeq: events.length + 1, lastSeq: events.length + 1, reason: 'session_rolling_history_trim' });
+      for (let i = 0; i < 30; i++) { push('rolled', 'purged', marker()); push('bulk', 'output', b64(`BETWEEN-${i}\r\n`)); }
+      push('rolled', 'provider', frames('g0', [50, 51, 52].map((index, i) => ({ index, kind: 'output', data: b64(`ROLLED-${i + 1}\r\n`) }))));
+      push('rolled', 'state', JSON.stringify({ id: 'rolled', status: 'exited', rows: 24, cols: 120 }));
+    }
     if (options.extra) {
       push('empty', 'state', JSON.stringify({ id: 'empty', status: 'exited' }));
       push('evicted', 'provider', frames(generation, [{ index: 1, kind: 'resize', data: { rows: 24, cols: 80 } }, ...[1, 2, 3].map(i => ({ index: i + 1, kind: 'output', data: b64(`EVICTED-${i}\r\n`) }))]));
@@ -63,6 +71,7 @@ async function install(page: Page, options: Options) {
       { ...base, id: 'old-frames', title: 'Marcos guardados', status: 'exited', detail: { terminalStream: { generation: 'g0', history: { state: 'complete', durableFrame: 5, lastFrame: 5 } } } },
       { ...base, id: 'bulk', title: 'Grande', status: 'exited' },
       ...(options.purgeRuns ? [{ ...base, id: 'runs', title: 'Purgada a tramos', status: 'exited' }] : []),
+      ...(options.rolled ? [{ ...base, id: 'rolled', title: 'Rodante', status: 'exited', cols: 120, terminalStream: { generation: 'g0', history: { state: 'incomplete', reason: 'session_rolling', retainedFromFrame: 50, durableFrame: 52, lastFrame: 52 } } }] : []),
       ...(options.extra ? [
         { ...base, id: 'empty', title: 'Sin salida', status: 'exited' },
         { ...base, id: 'full', title: 'Historial lleno', status: 'exited', terminalStream: { generation: 'g0', history: { state: 'limited', reason: 'session_quota', durableFrame: 0, lastFrame: 0 } } },
@@ -325,6 +334,21 @@ try {
         assert.equal(count(text, 'eliminada automáticamente'), 1, text);
         assert.ok(text.indexOf('eliminado explícitamente') < text.indexOf('RUNS-MID') && text.indexOf('RUNS-MID') < text.lastIndexOf('eliminado explícitamente'), text);
         assert.equal(await note(page), null, 'a purge keeps its own line; no empty note');
+      });
+
+      await t.test('a session the runner trimmed reads as one line and then its retained output, with no hole or warning (1.4.1)', async () => {
+        const page = await open({ lazy: true, bulk: 30, rolled: true });
+        await openHistory(page, 'rolled');
+        await page.waitForFunction(() => document.querySelector('#history-terminal .xterm-rows')?.textContent?.includes('ROLLED-3'), undefined, { timeout: 10000 });
+        const text = await historyText(page);
+        const line = '[Se descartó la salida más antigua de esta sesión para seguir guardando la nueva.]';
+        assert.equal(count(text, line), 1, text);
+        assert.ok(text.indexOf(line) < text.indexOf('ROLLED-1'), text);
+        for (let i = 1; i <= 3; i++) assert.equal(count(text, `ROLLED-${i}`), 1, text);
+        assert.doesNotMatch(text, /Falta aquí un tramo|Historial eliminado|BETWEEN/, text);
+        assert.equal(await note(page), null, 'output was kept: no empty note');
+        const notice = await page.locator('#notice').isVisible() ? await page.locator('#notice-text').textContent() : '';
+        assert.doesNotMatch(notice ?? '', /desincronizada|Historial incompleto|parcial/, notice ?? '');
       });
 
       await t.test('a session that ended in this runner and whose ring was dropped reads its output from the archive (archivedOnly)', async () => {

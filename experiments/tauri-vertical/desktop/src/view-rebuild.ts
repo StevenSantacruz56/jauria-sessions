@@ -6,12 +6,16 @@
  * live ring; a missing frame there means the result is partial. Nothing here
  * writes to the PTY or asks the provider for anything.
  */
-import { terminalFramesPayload, type TerminalFrame } from './terminal-stream';
+import { isRollingMarker, terminalFramesPayload, type TerminalFrame } from './terminal-stream';
 
 type Event = { seq: number; sessionId: string; kind: string; data: string };
 type Request = <T>(op: string, args: object) => Promise<T>;
 
-export type ArchivedFrames = { frames: TerminalFrame[]; purged: boolean; trimmed: boolean };
+/**
+ * `rolled`: the runner's rolling trim (1.4.1) dropped this session's oldest frames to keep archiving;
+ * `frames` then start at the first retained one. That is not a hole: the caller says it in one line.
+ */
+export type ArchivedFrames = { frames: TerminalFrame[]; purged: boolean; trimmed: boolean; rolled?: boolean };
 
 const PAGE = 256;
 /** Kept in memory while rebuilding; the runner's own per-session archive budget is smaller. */
@@ -20,7 +24,16 @@ export const REBUILD_OUTPUT_CHARS = 64 * 1024 * 1024;
 /** Adds one archive event to `into` (frames of `generation` only, in order, without repeats). */
 export function collectArchivedFrames(into: ArchivedFrames, event: Event, id: string, generation: string, transport?: string, cap = REBUILD_OUTPUT_CHARS, sizes = { chars: 0 }): void {
   if (event.sessionId !== id) return;
-  if (event.kind === 'purged') { into.purged = true; return; }
+  if (event.kind === 'purged') {
+    // A rolling trim only drops a prefix: anything read before its marker (a trim that ran
+    // during this read) is older than what it keeps, so the result restarts there.
+    if (isRollingMarker(event.data)) {
+      into.rolled = true;
+      for (const frame of into.frames) if (frame.kind === 'output') sizes.chars -= frame.data.length;
+      into.frames = [];
+    } else into.purged = true;
+    return;
+  }
   if (event.kind !== 'provider') return;
   let payload: ReturnType<typeof terminalFramesPayload>;
   try { payload = terminalFramesPayload(event.data, transport); } catch { into.purged = true; return; }
@@ -40,7 +53,7 @@ export function collectArchivedFrames(into: ArchivedFrames, event: Event, id: st
 
 /** Every archived frame of the session's generation up to `through` (the window's event cursor). */
 export async function readArchivedFrames(request: Request, id: string, generation: string, through: number, transport?: string, stale = () => false, perSession = false): Promise<ArchivedFrames> {
-  const result: ArchivedFrames = { frames: [], purged: false, trimmed: false };
+  const result: ArchivedFrames = { frames: [], purged: false, trimmed: false, rolled: false };
   const sizes = { chars: 0 };
   let after = 0;
   while (after < through) {

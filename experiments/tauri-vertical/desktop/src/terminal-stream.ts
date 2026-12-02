@@ -2,7 +2,10 @@
 export type TerminalHistory = {
   state: 'recording' | 'limited' | 'error' | 'complete' | 'incomplete' | 'unknown_tail';
   reason?: string;
+  /** Output is missing from this frame on (a loss). */
   fromFrame?: number;
+  /** 1.4.1 rolling trim (`reason: session_rolling`): the first frame the archive still holds. */
+  retainedFromFrame?: number;
   durableFrame: number;
   lastFrame: number;
 };
@@ -63,10 +66,14 @@ export class TerminalStreamCursor {
   desynchronized = false;
   /** Holes met so far; a closed gap notice reappears only for a later one. */
   gaps = 0;
+  /** A rolling-trim marker came first: the next forward jump is that trim, already said, not a hole. */
+  private trimmed = false;
   constructor(generation: string) {
     if (!generation) throw new Error('Missing terminal generation');
     this.generation = generation;
   }
+  /** The archive dropped this session's oldest frames (rolling trim); its retained frames start later. */
+  expectTrim() { this.trimmed = true; }
   async consume(generation: string, frames: TerminalFrame[], consumer: {
     frame: (frame: TerminalFrame) => Promise<void>;
     // Must reset ANSI/parser state (terminal.reset), never inject provider input.
@@ -83,14 +90,30 @@ export class TerminalStreamCursor {
     }
     for (const frame of frames) {
       if (frame.index <= this.lastFrame) continue;
-      if (frame.index > this.lastFrame + 1) {
+      if (frame.index > this.lastFrame + 1 && !this.trimmed) {
         await consumer.gap(terminalGapNotice);
         this.desynchronized = true; this.gaps++;
       }
+      this.trimmed = false;
       await consumer.frame(frame);
       this.lastFrame = frame.index;
     }
   }
+}
+
+/** Reason of the runner's rolling per-session trim (1.4.1), in `purged` markers and in the history. */
+export const rollingMarkerReason = 'session_rolling_history_trim';
+export const rollingMarkerText = '\r\n[Se descartó la salida más antigua de esta sesión para seguir guardando la nueva.]\r\n';
+export function isRollingMarker(data: string): boolean {
+  try { return (JSON.parse(data) as { reason?: unknown })?.reason === rollingMarkerReason; } catch { return false; }
+}
+/** The runner keeps archiving after dropping this session's oldest output: informational, never a warning. */
+export function isRollingHistory(history?: TerminalHistory): boolean {
+  return !!history && history.reason === 'session_rolling' && ['recording', 'incomplete', 'complete'].includes(history.state);
+}
+/** Histories that say nothing alarming in the header or the persistent notice. */
+export function isQuietHistory(history?: TerminalHistory): boolean {
+  return isLocalHistoryLimit(history) || isRollingHistory(history);
 }
 
 /** Retention is informational; transport loss and I/O remain separate warnings. */
@@ -111,6 +134,7 @@ export function historyLabel(history?: TerminalHistory): string {
 export function purgedMarkerText(data: string): string {
   let reason: unknown;
   try { reason = (JSON.parse(data) as { reason?: unknown })?.reason; } catch { reason = undefined; }
+  if (reason === rollingMarkerReason) return rollingMarkerText;
   return reason === 'automatic_history_purge'
     ? '\r\n[Salida eliminada automáticamente para liberar espacio en el historial local; este tramo ya no está disponible.]\r\n'
     : '\r\n[Historial eliminado explícitamente; este tramo ya no está disponible.]\r\n';
@@ -124,6 +148,7 @@ export function historyReasonLabel(reason?: string): string {
     case 'queue_overflow': return 'El guardado no siguió el ritmo de la salida';
     case 'explicit_purge': return 'Historial eliminado';
     case 'automatic_purge': return 'Salida eliminada automáticamente para liberar espacio';
+    case 'session_rolling': return 'Se descartó la salida más antigua para seguir guardando la nueva';
     case 'reader_error': return 'Salida incompleta';
     case 'shutdown': return 'Guardado final sin confirmar';
     case 'metadata_limit': return 'Información de cierre incompleta';

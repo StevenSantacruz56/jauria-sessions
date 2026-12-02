@@ -143,6 +143,23 @@ test('tally counts what purge removes: output and provider events, not state, re
   assert.deepEqual(Object.fromEntries(tally), { a: { rows: 2, bytes: 11 }, b: { rows: 1, bytes: 4 } });
 });
 
+test('rebuild of a session trimmed by the runner keeps only the retained frames and is not partial (1.4.1)', () => {
+  const batch = (frames: unknown[]) => JSON.stringify({ method: 'jauria/terminalFrames', params: { generation: 'g', frames } });
+  const out = (index: number, text: string) => ({ index, kind: 'output', data: btoa(text) });
+  const rolling = '{"firstSeq":1,"lastSeq":4,"reason":"session_rolling_history_trim"}';
+  const into: ArchivedFrames = { frames: [], purged: false, trimmed: false };
+  // A trim during the read: frames read before its marker are older than what it keeps.
+  collectArchivedFrames(into, { seq: 2, sessionId: 'a', kind: 'provider', data: batch([{ index: 1, kind: 'resize', data: { rows: 24, cols: 80 } }, out(2, 'old')]) }, 'a', 'g');
+  collectArchivedFrames(into, { seq: 4, sessionId: 'a', kind: 'purged', data: rolling }, 'a', 'g');
+  collectArchivedFrames(into, { seq: 5, sessionId: 'b', kind: 'purged', data: rolling }, 'a', 'g');
+  collectArchivedFrames(into, { seq: 6, sessionId: 'a', kind: 'provider', data: batch([out(50, 'kept'), out(51, 'more')]) }, 'a', 'g');
+  assert.deepEqual(into.frames.map((f: { index: number }) => f.index), [50, 51]);
+  assert.equal(into.rolled, true);
+  assert.equal(into.purged, false, 'a rolling trim is not a purge or a hole');
+  collectArchivedFrames(into, { seq: 7, sessionId: 'a', kind: 'purged', data: '{"firstSeq":7,"lastSeq":7,"reason":"explicit_history_purge"}' }, 'a', 'g');
+  assert.equal(into.purged, true);
+});
+
 test('rebuild collects one generation in order, ignores other sessions and flags purged ranges', () => {
   const into: ArchivedFrames = { frames: [], purged: false, trimmed: false };
   const batch = (generation: string, frames: unknown[]) => JSON.stringify({ method: 'jauria/terminalFrames', params: { generation, frames } });

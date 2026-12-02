@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { TerminalStreamCursor, purgedMarkerText, HistoryQuotaWarnings, historyUsage, deferTerminalGap, terminalFramesPayload, terminalGapNotice, validateFrames, historyLabel, historyReasonLabel, isLocalHistoryLimit, type TerminalFrame } from '../src/terminal-stream.ts';
+import { TerminalStreamCursor, purgedMarkerText, HistoryQuotaWarnings, historyUsage, deferTerminalGap, terminalFramesPayload, terminalGapNotice, validateFrames, historyLabel, historyReasonLabel, isLocalHistoryLimit, isRollingHistory, isRollingMarker, isQuietHistory, rollingMarkerText, type TerminalFrame } from '../src/terminal-stream.ts';
 const resize = (index = 1): TerminalFrame => ({index,kind:'resize',data:{rows:24,cols:80}});
 const output = (index: number): TerminalFrame => ({index,kind:'output',data:btoa('\x1b[6n')});
 test('history reasons use plain Spanish and never echo unknown backend codes',()=>{
@@ -24,6 +24,36 @@ test('a purged marker says whether the runner removed it on its own or someone d
   for (const data of [marker('explicit_history_purge'),marker('explicit_final_history_compaction'),'{}','not json','null']) {
     assert.equal(purgedMarkerText(data),'\r\n[Historial eliminado explícitamente; este tramo ya no está disponible.]\r\n',data);
   }
+});
+test('a rolling trim (1.4.1) prints its own line, is labelled plainly and is never a warning', () => {
+  const rolling = JSON.stringify({firstSeq:2,lastSeq:9,reason:'session_rolling_history_trim'});
+  assert.equal(purgedMarkerText(rolling), rollingMarkerText);
+  assert.equal(rollingMarkerText, '\r\n[Se descartó la salida más antigua de esta sesión para seguir guardando la nueva.]\r\n');
+  assert.equal(isRollingMarker(rolling), true);
+  for (const data of [JSON.stringify({firstSeq:2,lastSeq:9,reason:'automatic_history_purge'}), '{}', 'not json']) assert.equal(isRollingMarker(data), false);
+  assert.equal(historyReasonLabel('session_rolling'), 'Se descartó la salida más antigua para seguir guardando la nueva');
+  for (const state of ['recording', 'incomplete'] as const) {
+    const history = {state, reason: 'session_rolling', retainedFromFrame: 50, durableFrame: 80, lastFrame: 80};
+    assert.equal(isRollingHistory(history), true);
+    assert.equal(isQuietHistory(history), true, 'no header label, persistent notice or «historial limitado» count');
+    assert.equal(isLocalHistoryLimit(history), false, 'not «Historial local parcial»');
+  }
+  // A later real loss reports its own reason and stays a warning.
+  for (const history of [{state: 'limited' as const, reason: 'queue_overflow', retainedFromFrame: 50, durableFrame: 80, lastFrame: 90},
+    {state: 'error' as const, reason: 'io', retainedFromFrame: 50, durableFrame: 80, lastFrame: 90}]) {
+    assert.equal(isRollingHistory(history), false); assert.equal(isQuietHistory(history), false);
+  }
+});
+test('after a rolling marker the jump to the first retained frame is not a hole; a later one still is', async () => {
+  const cursor = new TerminalStreamCursor('g'), consumer = sink();
+  cursor.expectTrim();
+  await cursor.consume('g', [{index:50,kind:'output',data:btoa('kept')}, {index:51,kind:'output',data:btoa('more')}], consumer);
+  assert.equal(cursor.lastFrame, 51); assert.equal(cursor.desynchronized, false); assert.deepEqual(consumer.resets, []);
+  await cursor.consume('g', [{index:60,kind:'output',data:btoa('hole')}], consumer);
+  assert.equal(cursor.desynchronized, true); assert.equal(consumer.resets.length, 1, 'the trim excuses one jump only');
+  const plain = new TerminalStreamCursor('g'), other = sink();
+  await plain.consume('g', [{index:50,kind:'output',data:btoa('kept')}], other);
+  assert.equal(plain.desynchronized, true, 'without the marker the same jump is a hole');
 });
 function sink() {
   const applied: TerminalFrame[] = [], resets: string[] = [];
@@ -345,6 +375,86 @@ test('real browser: the gap notice closes for good, says the cause and «Reconst
     await page.waitForFunction(()=>(window as any).rebuildFixture.inputs.length===1);
     assert.deepEqual(await page.evaluate(()=>(window as any).rebuildFixture.inputs.map((i:any)=>i.data)),['k'],'only what the person typed reaches the session; rebuilding sent nothing (no DSR reply)');
     assert.deepEqual(errors,[]);
+  } finally {await browser.close();await server.close();}
+});
+
+// 1.4.1 rolling trim: the runner dropped this live session's oldest frames (1..49) to keep archiving.
+// Catching up (global replay, or session_events with a runner that has it) and «Reconstruir vista»
+// show ONE line at the top and then the retained output; nothing is treated as a hole or a warning.
+test('real browser: a session trimmed by the runner shows one line, then its retained output, with no hole or warning', {timeout:60000,skip:process.env.TERMINAL_STREAM_BROWSER !== '1'}, async()=>{
+  const {chromium,webkit}=await import('playwright');
+  const {createServer}=await import('vite');
+  const server=await createServer({configFile:false,server:{host:'127.0.0.1',port:0,hmr:false}});
+  await server.listen();
+  const browser=await (process.env.TERMINAL_STREAM_ENGINE==='webkit' ? webkit.launch({headless:true}) : chromium.launch({headless:true,channel:'chrome'})).catch(async error=>{await server.close();throw error;});
+  try {
+    for (const lazy of [false, true]) {
+      const page=await browser.newPage({viewport:{width:1220,height:800}});
+      const errors:string[]=[];page.on('pageerror',e=>errors.push(e.message));
+      await page.addInitScript(lazy=>{
+        const w=window as any;
+        const generation='rolling-g';
+        const history:any={state:'recording',reason:'session_rolling',retainedFromFrame:50,durableFrame:52,lastFrame:54};
+        const session:any={id:'native',title:'Rodante',kind:'fixture',transport:'pty',status:'running',cwd:'/synthetic',rows:20,cols:120,terminalStream:{generation,history}};
+        const out=(index:number,text:string)=>({index,kind:'output',data:btoa(text)});
+        const batch=(frames:any[])=>JSON.stringify({method:'jauria/terminalFrames',params:{generation,frames}});
+        const marker=(first:number,last:number)=>JSON.stringify({firstSeq:first,lastSeq:last,reason:'session_rolling_history_trim'});
+        // Interleaved with another session: one marker per run, all before the retained frames.
+        const events:any[]=[
+          {seq:2,sessionId:'native',kind:'purged',data:marker(1,2)},
+          {seq:3,sessionId:'other',kind:'state',data:JSON.stringify({status:'running'})},
+          {seq:5,sessionId:'native',kind:'purged',data:marker(4,5)},
+          {seq:6,sessionId:'native',kind:'provider',data:batch([out(50,'cincuenta\r\n'),out(51,'cincuenta y uno\r\n'),out(52,'cincuenta y dos\r\n')])},
+        ];
+        const frames=[out(53,'cincuenta y tres\r\n'),out(54,'cincuenta y cuatro\r\n')];
+        const inputs:any[]=[];let evidence:any;
+        const status=()=>structuredClone({pid:5,generation,terminalStreamVersion:1,normalTerminalVersion:1,...(lazy?{sessionEventsVersion:1}:{}),sessions:[session],lastSeq:6});
+        Object.defineProperty(document,'hasFocus',{value:()=>false});
+        const page=(list:any[],after:number,limit:number)=>{const rest=list.filter(e=>e.seq>after);const slice=rest.slice(0,limit);return{events:slice,lastSeq:slice.length?slice.at(-1).seq:after,hasMore:rest.length>slice.length};};
+        w.rollingFixture={inputs,snapshot:()=>evidence};
+        w.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'}},async invoke(cmd:string,args:any){
+          if(cmd==='connect_runner')return{dataDir:'/synthetic-rolling',socket:'/synthetic',status:status(),smoke:true};
+          if(cmd==='probe_tools')return[];
+          if(cmd==='record_ui_evidence'){evidence=args.payload;return;}
+          if(cmd.startsWith('plugin:'))return cmd==='plugin:event|listen'?1:undefined;
+          if(cmd==='runner_request'){
+            const op=args.op,a=args.args;
+            if(op==='status')return{ok:true,result:status()};
+            if(op==='events')return{ok:true,result:page(events,a.after,a.limit)};
+            if(op==='session_events')return{ok:true,result:page(events.filter(e=>e.sessionId===a.id),a.after,a.limit)};
+            if(op==='terminal_live')return{ok:true,result:structuredClone({generation,frames:frames.filter(f=>f.index>a.after),gap:a.after+1<53?{firstFrame:a.after+1,lastFrame:52}:null,firstFrame:53,lastFrame:54,durableFrame:52,hasMore:false,session,history})};
+            if(op==='input'){inputs.push(a);return{ok:true,result:{}};}
+            if(op==='resize')return{ok:true,result:{rows:a.rows,cols:a.cols}};
+            if(op==='telemetry')return{ok:true,result:{}};
+            throw new Error(`Unexpected RPC ${op}`);
+          }
+          throw new Error(`Unexpected invoke ${cmd}`);
+        }};
+      }, lazy);
+      const lines=()=>page.evaluate(()=>String((window as any).rollingFixture.snapshot()?.sessions[0].lastLines.join('|')));
+      const line='[Se descartó la salida más antigua de esta sesión para seguir guardando la nueva.]';
+      const expectView=async(what:string)=>{
+        await page.waitForFunction(()=>String((window as any).rollingFixture.snapshot()?.sessions[0].lastLines).includes('cincuenta y cuatro'));
+        const text=await lines();
+        assert.equal(text.split(line).length-1,1,`${what}: one line for every marker: ${text}`);
+        assert.ok(text.indexOf(line)<text.indexOf('cincuenta|')&&text.indexOf('cincuenta y dos')<text.indexOf('cincuenta y tres'),`${what}: ${text}`);
+        for(const word of ['cincuenta|','cincuenta y uno','cincuenta y dos','cincuenta y tres','cincuenta y cuatro']) assert.equal(text.split(word).length-1,1,`${what}: ${word} once: ${text}`);
+        assert.doesNotMatch(text,/Falta aquí un tramo|Historial eliminado/,what);
+        assert.doesNotMatch(await page.locator('.session-state').first().textContent()??'',/desincronizada|incompleto|parcial/,what);
+        const notice=await page.locator('#notice').isVisible()?await page.locator('#notice-text').textContent():'';
+        assert.doesNotMatch(notice??'',/desincronizada|Historial incompleto|parcial/,`${what}: ${notice}`);
+      };
+      await page.goto(server.resolvedUrls!.local[0]);
+      await expectView(lazy?'catch-up through session_events':'global replay');
+      await page.locator('.pane:nth-child(1) .pane-menu > summary').click();
+      await page.locator('.pane:nth-child(1) [data-action="rebuild"]').click();
+      await page.waitForFunction(()=>document.querySelector('#notice-text')?.textContent==='Rodante: vista reconstruida con la salida guardada; la más antigua se descartó para seguir guardando la nueva.');
+      await page.waitForFunction(line=>String((window as any).rollingFixture.snapshot()?.sessions[0].lastLines[0]).startsWith(line),line,{timeout:5000}).catch(async()=>assert.fail(`rebuild: the line is at the top: ${await lines()}`));
+      await expectView('rebuild');
+      assert.deepEqual(await page.evaluate(()=>(window as any).rollingFixture.inputs),[],'nothing reaches the session');
+      assert.deepEqual(errors,[]);
+      await page.close();
+    }
   } finally {await browser.close();await server.close();}
 });
 
