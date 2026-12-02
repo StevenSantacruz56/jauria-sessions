@@ -108,6 +108,10 @@ export const rollingMarkerText = '\r\n[Se descartó la salida más antigua de es
 export function isRollingMarker(data: string): boolean {
   try { return (JSON.parse(data) as { reason?: unknown })?.reason === rollingMarkerReason; } catch { return false; }
 }
+/** The first frame a rolling marker says the archive kept (1.4.1 markers carry it; older ones do not). */
+export function rollingRetainedFrom(data: string): number | undefined {
+  try { const value = (JSON.parse(data) as { retainedFromFrame?: unknown })?.retainedFromFrame; return integer(value, 1) ? value : undefined; } catch { return undefined; }
+}
 /** The runner keeps archiving after dropping this session's oldest output: informational, never a warning. */
 export function isRollingHistory(history?: TerminalHistory): boolean {
   return !!history && history.reason === 'session_rolling' && ['recording', 'incomplete', 'complete'].includes(history.state);

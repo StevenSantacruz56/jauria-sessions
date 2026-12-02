@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { TerminalStreamCursor, purgedMarkerText, HistoryQuotaWarnings, historyUsage, deferTerminalGap, terminalFramesPayload, terminalGapNotice, validateFrames, historyLabel, historyReasonLabel, isLocalHistoryLimit, isRollingHistory, isRollingMarker, isQuietHistory, rollingMarkerText, type TerminalFrame } from '../src/terminal-stream.ts';
+import { TerminalStreamCursor, purgedMarkerText, HistoryQuotaWarnings, historyUsage, deferTerminalGap, terminalFramesPayload, terminalGapNotice, validateFrames, historyLabel, historyReasonLabel, isLocalHistoryLimit, isRollingHistory, isRollingMarker, isQuietHistory, rollingMarkerText, rollingRetainedFrom, type TerminalFrame } from '../src/terminal-stream.ts';
 const resize = (index = 1): TerminalFrame => ({index,kind:'resize',data:{rows:24,cols:80}});
 const output = (index: number): TerminalFrame => ({index,kind:'output',data:btoa('\x1b[6n')});
 test('history reasons use plain Spanish and never echo unknown backend codes',()=>{
@@ -30,6 +30,9 @@ test('a rolling trim (1.4.1) prints its own line, is labelled plainly and is nev
   assert.equal(purgedMarkerText(rolling), rollingMarkerText);
   assert.equal(rollingMarkerText, '\r\n[Se descartó la salida más antigua de esta sesión para seguir guardando la nueva.]\r\n');
   assert.equal(isRollingMarker(rolling), true);
+  assert.equal(rollingRetainedFrom(rolling), undefined, 'older markers do not carry it');
+  assert.equal(rollingRetainedFrom(JSON.stringify({firstSeq:2,lastSeq:9,reason:'session_rolling_history_trim',retainedFromFrame:150})), 150);
+  assert.equal(rollingRetainedFrom('not json'), undefined);
   for (const data of [JSON.stringify({firstSeq:2,lastSeq:9,reason:'automatic_history_purge'}), '{}', 'not json']) assert.equal(isRollingMarker(data), false);
   assert.equal(historyReasonLabel('session_rolling'), 'Se descartó la salida más antigua para seguir guardando la nueva');
   for (const state of ['recording', 'incomplete'] as const) {
@@ -401,11 +404,12 @@ test('real browser: a session trimmed by the runner shows one line, then its ret
       await page.addInitScript(lazy=>{
         const w=window as any;
         const generation='rolling-g';
-        const history:any={state:'recording',reason:'session_rolling',retainedFromFrame:50,durableFrame:52,lastFrame:54};
+        // A stale status (Codex review r2): the runner trimmed again after it; the markers carry the real start.
+        const history:any={state:'recording',reason:'session_rolling',retainedFromFrame:40,durableFrame:52,lastFrame:54};
         const session:any={id:'native',title:'Rodante',kind:'fixture',transport:'pty',status:'running',cwd:'/synthetic',rows:20,cols:120,terminalStream:{generation,history}};
         const out=(index:number,text:string)=>({index,kind:'output',data:btoa(text)});
         const batch=(frames:any[])=>JSON.stringify({method:'jauria/terminalFrames',params:{generation,frames}});
-        const marker=(first:number,last:number)=>JSON.stringify({firstSeq:first,lastSeq:last,reason:'session_rolling_history_trim'});
+        const marker=(first:number,last:number)=>JSON.stringify({firstSeq:first,lastSeq:last,reason:'session_rolling_history_trim',retainedFromFrame:50});
         // Interleaved with another session: one marker per run, all before the retained frames.
         const events:any[]=[
           {seq:2,sessionId:'native',kind:'purged',data:marker(1,2)},

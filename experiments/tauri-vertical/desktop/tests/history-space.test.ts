@@ -163,6 +163,17 @@ test('rebuild of a session trimmed by the runner keeps only the retained frames 
   assert.equal(into.purged, true);
   assert.equal(into.rolled, false);
   assert.equal(into.marker, explicit);
+  assert.deepEqual(into.frames, [], 'purged output is never painted again (Codex review r2)');
+});
+
+test('a purge that lands during a rebuild drops the frames of earlier pages, even when its marker covers only later runs (Codex review r2)', () => {
+  const batch = (frames: unknown[]) => JSON.stringify({ method: 'jauria/terminalFrames', params: { generation: 'g', frames } });
+  const into: ArchivedFrames = { frames: [], purged: false, trimmed: false };
+  collectArchivedFrames(into, { seq: 3, sessionId: 'a', kind: 'provider', data: batch([{ index: 1, kind: 'resize', data: { rows: 24, cols: 80 } }, { index: 2, kind: 'output', data: btoa('page one') }]) }, 'a', 'g');
+  // Page two, after «Borrar salida…»: the markers of runs already read sit behind the cursor.
+  collectArchivedFrames(into, { seq: 9, sessionId: 'a', kind: 'purged', data: '{"firstSeq":7,"lastSeq":9,"reason":"automatic_history_purge"}' }, 'a', 'g');
+  assert.deepEqual(into.frames, []);
+  assert.equal(into.purged, true);
 });
 
 test('rebuild collects one generation in order, ignores other sessions and flags purged ranges', () => {

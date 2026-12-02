@@ -11,7 +11,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { mountCodexConversation } from './codex-conversation';
 import './codex-conversation.css';
 import { validateSequence } from './events';
-import { TerminalStreamCursor, purgedMarkerText, isLocalHistoryLimit, isQuietHistory, isRollingMarker, deferTerminalGap, terminalFramesPayload, terminalGapNotice, terminalGapLabel, historyLabel, historyReasonLabel, type TerminalStream, type TerminalFrame, type TerminalGap, type TerminalHistory } from './terminal-stream';
+import { TerminalStreamCursor, purgedMarkerText, isLocalHistoryLimit, isQuietHistory, isRollingMarker, rollingRetainedFrom, deferTerminalGap, terminalFramesPayload, terminalGapNotice, terminalGapLabel, historyLabel, historyReasonLabel, type TerminalStream, type TerminalFrame, type TerminalGap, type TerminalHistory } from './terminal-stream';
 import { mountTelemetry } from './telemetry';
 import { AutoPurgeNotices, HistorySpaceAlerts, historyAlertText, historyFill, historyFillLine, historyMeaning, staleHistoryAlert, freedPart, type HistoryRetention } from './history-space';
 import { mountFreeSpace } from './free-space';
@@ -1332,7 +1332,8 @@ async function applyArchiveEvent(event: Event, batch: ArchiveBatch, historical: 
     if (view) view.purgedSeen = true;
     // The runner's rolling trim (1.4.1) kept the newer frames: the jump to them is said by this line, not a hole.
     if (view && isRollingMarker(event.data)) {
-      const retained = streamMetadata(view.session)?.history?.retainedFromFrame ?? 0;
+      // The marker's own start: the window's status may predate a trim made while it reads.
+      const retained = rollingRetainedFrom(event.data) ?? streamMetadata(view.session)?.history?.retainedFromFrame ?? 0;
       if (view.stream) view.stream.expectTrim(retained); else view.trimPending = retained;
     }
     // A purge leaves one marker per run of adjacent rows, so a session interleaved with others gets
@@ -1502,7 +1503,7 @@ async function rebuildView(view: View) {
       const text = purgedMarkerText(archive.marker);
       await new Promise<void>(resolve => view.term.write(text.replace(/^\r\n/, ''), resolve));
       view.purgedText = text;
-      if (archive.rolled) view.stream.expectTrim(streamMetadata(view.session)?.history?.retainedFromFrame);
+      if (archive.rolled) view.stream.expectTrim(rollingRetainedFrom(archive.marker) ?? streamMetadata(view.session)?.history?.retainedFromFrame);
     }
     await consumeNativeNow(view, generation, archive.frames, true, null, true);
     const metadata = view.session.terminalStream;

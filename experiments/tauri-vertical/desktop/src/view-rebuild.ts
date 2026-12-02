@@ -28,11 +28,14 @@ export function collectArchivedFrames(into: ArchivedFrames, event: Event, id: st
     // A rolling trim only drops a prefix: anything read before its marker (a trim that ran
     // during this read) is older than what it keeps, so the result restarts there.
     into.marker = event.data;
-    if (isRollingMarker(event.data)) {
-      into.rolled = true;
-      for (const frame of into.frames) if (frame.kind === 'output') sizes.chars -= frame.data.length;
-      into.frames = [];
-    } else { into.purged = true; into.rolled = false; }
+    // Either kind of marker drops what was gathered so far. A rolling trim keeps only what follows
+    // its markers. An explicit or automatic purge always removes ALL saved output of the session, and
+    // a purge that ran during this read leaves the markers of runs already read behind the cursor:
+    // only dropping everything guarantees that no purged output is painted again.
+    for (const frame of into.frames) if (frame.kind === 'output') sizes.chars -= frame.data.length;
+    into.frames = [];
+    if (isRollingMarker(event.data)) into.rolled = true;
+    else { into.purged = true; into.rolled = false; }
     return;
   }
   if (event.kind !== 'provider') return;

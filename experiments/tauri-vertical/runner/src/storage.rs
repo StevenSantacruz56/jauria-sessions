@@ -139,7 +139,20 @@ pub struct Trim {
 }
 
 fn is_rolling_marker(data: &str) -> bool {
-    data.ends_with(&format!(",\"reason\":\"{ROLLING_MARKER_REASON}\"}}"))
+    data.contains(&format!("\"reason\":\"{ROLLING_MARKER_REASON}\""))
+}
+/// A rolling marker's JSON. Beside `purged-ranges-v1`'s firstSeq/lastSeq/reason
+/// it carries `retainedFromFrame` (first frame this trim kept), so a reader does
+/// not depend on a status that a later trim may already have outdated. 1.4.0
+/// and 1.3.3 read only firstSeq/lastSeq of a marker and ignore the rest.
+fn rolling_marker(first: i64, last: i64, retained: Option<u64>) -> String {
+    match retained {
+        Some(r) => format!("{{\"firstSeq\":{first},\"lastSeq\":{last},\"reason\":\"{ROLLING_MARKER_REASON}\",\"retainedFromFrame\":{r}}}"),
+        None => format!("{{\"firstSeq\":{first},\"lastSeq\":{last},\"reason\":\"{ROLLING_MARKER_REASON}\"}}"),
+    }
+}
+fn marker_retained(data: &str) -> Option<u64> {
+    serde_json::from_str::<Value>(data).ok()?["retainedFromFrame"].as_u64()
 }
 
 /// Who removes saved output, recorded in the `purged` marker and the checkpoint.
@@ -563,7 +576,8 @@ impl Store {
         let through = serde_json::from_str::<Value>(&last_data).ok()
             .and_then(|v| v["params"]["frames"].as_array().and_then(|f| f.last()).and_then(|f| f["index"].as_u64()))
             .unwrap_or(0);
-        validate_event(id,"purged",&format!("{{\"firstSeq\":{},\"lastSeq\":{},\"reason\":\"{ROLLING_MARKER_REASON}\"}}",i64::MIN,i64::MIN))?;
+        validate_event(id,"purged",&rolling_marker(i64::MIN,i64::MIN,Some(u64::MAX)))?;
+        let retained = (through > 0).then(|| through + 1);
         let mut index = 0;
         let mut first_run = true;
         while index < selected.len() {
@@ -583,7 +597,7 @@ impl Store {
                 }
                 first_run = false;
             }
-            let marker = format!("{{\"firstSeq\":{first},\"lastSeq\":{last},\"reason\":\"{ROLLING_MARKER_REASON}\"}}");
+            let marker = rolling_marker(first, last, retained);
             if first < last { tx.prepare_cached("DELETE FROM events WHERE seq>=? AND seq<? AND +session_id=? AND kind!='purged'")?.execute(params![first,last,id])?; }
             tx.prepare_cached("UPDATE events SET kind='purged',data=? WHERE seq=? AND +session_id=? AND kind!='purged'")?
                 .execute(params![marker,last,id])?;
@@ -916,13 +930,15 @@ impl Store {
             let mut j = i;
             while j + 1 < rows.len() && rows[j + 1].2 == "purged" && is_rolling_marker(&rows[j + 1].3) { j += 1; }
             let mut last = rows[j].0;
+            let mut retained = marker_retained(&rows[j].3);
             if j + 1 == rows.len() {
                 // The run may go on past this fetch: follow it on the index.
-                let (end, beyond) = self.rolling_run_end(id, last, &kinds)?;
-                last = end; more = beyond;
+                let (end, data, beyond) = self.rolling_run_end(id, last, &kinds)?;
+                if let Some(data) = data { last = end; retained = marker_retained(&data); }
+                more = beyond;
             }
-            out.push((last, id.to_owned(), "purged".into(),
-                format!("{{\"firstSeq\":{first},\"lastSeq\":{last},\"reason\":\"{ROLLING_MARKER_REASON}\"}}")));
+            // The newest trim of the run says where the archive now starts.
+            out.push((last, id.to_owned(), "purged".into(), rolling_marker(first, last, retained)));
             i = j + 1;
         }
         Self::event_page_rows(out, after, limit, more)
@@ -930,7 +946,7 @@ impl Store {
 
     /// Last seq of the run of rolling markers of `id` that continues after
     /// `from`, and whether any event of the session follows it.
-    fn rolling_run_end(&self, id: &str, from: i64, kinds: &[String]) -> Result<(i64, bool)> {
+    fn rolling_run_end(&self, id: &str, from: i64, kinds: &[String]) -> Result<(i64, Option<String>, bool)> {
         let mut next: Option<i64> = None;
         for kind in kinds.iter().filter(|k| *k != "purged") {
             let seq: Option<i64> = self.0.query_row("SELECT MIN(seq) FROM events WHERE session_id=? AND kind=? AND seq>?", params![id, kind, from], |r| r.get(0))?;
@@ -938,12 +954,14 @@ impl Store {
         }
         let mut stmt = self.0.prepare("SELECT seq,data FROM events WHERE session_id=? AND kind='purged' AND seq>? AND seq<? ORDER BY seq")?;
         let mut rows = stmt.query(params![id, from, next.unwrap_or(i64::MAX)])?;
-        let mut last = from;
+        let (mut last, mut data) = (from, None);
         while let Some(r) = rows.next()? {
-            if !is_rolling_marker(&r.get::<_, String>(1)?) { return Ok((last, true)); }
+            let text: String = r.get(1)?;
+            if !is_rolling_marker(&text) { return Ok((last, data, true)); }
             last = r.get(0)?;
+            data = Some(text);
         }
-        Ok((last, next.is_some()))
+        Ok((last, data, next.is_some()))
     }
 
     /// Rolling trim as the archive says it (startup recovery after a crash
@@ -1131,6 +1149,9 @@ mod tests {
         assert_eq!(markers, 10_000, "interleaved: one range per row, as an output-only purge");
         let first: String = db.0.query_row("SELECT data FROM events WHERE session_id='a' AND kind='provider' ORDER BY seq LIMIT 1", [], |r| r.get(0))?;
         assert_eq!(serde_json::from_str::<Value>(&first)?["params"]["frames"][0]["index"], 10_001);
+        // Each marker says where the archive starts after its trim (Codex review r2).
+        let retained: Vec<i64> = db.0.prepare("SELECT DISTINCT json_extract(data,'$.retainedFromFrame') FROM events WHERE session_id='a' AND kind='purged'")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        assert_eq!(retained, [10_001]);
         // The byte target alone also bounds the trim.
         let Trim { rows, bytes, .. } = db.trim_session_output("a", 0, 1)?;
         assert_eq!(rows, 1); assert!(bytes > 0);
@@ -1142,19 +1163,21 @@ mod tests {
         assert_eq!(ranges.len(), 1, "{ranges:?}");
         let range: Value = serde_json::from_str(&ranges[0])?;
         assert_eq!(range["lastSeq"].as_i64().unwrap() - range["firstSeq"].as_i64().unwrap(), 19);
+        assert_eq!(range["retainedFromFrame"], 21, "the folded marker carries the newest trim's start");
         assert_eq!(db.saved_output_rows("c")?, 80);
         // Nothing to trim is a no-op.
         assert_eq!(db.trim_session_output("missing", 5, 5)?, Trim::default());
         Ok(())
     }
 
-    fn rolling(first: i64, last: i64) -> String { format!("{{\"firstSeq\":{first},\"lastSeq\":{last},\"reason\":\"{ROLLING_MARKER_REASON}\"}}") }
+    fn rolling(first: i64, last: i64) -> String { rolling_marker(first, last, Some(first as u64)) }
 
     /// Codex review 1a: markers are bounded. A trim that would take the session
     /// past ROLLING_MARKER_CAP changes nothing and says so.
     #[test]
     fn rolling_trim_refuses_past_the_marker_cap() -> Result<()> {
-        let mut db = Store::open(Path::new(":memory:"))?;
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(&dir.path().join("db"))?;
         for id in ["a", "b"] { db.insert(&json!({"id":id,"title":id,"kind":"fixture","status":"running","rows":24,"cols":80}))?; }
         {
             let tx = db.0.transaction()?;
@@ -1166,7 +1189,10 @@ mod tests {
             tx.commit()?;
         }
         let before = db.saved_output_rows("a")?;
+        // The cap's COUNT runs inside the write transaction: measure it near the cap.
+        let started = std::time::Instant::now();
         assert_eq!(db.trim_session_output("a", 3, 0)?, Trim { capped: true, ..Trim::default() }, "3 more interleaved markers would pass the cap");
+        eprintln!("refused trim with {} markers (COUNT inside the transaction): {:?}", ROLLING_MARKER_CAP - 2, started.elapsed());
         assert_eq!(db.saved_output_rows("a")?, before, "nothing removed");
         assert!(!db.trim_session_output("a", 2, 0)?.capped, "2 more still fit");
         Ok(())
@@ -1212,6 +1238,7 @@ mod tests {
         assert_eq!(synthetic["firstSeq"], 3);
         assert_eq!(synthetic["lastSeq"], seen[0]["seq"]);
         assert_eq!(seen[0]["seq"], 200_001, "the seq of the last real marker");
+        assert_eq!(synthetic["retainedFromFrame"], 200_001, "the retained start of the run's LAST marker");
         assert!(seen[1..11].iter().all(|e| e["kind"] == "provider"));
         assert_eq!(seen[11]["kind"], "purged");
         assert!(seen[11]["data"].as_str().unwrap().contains("explicit_history_purge"), "another reason is never folded in");

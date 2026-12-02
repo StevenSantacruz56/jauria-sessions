@@ -442,7 +442,14 @@ fn per_session_quota_rolls_and_keeps_archiving_new_output() {
 /// from the archive: `session_rolling`, `retainedFromFrame` = first retained
 /// frame, `durableFrame` = last archived frame.
 #[test]
-fn crash_after_a_rolling_trim_recovers_the_trim_from_the_archive() {
+fn crash_after_a_rolling_trim_recovers_the_trim_from_the_archive() { crash_after_rolling_trim(None) }
+
+/// Codex review r2: a loss saved after the trim (here `queue_overflow`) keeps
+/// its reason on recovery; only the retained start comes from the archive.
+#[test]
+fn crash_recovery_keeps_a_saved_loss_reason() { crash_after_rolling_trim(Some("queue_overflow")) }
+
+fn crash_after_rolling_trim(saved_loss: Option<&str>) {
     let mut app = Instance::new();
     let mut live = ready(&app, "crash");
     live.await_durable(&app);
@@ -458,6 +465,13 @@ fn crash_after_a_rolling_trim_recovers_the_trim_from_the_archive() {
     // No lifecycle event since the trim: the saved checkpoint does not know it.
     let saved: String = app.db().query_row("SELECT data FROM events WHERE session_id='crash' AND kind='state' ORDER BY seq DESC LIMIT 1", [], |r| r.get(0)).unwrap();
     assert!(serde_json::from_str::<Value>(&saved).unwrap()["detail"]["terminalStream"]["history"]["retainedFromFrame"].is_null(), "precondition: {saved}");
+    if let Some(reason) = saved_loss {
+        // As if a later loss had been checkpointed before the crash.
+        let mut state: Value = serde_json::from_str(&saved).unwrap();
+        let history = &mut state["detail"]["terminalStream"]["history"];
+        history["state"] = json!("limited"); history["reason"] = json!(reason); history["fromFrame"] = json!(1_000_000);
+        app.db().execute("INSERT INTO events(session_id,kind,data) VALUES('crash','state',?)", [state.to_string()]).unwrap();
+    }
     let child = app.child.as_mut().unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
@@ -477,7 +491,7 @@ fn crash_after_a_rolling_trim_recovers_the_trim_from_the_archive() {
     let session = app.session("crash");
     let history = &session["detail"]["terminalStream"]["history"];
     assert_eq!(history["state"], "unknown_tail", "{session}");
-    assert_eq!(history["reason"], "session_rolling", "{history}");
+    assert_eq!(history["reason"], saved_loss.unwrap_or("session_rolling"), "{history}");
     assert_eq!(history["retainedFromFrame"], frames[0], "{history}");
     assert_eq!(history["durableFrame"], *frames.last().unwrap(), "{history}");
     assert!(history["lastFrame"].as_i64().unwrap() >= *frames.last().unwrap());

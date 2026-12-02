@@ -226,7 +226,11 @@ impl Runner {
                     // saved history unaware of the trim: the archive says it.
                     if let Some((first,last))=db.rolling_archive(session["id"].as_str().unwrap())? {
                         let history=&mut detail["terminalStream"]["history"];
-                        history["reason"]=json!("session_rolling");
+                        // A loss saved after the trim (session_quota at the marker
+                        // cap, io, queue_overflow...) keeps its reason.
+                        if matches!(history["reason"].as_str(),None|Some("")|Some("recording")|Some("session_rolling")) {
+                            history["reason"]=json!("session_rolling");
+                        }
                         match first { Some(first)=>history["retainedFromFrame"]=json!(first), None=>{ if let Some(h)=history.as_object_mut() { h.remove("retainedFromFrame"); } } }
                         history["durableFrame"]=json!(last);
                         if history["lastFrame"].as_u64().unwrap_or(0)<last { history["lastFrame"]=json!(last); }
