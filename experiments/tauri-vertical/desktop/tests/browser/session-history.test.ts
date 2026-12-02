@@ -18,7 +18,7 @@ await server.listen();
 const url = server.resolvedUrls!.local[0];
 
 /** `extra` (1.4.1): closed sessions without saved output (one over the local limit) and one whose ring this runner already dropped. */
-type Options = { lazy: boolean; bulk: number; holdLegacy?: boolean; extra?: boolean; codex?: boolean; fails?: Record<string, number> };
+type Options = { lazy: boolean; bulk: number; holdLegacy?: boolean; extra?: boolean; codex?: boolean; fails?: Record<string, number>; purgeRuns?: boolean };
 
 async function install(page: Page, options: Options) {
   await page.addInitScript(options => {
@@ -37,6 +37,14 @@ async function install(page: Page, options: Options) {
     push('old-frames', 'provider', frames('g0', [{ index: 1, kind: 'resize', data: { rows: 24, cols: 80 } }, ...[1, 2, 3, 4].map(i => ({ index: i + 1, kind: 'output', data: b64(`OLDF-${i}\r\n`) }))]));
     for (let i = 1; i <= 5; i++) push('legacy-live', 'output', b64(`LEG-${i}\r\n`));
     for (let i = 0; i < options.bulk; i++) push('bulk', 'output', b64(`BULK-${i}\r\n`));
+    if (options.purgeRuns) {
+      // A purged session interleaved with others: one marker per run of adjacent rows (1.4.1 incident: 591).
+      const marker = (reason: string) => JSON.stringify({ firstSeq: 1, lastSeq: 1, reason });
+      for (let i = 0; i < 40; i++) { push('runs', 'purged', marker('explicit_history_purge')); push('bulk', 'output', b64(`OTHER-${i}\r\n`)); if (i === 20) push('runs', 'state', JSON.stringify({ id: 'runs', status: 'exited', rows: 24, cols: 80 })); }
+      push('runs', 'output', b64('RUNS-MID\r\n'));
+      for (let i = 0; i < 3; i++) push('runs', 'purged', marker('explicit_history_purge'));
+      for (let i = 0; i < 5; i++) push('runs', 'purged', marker('automatic_history_purge'));
+    }
     if (options.extra) {
       push('empty', 'state', JSON.stringify({ id: 'empty', status: 'exited' }));
       push('evicted', 'provider', frames(generation, [{ index: 1, kind: 'resize', data: { rows: 24, cols: 80 } }, ...[1, 2, 3].map(i => ({ index: i + 1, kind: 'output', data: b64(`EVICTED-${i}\r\n`) }))]));
@@ -54,6 +62,7 @@ async function install(page: Page, options: Options) {
       { ...base, id: 'old-output', title: 'Formato antiguo', status: 'exited' },
       { ...base, id: 'old-frames', title: 'Marcos guardados', status: 'exited', detail: { terminalStream: { generation: 'g0', history: { state: 'complete', durableFrame: 5, lastFrame: 5 } } } },
       { ...base, id: 'bulk', title: 'Grande', status: 'exited' },
+      ...(options.purgeRuns ? [{ ...base, id: 'runs', title: 'Purgada a tramos', status: 'exited' }] : []),
       ...(options.extra ? [
         { ...base, id: 'empty', title: 'Sin salida', status: 'exited' },
         { ...base, id: 'full', title: 'Historial lleno', status: 'exited', terminalStream: { generation: 'g0', history: { state: 'limited', reason: 'session_quota', durableFrame: 0, lastFrame: 0 } } },
@@ -305,6 +314,17 @@ try {
         await page.waitForTimeout(4000);
         assert.equal(await reads(), 4, 'nothing more on its own');
         assert.equal(await page.locator('#connection-state').textContent(), 'Conectado');
+      });
+
+      await t.test('consecutive purge markers of one reason print once; output between them, or another reason, prints the next (1.4.1)', async () => {
+        const page = await open({ lazy: true, bulk: 30, purgeRuns: true });
+        await openHistory(page, 'runs');
+        await page.waitForFunction(() => document.querySelector('#history-terminal .xterm-rows')?.textContent?.includes('eliminada automáticamente'), undefined, { timeout: 10000 });
+        const text = await historyText(page);
+        assert.equal(count(text, 'eliminado explícitamente'), 2, text);
+        assert.equal(count(text, 'eliminada automáticamente'), 1, text);
+        assert.ok(text.indexOf('eliminado explícitamente') < text.indexOf('RUNS-MID') && text.indexOf('RUNS-MID') < text.lastIndexOf('eliminado explícitamente'), text);
+        assert.equal(await note(page), null, 'a purge keeps its own line; no empty note');
       });
 
       await t.test('a session that ended in this runner and whose ring was dropped reads its output from the archive (archivedOnly)', async () => {

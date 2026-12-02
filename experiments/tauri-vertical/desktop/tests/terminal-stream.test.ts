@@ -422,6 +422,67 @@ test('real browser: a background view never paints a frame twice when its ring a
   } finally {await browser.close();await server.close();}
 });
 
+// 1.4.1 incident: a long Claude Code session (tens of thousands of frames) stayed on «Recuperando salida
+// guardada…». Its view starts behind a 4096-frame ring, so it catches up from the archive while the session
+// keeps printing. Each frame used to wait for its own xterm callback (one timer turn, ~2.5–4 ms): 8192 frames
+// took 20–34 s and, at 1000 frames/s, catch-up never ended.
+test('real browser: a live session with a large saved history leaves catch-up while it keeps printing', {timeout:60000,skip:process.env.TERMINAL_STREAM_BROWSER !== '1'}, async()=>{
+  const {chromium,webkit}=await import('playwright');
+  const {createServer}=await import('vite');
+  const server=await createServer({configFile:false,logLevel:'error',server:{host:'127.0.0.1',port:0,hmr:false}});
+  await server.listen();
+  const browser=await (process.env.TERMINAL_STREAM_ENGINE==='webkit' ? webkit.launch({headless:true}) : chromium.launch({headless:true,channel:'chrome'})).catch(async error=>{await server.close();throw error;});
+  try {
+    const page=await browser.newPage({viewport:{width:1220,height:800}});
+    const errors:string[]=[];page.on('pageerror',e=>errors.push(e.message));
+    await page.addInitScript(()=>{
+      const w=window as any;const generation='large-g';const saved=8192,ring:any[]=[],events:any[]=[];let row:any[]=[];let evidence:any;
+      const history:any={state:'recording',durableFrame:saved,lastFrame:saved};
+      const session:any={id:'large',title:'Larga',kind:'fixture',transport:'pty',status:'running',cwd:'/synthetic',rows:24,cols:80,terminalStream:{generation,history}};
+      const flush=()=>{if(row.length)events.push({seq:events.length+1,sessionId:'large',kind:'provider',data:JSON.stringify({method:'jauria/terminalFrames',params:{generation,frames:row}})});row=[];};
+      // The runner archives at most 64 frames per row and keeps the last 4096 frames in the ring.
+      const add=(index:number)=>{const f=index===1?{index,kind:'resize',data:{rows:24,cols:80}}:{index,kind:'output',data:btoa(`<${index}>\r\n`)};ring.push(f);if(ring.length>4096)ring.shift();row.push(f);if(row.length===64)flush();};
+      for(let i=1;i<=saved;i++)add(i);flush();
+      const status=()=>structuredClone({pid:7,generation,terminalStreamVersion:1,normalTerminalVersion:1,sessionEventsVersion:1,sessions:[session],lastSeq:events.length});
+      Object.defineProperty(document,'hasFocus',{value:()=>false});
+      w.largeFixture={snapshot:()=>evidence,history,
+        // 1000 frames per second, archived at once (durable), as a busy TUI would print them.
+        start(){setInterval(()=>{for(let k=0;k<100;k++){history.lastFrame++;add(history.lastFrame);}flush();history.durableFrame=history.lastFrame;},100);}};
+      w.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'}},async invoke(cmd:string,a:any){
+        if(cmd==='connect_runner'){w.largeFixture.start();return{dataDir:'/synthetic-large',socket:'/synthetic',status:status(),smoke:true};}
+        if(cmd==='probe_tools')return[];
+        if(cmd==='record_ui_evidence'){evidence=a.payload;return;}
+        if(cmd.startsWith('plugin:'))return cmd==='plugin:event|listen'?1:undefined;
+        if(cmd!=='runner_request')throw new Error(`Unexpected invoke ${cmd}`);
+        const args=a.args;
+        if(a.op==='status')return{ok:true,result:status()};
+        if(a.op==='telemetry')return{ok:true,result:{}};
+        if(a.op==='resize')return{ok:true,result:{rows:args.rows,cols:args.cols}};
+        if(a.op==='input')return{ok:true,result:{}};
+        if(a.op==='events'||a.op==='session_events'){
+          const rest=events.filter(e=>e.seq>args.after),slice=rest.slice(0,a.op==='events'?args.limit:16);
+          return{ok:true,result:{events:slice,lastSeq:slice.length?slice.at(-1).seq:args.after,hasMore:rest.length>slice.length}};
+        }
+        if(a.op==='terminal_live'){
+          const first=ring[0].index,after=args.after,list=ring.filter(f=>f.index>after).slice(0,64);
+          return{ok:true,result:structuredClone({generation,frames:list,gap:after+1<first?{firstFrame:after+1,lastFrame:first-1}:null,firstFrame:first,lastFrame:history.lastFrame,durableFrame:history.durableFrame,hasMore:list.length>0&&list.at(-1).index<history.lastFrame,session,history})};
+        }
+        throw new Error(`Unexpected RPC ${a.op}`);
+      }};
+    });
+    await page.goto(server.resolvedUrls!.local[0]);
+    await page.waitForFunction(()=>document.querySelector('.session-state')?.textContent?.includes('Recuperando salida guardada'),undefined,{timeout:20000});
+    await page.waitForFunction(()=>!document.querySelector('.session-state')?.textContent?.includes('Recuperando salida guardada'),undefined,{timeout:15000});
+    // Past the saved history, painted in order and once each.
+    await page.waitForFunction(()=>{const lines=(window as any).largeFixture.snapshot()?.sessions[0]?.lastLines??[];return lines.some((l:string)=>Number(/<(\d+)>/.exec(l)?.[1])>8192);},undefined,{timeout:15000});
+    const lines:string[]=(await page.evaluate(()=>(window as any).largeFixture.snapshot().sessions[0].lastLines)).filter((l:string)=>l.trim());
+    const indexes=lines.map(l=>Number(/^<(\d+)>$/.exec(l.trim())?.[1]));
+    assert.ok(indexes.every((n,i)=>Number.isInteger(n)&&(i===0||n===indexes[i-1]+1)),lines.join('|'));
+    assert.doesNotMatch(await page.locator('.session-state').first().textContent()??'',/desincronizada|incompleto/);
+    assert.deepEqual(errors,[]);
+  } finally {await browser.close();await server.close();}
+});
+
 test('quota warnings consider row saturation independently of bytes and rearm with hysteresis',()=>{
   const quota=new HistoryQuotaWarnings();
   const retention={outputEncodedBytes:17,maxOutputEncodedBytes:100,eventRows:100,outputRowLimit:100};
