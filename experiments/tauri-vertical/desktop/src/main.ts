@@ -2557,14 +2557,15 @@ async function probeToolsOnce(seq: number, explicit: boolean) {
   const button = $<HTMLButtonElement>('#probe'); button.disabled = true;
   if (explicit) { for (const kind of ['codex', 'claude'] as const) toolState[kind] = 'checking'; refresh(); }
   try {
-    const tools = await invoke<{ tool: string; available: boolean; path?: string; version?: string }[]>('probe_tools');
+    const tools = await invoke<{ tool: string; available: boolean; path?: string; version?: string; timedOut?: boolean }[]>('probe_tools');
     if (seq !== probeSeq) return;
     // Versions only: paths stay out of the interface.
-    text('#tools', ['claude', 'codex'].map(kind => { const tool = tools.find(t => t.tool === kind); return `${providerLabel(kind)}: ${tool?.available ? (tool.version ?? 'disponible').replace(/\s*\(.*\)\s*$/, '') : 'no encontrado'}`; }).join(' · '));
+    // A CLI that did not answer in time (e.g. just after it updated itself) is unverified, not missing: it does not block opening.
+    text('#tools', ['claude', 'codex'].map(kind => { const tool = tools.find(t => t.tool === kind); return `${providerLabel(kind)}: ${tool?.available ? (tool.version ?? 'disponible').replace(/\s*\(.*\)\s*$/, '') : tool?.timedOut ? 'no respondió a tiempo' : 'no encontrado'}`; }).join(' · '));
     for (const kind of ['codex', 'claude'] as const) {
       const tool = tools.find(t => t.tool === kind);
-      toolState[kind] = tool?.available ? 'available' : 'missing';
-      text(`#welcome-${kind}`, `${providerLabel(kind)} · ${tool?.available ? 'CLI disponible' : 'CLI no instalada'}`);
+      toolState[kind] = tool?.available ? 'available' : tool?.timedOut ? 'unknown' : 'missing';
+      text(`#welcome-${kind}`, `${providerLabel(kind)} · ${tool?.available ? 'CLI disponible' : tool?.timedOut ? 'CLI sin verificar' : 'CLI no instalada'}`);
     }
   } catch (e) {
     if (seq !== probeSeq) return;
