@@ -4,9 +4,9 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 ## [Unreleased]
 
-## [1.4.1] - 2026-11-30
+## [1.4.2] - 2026-12-04
 
-Historial local que avisa antes de llenarse y se libera solo, sesiones vivas primero al conectar, vínculo de Pulso corregido al continuar una conversación y CPU como porcentaje del equipo. Compatibilidad y verificación en [las notas de 1.4.1](docs/RELEASE_1.4.1.md).
+Historial local que avisa antes de llenarse y se libera solo, sesiones vivas primero al conectar, vínculo de Pulso corregido al continuar una conversación y CPU como porcentaje del equipo. Compatibilidad y verificación en [las notas de 1.4.2](docs/RELEASE_1.4.2.md). La 1.4.1 se preparó pero no llegó a publicarse: todo lo suyo sale en esta versión, junto con los arreglos de terminal y de Nueva sesión de abajo.
 
 ### Uso y recursos
 
@@ -33,6 +33,12 @@ Historial local que avisa antes de llenarse y se libera solo, sesiones vivas pri
 - **La lectura del historial de una sesión se reintenta sola** (hasta tres veces, desde donde quedó) si falla de forma transitoria; antes quedaba en error hasta volver a seleccionar la sesión.
 - El menú «…» de la vista Historial muestra sus acciones completas en lugar de una franja.
 - «Borrar salida…» tarda menos cuando la salida de la sesión está intercalada con la de otras.
+
+### Terminal y Nueva sesión
+
+- **Corregido: texto encimado en el terminal** cuando dos lecturas del historial pintaban a la vez la misma vista; ahora cada vista consume sus fragmentos de uno en uno.
+- **Corregido: una pestaña se quedaba cargando el historial completo** de una sesión larga. Al ponerse al día, la vista escribe por lotes y espera al terminal cada 4 MiB en lugar de en cada fragmento: 93.704 fragmentos pasaron de unos 430 s a 7 s. Varias purgas seguidas se muestran en una sola línea.
+- **Corregido: «Claude Code no está instalado» justo después de que el CLI se actualiza solo.** La comprobación daba 3 s a `--version` y tomaba cualquier demora como CLI ausente. Ahora reintenta una vez con 15 s y, si sigue sin respuesta, lo muestra como «CLI sin verificar» y deja abrir la sesión.
 
 ### Conexión
 
