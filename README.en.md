@@ -6,7 +6,7 @@ Jauria is a macOS desktop app for managing **Claude Code, OpenAI Codex and zsh t
 
 > **Coming from 1.3.3:** that app cannot save **Configuración** against its own runner; 1.4.0 fixes that (see the [changelog](CHANGELOG.md)).
 
-**Version 1.4.1** — read the [1.4.1 notes](docs/RELEASE_1.4.1.md) and the [1.4.0 notes](docs/RELEASE_1.4.0.md) for the interface (both Spanish). 1.4.1 warns before the local history fills up, frees the saved output of the oldest ended sessions automatically, and fixes the Pulso link of a continued conversation. The latest published [GitHub release](https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.4.1) is 1.4.1, with source and a verified Apple Silicon DMG. The app is unsigned for Developer ID distribution and is not notarized; read the [installation limits](docs/INSTALLATION.md) before downloading. Original code is licensed under [GPL-3.0-only](LICENSE). The app declares macOS 11.0 as its minimum, with testing limited to the current development Mac. Intel, Linux and Windows are not supported by this release.
+**Version 1.4.2** — read the [1.4.2 notes](docs/RELEASE_1.4.2.md) and the [1.4.0 notes](docs/RELEASE_1.4.0.md) for the interface (both Spanish). 1.4.2 warns before the local history fills up, frees the saved output of the oldest ended sessions automatically, and fixes the Pulso link of a continued conversation. The latest published [GitHub release](https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.4.2) is 1.4.2, with source and a verified Apple Silicon DMG. The app is unsigned for Developer ID distribution and is not notarized; read the [installation limits](docs/INSTALLATION.md) before downloading. Original code is licensed under [GPL-3.0-only](LICENSE). The app declares macOS 11.0 as its minimum, with testing limited to the current development Mac. Intel, Linux and Windows are not supported by this release.
 
 ## What you can do
 
@@ -43,7 +43,7 @@ Explicit **OSC 7501** reports appear in the sidebar, the session tab and the pan
 
 The board uses bounded snapshots with counts and pages per column, with no hidden Pulso polling. Existing storage budgets and consistent SQLite backup guidance still apply. Read the [Pulso guide](docs/PULSO.md), [Herdr review and decisions](docs/HERDR_REVIEW.md), [1.3.1 activity implementation](docs/RELEASE_1.3.1.md), and [1.4.0 release notes](docs/RELEASE_1.4.0.md) (Spanish).
 
-The published **1.4.1** DMG is verified with a SHA-256 checksum and JSON receipt; its test results and known limits are in [its notes](docs/RELEASE_1.4.1.md#verificación-de-la-entrega); see also [the activity implementation](docs/RELEASE_1.3.1.md) and [earlier Pulso validation](docs/PULSO_VALIDATION_1.3.0.md).
+The published **1.4.2** DMG is verified with a SHA-256 checksum and JSON receipt; its test results and known limits are in [its notes](docs/RELEASE_1.4.2.md#verificación-de-la-entrega); see also [the activity implementation](docs/RELEASE_1.3.1.md) and [earlier Pulso validation](docs/PULSO_VALIDATION_1.3.0.md).
 
 See the [screenshots and full usage guide](README.md#capturas). All screenshots below show the 1.4.0 interface with synthetic data: no real profile, session, path or task.
 
@@ -75,7 +75,7 @@ See the [screenshots and full usage guide](README.md#capturas). All screenshots 
 
 ## Install and start
 
-The [v1.4.1 GitHub release](https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.4.1) includes source, `Jauria_1.4.1_aarch64_unsigned.dmg`, `SHA256SUMS`, and a JSON receipt. Verify the checksum before use. The app lacks a Developer ID signature and notarization, so macOS may block it. Do not disable Gatekeeper or remove quarantine; if blocked, wait for a signed and notarized build. See the [installation and update guide](docs/INSTALLATION.md).
+The [v1.4.2 GitHub release](https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.4.2) includes source, `Jauria_1.4.2_aarch64_unsigned.dmg`, `SHA256SUMS`, and a JSON receipt. Verify the checksum before use. The app lacks a Developer ID signature and notarization, so macOS may block it. Do not disable Gatekeeper or remove quarantine; if blocked, wait for a signed and notarized build. See the [installation and update guide](docs/INSTALLATION.md).
 
 Jauria itself does not require Rust or Node to run from an app bundle. Provider CLIs must be installed and authenticated separately. This release expects Codex at `/opt/homebrew/bin/codex` and Claude Code at `~/.local/bin/claude`; Terminal uses `/bin/zsh -il`.
 
@@ -114,4 +114,4 @@ The build also runs the browser suites, which need Google Chrome and Playwright 
 
 ## Project status and security
 
-Read the [changelog](CHANGELOG.md), [1.4.1 notes](docs/RELEASE_1.4.1.md), [1.4.0 notes](docs/RELEASE_1.4.0.md), [1.3.3 notes](docs/RELEASE_1.3.3.md), [security policy](SECURITY.md), and [publication readiness review](docs/PUBLICATION_READINESS.md). Local tests and a scoped exposure review do not certify that the software is free of vulnerabilities. Discovery and citations in search-assisted tools are not guaranteed; see [DISCOVERABILITY.md](docs/DISCOVERABILITY.md).
+Read the [changelog](CHANGELOG.md), [1.4.2 notes](docs/RELEASE_1.4.2.md), [1.4.0 notes](docs/RELEASE_1.4.0.md), [1.3.3 notes](docs/RELEASE_1.3.3.md), [security policy](SECURITY.md), and [publication readiness review](docs/PUBLICATION_READINESS.md). Local tests and a scoped exposure review do not certify that the software is free of vulnerabilities. Discovery and citations in search-assisted tools are not guaranteed; see [DISCOVERABILITY.md](docs/DISCOVERABILITY.md).
