@@ -35,29 +35,27 @@ Sigue [la guía de instalación](INSTALLATION.md#actualizar-una-instalación-exi
 
 ## Verificación de la entrega
 
-Resultados de `python3 scripts/build-macos.py` completo sobre el commit `4760cb6` de la rama `feat/1.4.1` (30 de noviembre de 2026, Mac Apple Silicon). Solo estos resultados validan el paquete.
+Resultados de `python3 scripts/build-macos.py` completo sobre el commit `3231634` de la rama `feat/1.4.1` (4 de diciembre de 2026, Mac Apple Silicon). Solo estos resultados validan el paquete.
 
-| Batería | Resultado sobre `4760cb6` |
+| Batería | Resultado sobre `3231634` |
 | --- | --- |
 | Python (`tests/`) | 24 pasadas |
-| Escritorio, unidad (`node --test tests/*.test.ts`) | 226 pasadas, 0 fallidas, 6 salteadas |
-| Navegador (`tests/browser/*.test.ts`, Chrome y WebKit) | 371 pasadas, 0 fallidas, 0 salteadas |
+| Escritorio, unidad (`node --test tests/*.test.ts`) | 230 pasadas, 0 fallidas, 9 salteadas |
+| Navegador (`tests/browser/*.test.ts`, Chrome y WebKit) | 375 pasadas, 0 fallidas, 0 salteadas |
 | `pulso-panel` (Chrome y WebKit) | 185 pasadas, 0 fallidas |
 | Configuración y permisos (`settings-panel`, `agent-permissions`) | 68 pasadas, 0 fallidas |
 | `attention-consistency` (Chrome + WebKit) | 9 + 9 pasadas |
-| `terminal-stream` (Chrome + WebKit) | 17 + 17 pasadas |
-| Runner (`cargo test --locked` y suites RPC del script, incluida `history_auto_purge_rpc`) | 424 pasadas, 0 fallidas, 9 salteadas |
-| Puente nativo (`desktop/src-tauri`, `cargo test --locked`) | 55 pasadas, 0 fallidas, 1 salteada |
+| `terminal-stream` (Chrome + WebKit) | 22 + 22 pasadas |
+| Runner (`cargo test --locked` y suites RPC del script, incluida `history_auto_purge_rpc`) | 436 pasadas, 0 fallidas, 9 salteadas |
+| Puente nativo (`desktop/src-tauri`, `cargo test --locked`) | 56 pasadas, 0 fallidas, 1 salteada |
 
-Las salteadas de la batería de unidad son las que solo corren dentro de las suites de navegador, donde sí se ejecutan. Las del runner son mediciones (latencias, ráfaga del PTY, escalas de Pulso y duración del borrado automático) y la comprobación de vuelta atrás, que necesita el binario de la versión anterior. La del puente es la verificación manual de atribución de procesos.
+Las salteadas de la batería de unidad son las que solo corren dentro de las suites de navegador, donde sí se ejecutan. Las del runner son mediciones (latencias, ráfaga del PTY, escalas de Pulso, duración del borrado automático y del recorte rodante) y la comprobación de vuelta atrás, que necesita el binario de la versión anterior. La del puente es la verificación manual de atribución de procesos.
 
-El build produjo el bundle `Jauria.app` 1.4.1 sin firma, empaquetado el mismo día con `scripts/package-macos.py`: `Jauria_1.4.1_aarch64_unsigned.dmg` (imagen UDZO verificada con `hdiutil verify`), SHA-256 `d093a63cc7e540f9ddf7fcee0af95181989deae8783ae4a98d344ae4766e3fd9`, con su `SHA256SUMS` y su recibo JSON. La etiqueta `v1.4.1` apunta a un commit posterior a `4760cb6` que solo añade documentación; el código de la app y del runner es el de ese build.
+El build produjo el bundle `Jauria.app` 1.4.2 sin firma, empaquetado el mismo día con `scripts/package-macos.py`: `Jauria_1.4.2_aarch64_unsigned.dmg` (imagen UDZO verificada con `hdiutil verify`), SHA-256 `04ee406558d9279efe89129b5bd64bc814000bfbdb37970f39c5cd5325fa6067`, con su `SHA256SUMS` y su recibo JSON. Los commits posteriores a `3231634` hasta la etiqueta solo tocan documentación.
 
-**Tope rodante por sesión:** entra en commits posteriores a `4760cb6`; el build y el DMG de esta tabla no lo incluyen y hay que repetir `scripts/build-macos.py` completo antes de empaquetarlo.
+**Comprobado en la app instalada (builds anteriores de esta rama, 2 y 3 de diciembre):** la vista que se pone al día por lotes (la pestaña del proyecto Danke dejó de quedarse cargando) y el texto ya no encimado. **Sin comprobar en la app instalada:** el build `3231634` en sí, el aviso «CLI sin verificar» tras una actualización real de Claude Code, el tope rodante al recortar una sesión real, el interruptor de Configuración → Sesiones, el aviso «Se liberó…», el vínculo de Pulso al continuar una conversación y la nota de una sesión sin salida guardada. Siguen también sin comprobar los cuatro puntos que dejó abiertos [1.4.0](RELEASE_1.4.0.md#verificación-de-la-entrega).
 
-**Sin comprobar en la app instalada.** El build publicado no se ha usado instalado. Un build anterior de 1.4.1 (`9ded9d6`) sí, pero no traía el borrado automático ni las correcciones de Pulso e Historial. Quedan por comprobar en la app real el interruptor de Configuración → Sesiones, el aviso «Se liberó…», el vínculo de Pulso al continuar una conversación y la nota de una sesión sin salida guardada. Siguen también sin comprobar los cuatro puntos que dejó abiertos [1.4.0](RELEASE_1.4.0.md#verificación-de-la-entrega).
-
-**Revisión.** El borrado automático tuvo cuatro rondas de revisión con Codex; las tres primeras encontraron fallos que se corrigieron y la cuarta lo dio por instalable con los límites de abajo. Fueron revisiones de código y de comportamiento; **no fue una auditoría integral de seguridad**.
+**Revisión.** El borrado automático tuvo cuatro rondas de revisión con Codex y el tope rodante tres; en ambos casos las primeras encontraron fallos que se corrigieron y la última lo dio por instalable con los límites de abajo. Fueron revisiones de código y de comportamiento; **no fue una auditoría integral de seguridad**.
 
 ## Límites conocidos
 
