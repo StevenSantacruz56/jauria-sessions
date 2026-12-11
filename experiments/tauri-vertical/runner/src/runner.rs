@@ -166,7 +166,13 @@ impl Owned {
 struct ClientPermit(Arc<AtomicUsize>);
 impl Drop for ClientPermit { fn drop(&mut self){self.0.fetch_sub(1,Ordering::AcqRel);} }
 
-struct CodexJob {control:crate::codex_runtime::Control,worker:thread::JoinHandle<()>}
+/// `done`: the worker finished its work (final state persisted, Pulso revoked)
+/// and is only returning. Set just before it signals retention, so the pass it
+/// wakes never counts it as live while `is_finished()` still says false.
+struct CodexJob {control:crate::codex_runtime::Control,worker:thread::JoinHandle<()>,done:Arc<AtomicBool>}
+impl CodexJob {
+    fn live(&self)->bool { !self.done.load(Ordering::Acquire) && !self.worker.is_finished() }
+}
 
 pub struct Runner {
     data_dir: PathBuf,
@@ -1561,7 +1567,7 @@ mod session_preferences_tests {
             thread::sleep(Duration::from_millis(300));
             attention.permission("c1","00000000-0000-4000-8000-000000000007",3);
         });
-        runner.codex_jobs.lock().unwrap().insert("c1".into(),CodexJob{control,worker});
+        runner.codex_jobs.lock().unwrap().insert("c1".into(),CodexJob{control,worker,done:Default::default()});
         runner.cleanup_owned();
         let db=rusqlite::Connection::open(root.join("data/runner.sqlite"))?;
         let seq:Option<i64>=db.query_row("SELECT permission_seq FROM agent_attention WHERE session_id='c1'",[],|r|r.get(0)).ok();

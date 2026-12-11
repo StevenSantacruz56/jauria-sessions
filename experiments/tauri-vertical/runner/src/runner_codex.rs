@@ -162,6 +162,7 @@ impl Runner {
             }else{None}
         }else{None};
         let (control,rx)=codex_runtime::channel(generation);let worker_control=Control{stop:control.stop.clone(),ready:control.ready.clone(),tx:control.tx.clone(),generation,attention:Some(self.attention.clone()),pid:control.pid.clone(),retention:Some(self.retention.clone())};let owner=self.clone();let sid=id.to_owned();
+        let done=Arc::new(AtomicBool::new(false));let worker_done=done.clone();
         let worker=thread::Builder::new().name("jauria-codex".into()).spawn(move||{
             let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||codex_runtime::run(owner.db.clone(),owner.mutations.clone(),worker_control,rx,sid.clone(),cwd,pulso_mcp)));
             if let Some(pulso)=&owner.pulso {let _=pulso.revoke_session(&sid);}
@@ -172,10 +173,12 @@ impl Runner {
                 }
             }
             // Its persisted end (final or not) may make room for automatic retention.
+            // Done first: the pass this wakes must not count this worker as live.
+            worker_done.store(true,Ordering::Release);
             owner.retention.finished();
         });
         let worker=match worker{Ok(worker)=>worker,Err(e)=>{self.db.lock().unwrap().state(id,"failed",json!({"reason":"Connection worker not started"}))?;return Err(e.into());}};
-        self.codex_jobs.lock().unwrap().insert(id.to_owned(),CodexJob{control,worker});
+        self.codex_jobs.lock().unwrap().insert(id.to_owned(),CodexJob{control,worker,done});
         self.db.lock().unwrap().session(id)?.context("Sesión desconocida")
     }
 }
@@ -191,7 +194,7 @@ mod tests {
             let (control,rx)=codex_runtime::channel(1);control.ready.store(true,Ordering::Release);
             if full{for _ in 0..32{control.tx.try_send(Intent::Interrupt{identity:Value::Null}).unwrap();}}
             let (tx,end)=std::sync::mpsc::channel();let worker=thread::spawn(move||{let _=end.recv();});
-            r.codex_jobs.lock().unwrap().insert("query".into(),CodexJob{control:control.clone(),worker});
+            r.codex_jobs.lock().unwrap().insert("query".into(),CodexJob{control:control.clone(),worker,done:Default::default()});
             let checked=(||->Result<()>{
                 let result=r.codex_request("codex_turn",&json!({"id":"query","commandId":"c","turnId":"t","attemptId":"a","generation":1,"prompt":"fixture"}));
                 if full{
@@ -213,7 +216,7 @@ mod tests {
         let mut end=claim["result"].clone();end["status"]=json!("interrupted");end["nativeTurnId"]=json!("native-turn");ledger::finish_turn(&db.0,&end)?;}
         let (control,_rx)=codex_runtime::channel(1);control.ready.store(true,Ordering::Release);
         let (tx,rx)=std::sync::mpsc::channel();let worker=thread::spawn(move||{let _=rx.recv();});
-        r.codex_jobs.lock().unwrap().insert("query".into(),CodexJob{control:control.clone(),worker});
+        r.codex_jobs.lock().unwrap().insert("query".into(),CodexJob{control:control.clone(),worker,done:Default::default()});
         let result=(||->Result<()>{
             assert_eq!(r.codex_request("codex_state",&json!({"id":"query"}))?["acceptingTurns"],false);
             let error=r.codex_request("codex_turn",&json!({"id":"query","commandId":"second","turnId":"second-turn","attemptId":"second-attempt","generation":1,"prompt":"must not send"})).unwrap_err();
