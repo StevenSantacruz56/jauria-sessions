@@ -78,8 +78,15 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
   }
   const active = (s: State): boolean => !disposed && current === s;
   function stopTimer(): void { if (timer !== undefined) clearTimeout(timer); timer = undefined; }
+  // A hidden window does not poll the conversation; becoming visible reads it at once.
+  let pausedHidden = false;
+  const doc = document;
+  const hiddenWindow = () => typeof doc.visibilityState === 'string' && doc.visibilityState !== 'visible';
+  const onVisible = () => { if (!hiddenWindow() && pausedHidden) { pausedHidden = false; void refresh(); } };
+  if (typeof doc.addEventListener === 'function') doc.addEventListener('visibilitychange', onVisible);
   function schedule(): void {
     stopTimer(); if (disposed || !current || reading) return;
+    if (hiddenWindow()) { pausedHidden = true; return; }
     timer = setTimeout(() => { timer = undefined; void refresh(); }, 3000);
   }
   function accept(s: State): void {
@@ -283,6 +290,6 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
       }
       if (active(s)) paint();
     },
-    dispose() { if (disposed) return; disposed = true; epoch++; stopTimer(); current = null; cache.clear(); entryNodes.clear(); root.remove(); }
+    dispose() { if (disposed) return; disposed = true; epoch++; stopTimer(); if (typeof doc.removeEventListener === 'function') doc.removeEventListener('visibilitychange', onVisible); current = null; cache.clear(); entryNodes.clear(); root.remove(); }
   };
 }

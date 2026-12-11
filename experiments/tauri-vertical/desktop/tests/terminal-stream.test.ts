@@ -283,7 +283,11 @@ test('real browser: native replay is quiet, live survives archive errors, gaps r
     for(const until=Date.now()+1500;Date.now()<until;await page.waitForTimeout(100)) assert.doesNotMatch(await page.locator('#notice').isVisible() ? await page.locator('#notice-text').textContent()??'' : '',/desincronizada/,'a closed gap notice does not come back');
     assert.match(await page.locator('.session-state').first().textContent()??'',/Historial incompleto/);
     await page.evaluate(()=>(window as any).nativeFixture.finish());
-    await page.waitForFunction(()=>(window as any).nativeFixture.afters.includes(15));
+    // 1.4.3: the page after 14 brings the final state frame with the session closed, hasMore
+    // false and lastFrame 15 (durableFrame still behind): applied, the session leaves the poll.
+    await page.waitForFunction(()=>(window as any).nativeFixture.snapshot()?.sessions[0]?.status==='exited');
+    await page.waitForTimeout(1300);
+    assert.equal(await page.evaluate(()=>(window as any).nativeFixture.afters.includes(15)),false,'a closed session drained through lastFrame is not read again');
     await page.evaluate(()=>{(window as any).nativeFixture.checkpoint();(window as any).nativeFixture.archiveDuplicate();});
     await page.waitForFunction(()=>(window as any).nativeFixture.snapshot()?.renderedSeq===5);
     const result=await page.evaluate(()=>(window as any).nativeFixture.snapshot().sessions[0]);

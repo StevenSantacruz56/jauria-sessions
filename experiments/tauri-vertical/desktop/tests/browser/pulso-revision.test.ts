@@ -9,6 +9,9 @@ import test from 'node:test';
 import { mkdir } from 'node:fs/promises';
 import { chromium, webkit, type Page } from 'playwright';
 import { createServer } from 'vite';
+import { POLL_MS, STATUS_MS } from '../../src/interactive-poll.ts';
+/** One `status` cycle at the slowest idle cadence (1.4.3): status every STATUS_MS, checked after the loop's hidden sleep. */
+const STATUS_CYCLE_MS = STATUS_MS + Math.max(...POLL_MS.hidden);
 
 const server = await createServer({ configFile: false, logLevel: 'error', server: { host: '127.0.0.1', port: 0, hmr: false } });
 await server.listen();
@@ -106,7 +109,7 @@ const callCount = (page: Page) => fx(page, 'return f.calls.length') as Promise<n
 const opsSince = (page: Page, from: number) => fx(page, `return f.calls.slice(${from}).map(c=>c.op)`) as Promise<string[]>;
 async function statusCycles(page: Page, n: number) {
   const start = await fx(page, 'return f.statusReads') as number;
-  await page.waitForFunction(([start, n]) => (window as any).pulsoE.statusReads >= start + n, [start, n], { timeout: 4000 + n * 1500 });
+  await page.waitForFunction(([start, n]) => (window as any).pulsoE.statusReads >= start + n, [start, n], { timeout: 4000 + n * STATUS_CYCLE_MS });
 }
 async function boot(page: Page, caps: boolean) {
   await install(page, caps); await page.goto(url);

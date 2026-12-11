@@ -587,21 +587,51 @@ fn application_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Resu
     menu.append(&Submenu::with_items(app, "Configuración", true, &[&settings])?)?;
     Ok(menu)
 }
+const MAIN_WINDOW: &str = "main";
+/// Closing the main window only hides it: its poll keeps running (at the hidden
+/// cadence) and keeps sending session notices. ⌘Q, the menu's Salir and
+/// `quit_ui` exit the app; they never raise `CloseRequested`. Removing this
+/// handler restores the previous close-quits behaviour with no data to migrate.
+fn hides_on_close(label: &str) -> bool { label == MAIN_WINDOW }
+/// Dock click on a hidden window (macOS `Reopen`): bring the main window back.
+#[cfg(target_os = "macos")]
+fn show_main<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
 fn main() {
-    tauri::Builder::default().plugin(tauri_plugin_notification::init()).plugin(tauri_plugin_dialog::init()).manage(Bridge::default())
+    let app = tauri::Builder::default().plugin(tauri_plugin_notification::init()).plugin(tauri_plugin_dialog::init()).manage(Bridge::default())
         .menu(application_menu)
         .on_menu_event(|app, event| {
             if event.id().as_ref() == SETTINGS_MENU_ID {
                 let _ = app.emit("open-settings", ());
             }
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event && hides_on_close(window.label()) {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .invoke_handler(tauri::generate_handler![connect_runner, runner_request, pulso_request, confirm_codex_permission, restart_runner, preview_diagnostic, export_diagnostic, confirm_history, select_directory, home_directory, open_notification_settings, release_session, probe_tools, record_ui_evidence, quit_ui])
-        .run(tauri::generate_context!()).expect("No se pudo iniciar la interfaz Tauri");
+        .build(tauri::generate_context!()).expect("No se pudo iniciar la interfaz Tauri");
+    app.run(|_app, _event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { .. } = _event { show_main(_app); }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_main_window_hides_instead_of_closing() {
+        assert!(hides_on_close("main"));
+        for label in ["", "Main", "settings", "main-2"] { assert!(!hides_on_close(label), "{label}"); }
+    }
     #[test]
     fn version_probe_separates_slow_from_failed_and_answered() {
         let dir = std::env::temp_dir().join(format!("aw-probe-{}", std::process::id()));
