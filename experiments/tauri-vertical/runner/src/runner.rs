@@ -74,7 +74,24 @@ fn session_survivors(sid: u32) -> Result<Vec<u32>> {
 #[cfg(not(target_os="macos"))]
 fn session_survivors(_: u32) -> Result<Vec<u32>> { bail!("session inventory is only implemented for this macOS trial") }
 
-struct Lifecycle { reaped: bool, uncertain: bool, stopping: bool }
+/// Who asked an owned child to stop. Recorded under the `Lifecycle` mutex that
+/// both signals the child and resolves its wait, so the published end says the
+/// cause of the first accepted stop: Terminar (`User`) ends `stopped`, a runner
+/// shutdown ends `interrupted` with `detail.cause="shutdown"`. A later stop of
+/// the other kind never replaces it, and a child that had already exited when
+/// the stop came keeps its own `exited`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopCause { User, Shutdown }
+struct Lifecycle { reaped: bool, uncertain: bool, stop_cause: Option<StopCause> }
+
+/// The leader already exited (unreaped zombie): WNOHANG|WNOWAIT neither waits
+/// nor reaps. Only called under the `Lifecycle` mutex, before the wait thread
+/// can reap, so the PID is still this child's.
+fn leader_exited(pid: u32) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe { libc::waitid(libc::P_PID, pid as _, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+    result == 0 && info.si_pid != 0
+}
 struct Owned {
     pid: u32,
     master: Mutex<Box<dyn MasterPty + Send>>,
@@ -89,10 +106,15 @@ struct Owned {
 }
 
 impl Owned {
-    fn signal(&self, signal: i32) -> Result<()> {
+    fn signal(&self, signal: i32, cause: StopCause) -> Result<()> {
         let mut life = self.lifecycle.lock().unwrap();
         if life.reaped { return Ok(()); }
         ensure!(!life.uncertain, "child identity uncertain; refusing signal");
+        // The leader already exited (unreaped): that end came first, so it is the
+        // child's own or the effect of an earlier accepted stop. Nothing to signal
+        // (macOS answers EPERM for a group led by a zombie); the wait thread ends
+        // the rest of the group when it resolves.
+        if leader_exited(self.pid) { return Ok(()); }
         // The wait thread uses WNOWAIT, then takes this same mutex before reaping.
         // Therefore this owned, unreaped child pins the PID for the entire signal operation.
         let pid = self.pid as i32;
@@ -101,9 +123,13 @@ impl Owned {
         let target = -pid;
         if unsafe { libc::kill(target, signal) } < 0 {
             let error = std::io::Error::last_os_error();
+            // It exited between the check and the signal: not this stop's doing.
+            if leader_exited(self.pid) { return Ok(()); }
             if error.raw_os_error() != Some(libc::ESRCH) { return Err(error.into()); }
         }
-        life.stopping = true;
+        // The first accepted stop wins: shutdown never overwrites Terminar,
+        // nor Terminar a shutdown already under way.
+        if life.stop_cause.is_none() { life.stop_cause = Some(cause); }
         Ok(())
     }
 
@@ -112,10 +138,10 @@ impl Owned {
         *self.wake.wait_timeout_while(done, timeout, |v| !*v).unwrap().0
     }
 
-    fn stop(&self) -> Result<bool> {
-        self.signal(libc::SIGTERM)?;
+    fn stop(&self, cause: StopCause) -> Result<bool> {
+        self.signal(libc::SIGTERM, cause)?;
         if self.wait_done(Duration::from_millis(500)) { return Ok(true); }
-        self.signal(libc::SIGKILL)?;
+        self.signal(libc::SIGKILL, cause)?;
         Ok(self.wait_done(Duration::from_millis(1500)))
     }
 
@@ -362,7 +388,9 @@ impl Runner {
         for job in codex_jobs.values(){job.control.stop.store(true,Ordering::Release);}
         let children: Vec<_> = self.owned.lock().unwrap().values().cloned().collect();
         // Cleanup owned children only; never consult persisted PIDs.
-        for child in &children { if let Err(e) = child.stop() { eprintln!("cleanup: {e:#}"); } }
+        // A shutdown stop: their ends are `interrupted` (cause "shutdown"), unless
+        // Terminar or the child's own exit came first.
+        for child in &children { if let Err(e) = child.stop(StopCause::Shutdown) { eprintln!("cleanup: {e:#}"); } }
         // Give each wait thread a bounded chance to publish its end (and its
         // ended alert) even when stop() ran out of time.
         let until=Instant::now()+Duration::from_secs(2);
@@ -714,7 +742,7 @@ impl Runner {
             "stop" => {
                 // The person's own Terminar: its `stopped` end is not an unseen alert.
                 self.attention.stop_requested(id);
-                ensure!(child.stop()?, "termination pending; no confirmed wait result");
+                ensure!(child.stop(StopCause::User)?, "termination pending; no confirmed wait result");
                 self.db.lock().unwrap().session(id)?.context("session missing")
             }
             _ => bail!("unknown operation"),
@@ -847,7 +875,7 @@ impl Runner {
             return Err(e);
         }
         let owned = Arc::new(Owned { pid, master:Mutex::new(pair.master),writer:Mutex::new(writer),
-            lifecycle:Mutex::new(Lifecycle {reaped:false,uncertain:false,stopping:false}),
+            lifecycle:Mutex::new(Lifecycle {reaped:false,uncertain:false,stop_cause:None}),
             exited:AtomicBool::new(false),reader_done:AtomicBool::new(false),output_lost:AtomicBool::new(false),publication:Mutex::new(()),done:Mutex::new(false),wake:Condvar::new() });
         if let Err(error)=self.terminal_streams.register(session.clone()) {
             unsafe {libc::kill(-(pid as i32),libc::SIGKILL);}
@@ -891,7 +919,13 @@ impl Runner {
                         match remaining {
                             Some(Ok(pids)) if !pids.is_empty() => ("needs_attention",json!({"waitResult":detail,"survivors":pids,"reason":"other process groups remain in the managed Unix session; no signals sent to discovered PIDs"})),
                             Some(Err(e)) => ("needs_attention",json!({"waitResult":detail,"inventoryError":e.to_string()})),
-                            _ => (if life.stopping {"stopped"} else {"exited"},detail),
+                            _ => match life.stop_cause {
+                                Some(StopCause::User) => ("stopped",detail),
+                                // Cut by the runner's own shutdown (reinstall, restart, quit):
+                                // nobody asked this session to end. Resumable as Interrumpida.
+                                Some(StopCause::Shutdown) => {let mut detail=detail;detail["cause"]=json!("shutdown");("interrupted",detail)},
+                                None => ("exited",detail),
+                            },
                         }
                     }
                     Err(e) => {life.uncertain=true; ("needs_attention",json!({"waitError":e.to_string()}))}
@@ -969,7 +1003,7 @@ impl Runner {
             "stop" => {
                 // The person's own Terminar: its `stopped` end is not an unseen alert.
                 self.attention.stop_requested(id);
-                ensure!(child.stop()?,"termination pending; no confirmed wait result");
+                ensure!(child.stop(StopCause::User)?,"termination pending; no confirmed wait result");
                 match self.terminal_streams.session(id) {
                     Some(row)=>Ok(row),
                     None=>self.db.lock().unwrap().session(id)?.context("session missing"),
@@ -1173,7 +1207,7 @@ mod tests {
         // Give the shell fixture a workspace just as the RPC survivor fixture does.
         runner.db.lock().unwrap().0.execute("UPDATE sessions SET workspace=? WHERE id='inventory'",
             [workspace.to_str().unwrap()]).unwrap();
-        if stopping { assert!(child.stop().unwrap(), "stop did not confirm wait completion"); } else { child.input(b"exit\n").unwrap(); }
+        if stopping { assert!(child.stop(StopCause::User).unwrap(), "stop did not confirm wait completion"); } else { child.input(b"exit\n").unwrap(); }
         assert!(child.wait_done(Duration::from_secs(5)), "wait did not finish");
         assert!(calls.load(Ordering::Relaxed) > 0, "wait bypassed the injected inventory");
         let deadline=Instant::now()+Duration::from_secs(3);
@@ -1626,6 +1660,170 @@ mod cleanup_tests {
         let clients=Arc::new(AtomicUsize::new(1));let counter=clients.clone();
         assert!(thread::spawn(move||{let _permit=ClientPermit(counter);panic!("owned client permit fixture");}).join().is_err());
         assert_eq!(clients.load(Ordering::Acquire),0);
+    }
+}
+
+#[cfg(test)]
+mod stop_cause_tests {
+    //! S2 (1.4.3): the cause of a PTY end is the first accepted stop, decided
+    //! under the child's lifecycle mutex. Real disposable shells only.
+    use super::*;
+    use crate::agent_signals::{Declared,Signal};
+
+    fn fixture() -> Result<(tempfile::TempDir,Arc<Runner>)> {
+        let tmp=tempfile::Builder::new().prefix("aw-stop-cause-").tempdir_in("/tmp")?;
+        fs::set_permissions(tmp.path(),fs::Permissions::from_mode(0o700))?;
+        let root=fs::canonicalize(tmp.path())?;
+        let runner=Arc::new(Runner::open(root.join("data"),root.join("sock"),root.join("token"))?);
+        Ok((tmp,runner))
+    }
+    fn request(r:&Arc<Runner>,op:&str,args:Value)->Result<Value> { r.request(json!({"version":1,"token":r.token,"op":op,"args":args})) }
+    fn printed(r:&Arc<Runner>,id:&str,marker:&str)->Result<bool> {
+        let page=r.terminal_streams.live(id,0,64)?;
+        for event in page["frames"].as_array().unwrap() {
+            if event["kind"]=="output" && String::from_utf8_lossy(&STANDARD.decode(event["data"].as_str().unwrap())?).contains(marker) { return Ok(true); }
+        }
+        Ok(false)
+    }
+    /// A shell that ignores SIGTERM, so a first stop stays pending until a
+    /// SIGKILL or its own exit. Blocked for the person, so «needs» is pending.
+    fn stubborn(r:&Arc<Runner>,id:&str)->Result<Arc<Owned>> {
+        request(r,"start",json!({"id":id,"title":id,"kind":"shell","rows":24,"cols":80}))?;
+        request(r,"input",json!({"id":id,"data":"trap '' TERM; printf 'TRAP_%s\\n' SET\n"}))?;
+        let until=Instant::now()+Duration::from_secs(5);
+        while !printed(r,id,"TRAP_SET")? { ensure!(Instant::now()<until,"shell did not confirm its trap"); thread::sleep(Duration::from_millis(10)); }
+        r.attention.pty(id,&[(Signal::State(Declared::Working),Some(1)),(Signal::State(Declared::Blocked),Some(2))]);
+        Ok(r.owned.lock().unwrap()[id].clone())
+    }
+    fn ended(r:&Arc<Runner>,id:&str,child:&Owned)->Value {
+        assert!(child.wait_done(Duration::from_secs(5)),"wait did not finish");
+        r.terminal_streams.session(id).unwrap()
+    }
+    fn pending(r:&Arc<Runner>,id:&str)->Vec<String> {
+        r.attention.snapshot(id).map(|v|v["pending"].as_object().map(|p|p.keys().cloned().collect()).unwrap_or_default()).unwrap_or_default()
+    }
+    fn persisted(r:&Arc<Runner>,id:&str,status:&str)->Value {
+        let until=Instant::now()+Duration::from_secs(3);
+        loop {
+            let row=r.db.lock().unwrap().session(id).unwrap().unwrap();
+            if row["status"]==status {return row;}
+            assert!(Instant::now()<until,"final checkpoint of {id} not persisted: {row}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn terminar_then_shutdown_stays_stopped_without_ended() -> Result<()> {
+        let (_tmp,r)=fixture()?;
+        let child=stubborn(&r,"user-first")?;
+        // Terminar accepted; the shell ignores SIGTERM: the stop is pending.
+        child.signal(libc::SIGTERM,StopCause::User)?;
+        assert!(!child.wait_done(Duration::from_millis(200)),"the trap did not hold the first stop");
+        assert_eq!(child.lifecycle.lock().unwrap().stop_cause,Some(StopCause::User));
+        // The shutdown signals again (SIGTERM, then SIGKILL): it never replaces Terminar.
+        r.cleanup_owned();
+        let row=ended(&r,"user-first",&child);
+        assert_eq!(row["status"],"stopped");
+        assert!(row["detail"].get("cause").is_none(),"{row}");
+        assert_eq!(persisted(&r,"user-first","stopped")["status"],"stopped");
+        assert!(pending(&r,"user-first").is_empty(),"Terminar is not news and a dead process needs nothing");
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_then_terminar_is_interrupted_by_shutdown_without_ended() -> Result<()> {
+        let (_tmp,r)=fixture()?;
+        let child=stubborn(&r,"shutdown-first")?;
+        child.signal(libc::SIGTERM,StopCause::Shutdown)?;
+        assert!(!child.wait_done(Duration::from_millis(200)),"the trap did not hold the first stop");
+        // A Terminar that had already passed its admission check signals now.
+        let row=request(&r,"stop",json!({"id":"shutdown-first"}))?;
+        assert_eq!(row["status"],"interrupted");
+        let row=ended(&r,"shutdown-first",&child);
+        assert_eq!((row["status"].as_str(),row["detail"]["cause"].as_str()),(Some("interrupted"),Some("shutdown")));
+        assert!(row["detail"]["wait"].is_string(),"the wait result is kept: {row}");
+        let saved=persisted(&r,"shutdown-first","interrupted");
+        assert_eq!(saved["detail"]["cause"],"shutdown");
+        assert!(pending(&r,"shutdown-first").is_empty(),"no «terminó» and no «needs» left: {:?}",pending(&r,"shutdown-first"));
+        let agent=r.attention.snapshot("shutdown-first").unwrap();
+        assert_eq!(agent["turnOpen"],false);
+        r.cleanup_owned();
+        Ok(())
+    }
+
+    #[test]
+    fn a_pending_shutdown_stop_then_own_exit_is_still_interrupted() -> Result<()> {
+        let (_tmp,r)=fixture()?;
+        let child=stubborn(&r,"pending")?;
+        child.signal(libc::SIGTERM,StopCause::Shutdown)?;
+        assert!(!child.wait_done(Duration::from_millis(200)));
+        // The stop was accepted first; the process then ends before any SIGKILL.
+        child.input(b"exit\n")?;
+        let row=ended(&r,"pending",&child);
+        assert_eq!((row["status"].as_str(),row["detail"]["cause"].as_str()),(Some("interrupted"),Some("shutdown")));
+        r.cleanup_owned();
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_of_a_running_session_ends_interrupted() -> Result<()> {
+        let (_tmp,r)=fixture()?;
+        request(&r,"start",json!({"id":"live","title":"live","kind":"shell","rows":24,"cols":80}))?;
+        let child=r.owned.lock().unwrap()["live"].clone();
+        r.attention.pty("live",&[(Signal::State(Declared::Blocked),Some(1))]);
+        r.cleanup_owned();
+        let row=ended(&r,"live",&child);
+        assert_eq!((row["status"].as_str(),row["detail"]["cause"].as_str()),(Some("interrupted"),Some("shutdown")));
+        assert!(pending(&r,"live").is_empty(),"{:?}",pending(&r,"live"));
+        // Persisted before the runner went away (the attention flush is the last step).
+        let db=rusqlite::Connection::open(r.data_dir.join("runner.sqlite"))?;
+        let ended_seq:i64=db.query_row("SELECT ended_seq FROM agent_attention WHERE session_id='live'",[],|row|row.get(0))?;
+        assert_eq!(ended_seq,0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_child_that_exited_before_the_shutdown_stop_keeps_exited() -> Result<()> {
+        let (_tmp,r)=fixture()?;
+        request(&r,"start",json!({"id":"natural","title":"natural","kind":"shell","rows":24,"cols":80}))?;
+        let child=r.owned.lock().unwrap()["natural"].clone();
+        {
+            // Hold the lifecycle: the wait thread observes the exit but cannot resolve it.
+            let life=child.lifecycle.lock().unwrap();
+            child.input(b"exit\n")?;
+            let until=Instant::now()+Duration::from_secs(5);
+            while !leader_exited(child.pid) { assert!(Instant::now()<until,"shell did not exit"); thread::sleep(Duration::from_millis(5)); }
+            assert!(!life.reaped);
+        }
+        // The shutdown stop races the wait thread for the mutex: in either order
+        // the exit came first, so it is the child's own.
+        r.cleanup_owned();
+        let row=ended(&r,"natural",&child);
+        assert_eq!(row["status"],"exited");
+        assert!(row["detail"].get("cause").is_none(),"{row}");
+        assert_eq!(child.lifecycle.lock().unwrap().stop_cause,None);
+        assert_eq!(pending(&r,"natural"),["ended"],"an end of its own is news");
+        Ok(())
+    }
+
+    #[test]
+    fn a_signal_to_an_exited_unreaped_leader_records_no_cause() -> Result<()> {
+        let (_tmp,r)=fixture()?;
+        request(&r,"start",json!({"id":"zombie","title":"zombie","kind":"shell","rows":24,"cols":80}))?;
+        let child=r.owned.lock().unwrap()["zombie"].clone();
+        let life=child.lifecycle.lock().unwrap();
+        child.input(b"exit\n")?;
+        let until=Instant::now()+Duration::from_secs(5);
+        while !leader_exited(child.pid) { assert!(Instant::now()<until,"shell did not exit"); thread::sleep(Duration::from_millis(5)); }
+        assert!(!life.reaped && leader_exited(child.pid));
+        drop(life);
+        // Whether the wait thread resolved first or not, Terminar finds the end
+        // already there: no error, no cause.
+        child.signal(libc::SIGTERM,StopCause::User)?;
+        assert_eq!(child.lifecycle.lock().unwrap().stop_cause,None);
+        assert_eq!(ended(&r,"zombie",&child)["status"],"exited");
+        r.cleanup_owned();
+        Ok(())
     }
 }
 
