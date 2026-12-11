@@ -17,7 +17,7 @@ El runner guarda la salida de las sesiones en un historial con dos límites: reg
 - **Reconstruir vista** vuelve a pintar la salida que se conserva de una sesión abierta a la que le falta un tramo, sin enviar nada a la sesión.
 - **Conexión:** al abrir la ventana ya no se reproduce todo el historial antes de leer las sesiones abiertas. En las pruebas, el primer fragmento vivo llega en 3 idas y vueltas al runner con 30 o con 3.000 registros de historial; antes hacían falta 50 con 3.000.
 - **Pulso, corregido:** continuar una conversación o abrir una sesión nueva ligada a un proyecto podía terminar en «No se pudo vincular a …; hazlo desde Pulso», porque el identificador del vínculo superaba los 80 caracteres que Pulso admite.
-- **Terminal, corregido:** el texto ya no se encima cuando dos lecturas del historial pintan la misma vista, y una sesión larga se pone al día por lotes (93.704 fragmentos: de ~430 s a 7 s) en lugar de dejar la pestaña cargando.
+- **Terminal, corregido:** el texto ya no se encima cuando dos lecturas del historial pintan la misma vista, y una sesión larga se pone al día por lotes (93.704 fragmentos: de ~430 s a 7 s) en lugar de dejar la pestaña cargando. «Reconstruir vista» ya no pierde su aviso por una lectura que llega tarde.
 - **Nueva sesión, corregido:** justo después de que Claude Code se actualiza solo, la ventana podía decir «Claude Code no está instalado» porque `--version` tardaba más de 3 s. Ahora reintenta con 15 s y, si sigue sin respuesta, muestra «CLI sin verificar» y deja abrir la sesión.
 - **Uso y recursos:** la CPU se muestra como porcentaje de todo el equipo. En un Mac de 10 núcleos, lo que antes se leía «CPU 125 %» ahora es «12,5 %».
 
