@@ -2183,8 +2183,11 @@ $('#session-search').addEventListener('keydown', event => {
   setSearchOpen(false); $('#toggle-search').focus();
 });
 $('#session-search').addEventListener('blur', () => { if (!query) setSearchOpen(false); });
-/** Back in front: read status and poll now instead of finishing the idle (or hidden) sleep. */
-function resumePolling() { statusAt = 0; interactivePoll.resume(); }
+/**
+ * Back in front: poll now instead of finishing the idle (or hidden) sleep. Woken on the
+ * next task, after this event's own refresh; status keeps its cadence (attention ≤ STATUS_MS).
+ */
+function resumePolling() { setTimeout(() => interactivePoll.resume(), 0); }
 window.addEventListener('focus', () => { loadSidebarProjects(); refresh(); resumePolling(); });
 window.addEventListener('blur', refresh);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { loadSidebarProjects(); resumePolling(); } refresh(); });
