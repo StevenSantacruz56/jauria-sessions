@@ -4,6 +4,10 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 ## [Unreleased]
 
+## [1.4.3] - 2026-12-11
+
+Estados de sesión que dicen la causa, sesiones cortadas al apagar el runner en Interrumpidas, versión y commit visibles, y el historial de una sesión cerrada que abre en lo último. Compatibilidad y verificación en [las notas de 1.4.3](docs/RELEASE_1.4.3.md).
+
 ## [1.4.2] - 2026-12-04
 
 Historial local que avisa antes de llenarse y se libera solo, sesiones vivas primero al conectar, vínculo de Pulso corregido al continuar una conversación y CPU como porcentaje del equipo. Compatibilidad y verificación en [las notas de 1.4.2](docs/RELEASE_1.4.2.md). La 1.4.1 se preparó pero no llegó a publicarse: todo lo suyo sale en esta versión, junto con los arreglos de terminal y de Nueva sesión de abajo.
@@ -352,7 +356,9 @@ Primera base de desarrollo conservada antes de introducir este changelog.
 - Avisos de sesión, contador en el Dock y notificaciones opcionales de macOS.
 - Correcciones de scroll, geometría, entrada y carga de configuración MCP de Claude Code.
 
-[Unreleased]: https://github.com/StevenSantacruz56/jauria-sessions/compare/v1.4.1...HEAD
+[Unreleased]: https://github.com/StevenSantacruz56/jauria-sessions/compare/v1.4.3...HEAD
+[1.4.3]: https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.4.3
+[1.4.2]: https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.4.2
 [1.4.1]: https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.4.1
 [1.4.0]: https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.4.0
 [1.3.3]: https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.3.3
