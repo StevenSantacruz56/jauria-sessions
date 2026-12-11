@@ -23,7 +23,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import './style.css';
 import { OrderedInput } from './input';
-import { InteractivePoll } from './interactive-poll';
+import { InteractivePoll, STATUS_MS, closedDrainThrough, drainedClosed } from './interactive-poll';
 import { attachTerminalKeyboard } from './terminal-keyboard';
 import { preserveTerminalViewport, syncTerminalViewport } from './terminal-viewport';
 import { terminalTheme, terminalTypography } from './terminal-theme';
@@ -51,7 +51,7 @@ import { category, categoryLabel, continuation, interruptionDetail, isClosed, is
 type Session = { agent?: unknown; programState?:ProgramState|null; programFinishedUnseen?:boolean; terminalStream?: TerminalStream; detail?: {terminalStream?: TerminalStream; [key:string]:unknown}; transport?:string; codex?:{generation:number;status:string;nativeThreadId:string|null}; id: string; title: string; kind: string; cwd: string | null; workspace?: string | null; status: string; pid?: number; rows: number; cols: number };
 type RunnerStatus = { agentAttentionVersion?: number; agentAttention?: object; settings?: AppSettings; settingsVersion?: number; pulsoVersion?:number; pulsoBoardVersion?:number; pulsoAvailable?:boolean; pulsoRevision?: number; pulsoRevisionVersion?: number; pulsoSummaryVersion?: number; pulsoBoardCardsVersion?: number; nativeResumeVersion?:number; sessionRenameVersion?: number; terminalStreamVersion?: number; sessionEventsVersion?: number; historyUsageVersion?: number; historyAutoPurgeVersion?: number; nativePermissionsVersion?: number; runnerVersion?: string; claudeNativeConfigVersion?: number; normalTerminalVersion?: number; pid: number; generation: string; statusVersion?:number; sessions: Session[]; lastSeq: number; retention?: HistoryRetention };
 type Event = { seq: number; sessionId: string; kind: string; data: string };
-type View = { outputSeen?: boolean; purgedSeen?: boolean; /** A rolling-trim marker arrived before this view had a cursor: the retained start it expects (0: unknown). */ trimPending?: number; /** Last purge marker printed with no output since. */ purgedText?: string; rebuilding?: boolean; gapDismissed?: number; catchup?: boolean; catchupThrough?: number; archivedOnly?: boolean; stream?: TerminalStreamCursor; streamReplay?: boolean; liveReplayThrough?: number; liveReady?: boolean; session: Session; term: Terminal; fit: FitAddon; host: HTMLDivElement; sentSize: string; lastAttemptSize: string; resizeBusy: boolean; resizeAgain: boolean; input: OrderedInput; disposal: () => void; chat?:ReturnType<typeof mountCodexConversation> };
+type View = { /** Closed session whose ring was read through this frame by a final terminal_live page; no more polling. */ drainedThrough?: number; outputSeen?: boolean; purgedSeen?: boolean; /** A rolling-trim marker arrived before this view had a cursor: the retained start it expects (0: unknown). */ trimPending?: number; /** Last purge marker printed with no output since. */ purgedText?: string; rebuilding?: boolean; gapDismissed?: number; catchup?: boolean; catchupThrough?: number; archivedOnly?: boolean; stream?: TerminalStreamCursor; streamReplay?: boolean; liveReplayThrough?: number; liveReady?: boolean; session: Session; term: Terminal; fit: FitAddon; host: HTMLDivElement; sentSize: string; lastAttemptSize: string; resizeBusy: boolean; resizeAgain: boolean; input: OrderedInput; disposal: () => void; chat?:ReturnType<typeof mountCodexConversation> };
 type Pane = { root: HTMLElement; host: HTMLElement; trigger: HTMLButtonElement; picker: SessionPicker; id: string | null };
 
 // Resolve the supplied mono font before xterm measures its cell geometry.
@@ -1592,6 +1592,7 @@ async function pollNativeView(view: View, version: number, stale = () => false):
   // Only status-owned current runtime sessions have an in-memory live ring.
   if (view.archivedOnly || !metadata || metadata.generation !== runner?.generation || view.session.transport === 'app-server') return {more:false,changed:false};
   const after = view.stream?.lastFrame ?? 0;
+  if (drainedClosed(view.drainedThrough, after, isLive(view.session), !!view.catchup || !!view.rebuilding)) return {more:false,changed:false};
   const page = await request<TerminalLive | TerminalArchivedOnly>('terminal_live', { id:view.session.id, after, limit:64 });
   if (version !== loopVersion || disposed || !connected || stale()) return {more:false,changed:false};
   // Two requests may overlap when a stalled background session gains focus.
@@ -1653,6 +1654,9 @@ async function pollNativeView(view: View, version: number, stale = () => false):
     const changed = agentChanged || wasReady !== view.liveReady || previousStatus !== view.session.status || previousHistory !== JSON.stringify(page.history) ||
       !!page.gap || page.frames.some(frame => frame.index > after && frame.kind !== 'output');
     if (!wasReady && view.liveReady) scheduleResize(view);
+    // Leave the poll only on the runner's own final page for this closed session.
+    view.drainedThrough = view.liveReady ? closedDrainThrough({live:isLive(page.session), hasMore:page.hasMore, lastFrame:page.lastFrame},
+      view.stream?.lastFrame ?? 0, !!view.catchup) : undefined;
     return {more:page.hasMore,changed};
   };
   const applying = apply();
@@ -1695,7 +1699,7 @@ async function poll(version: number) {
   try {
     while (connected && version === loopVersion && !disposed) {
       if (backgroundNativeError) throw backgroundNativeError;
-      if (Date.now() - statusAt > 1000) {
+      if (Date.now() - statusAt >= STATUS_MS) {
         let status: RunnerStatus | undefined;
         try { status = await request<RunnerStatus>('status', {}); }
         catch (e) { if (runner?.terminalStreamVersion !== 1) throw e; archiveUnavailable = true; }
@@ -2179,9 +2183,11 @@ $('#session-search').addEventListener('keydown', event => {
   setSearchOpen(false); $('#toggle-search').focus();
 });
 $('#session-search').addEventListener('blur', () => { if (!query) setSearchOpen(false); });
-window.addEventListener('focus', () => { loadSidebarProjects(); refresh(); });
+/** Back in front: read status and poll now instead of finishing the idle (or hidden) sleep. */
+function resumePolling() { statusAt = 0; interactivePoll.resume(); }
+window.addEventListener('focus', () => { loadSidebarProjects(); refresh(); resumePolling(); });
 window.addEventListener('blur', refresh);
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') loadSidebarProjects(); refresh(); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { loadSidebarProjects(); resumePolling(); } refresh(); });
 // close does not bubble; capture refreshes Dock/header after native focus restoration.
 document.addEventListener('close', refresh, true);
 /**
@@ -2251,10 +2257,15 @@ function listenNoticeClicks() {
   return noticeClicks ??= onAction(event => {
     const target = nativeAttention.target(clickedNotice(event));
     if (!target || disposed) return;
+    // Closing the window hides it (src-tauri main.rs): show, unminimize and focus it first,
+    // so the session or the alerts list opens in a laid-out, visible window.
     const win = getCurrentWindow();
-    void win.unminimize().catch(() => {}).then(() => win.setFocus()).catch(() => {});
-    if ('session' in target && views.has(target.session)) selectSession(target.session);
-    else if (!alertsPopover.isOpen) { alertsPopover.show(); refresh(); }
+    void (async () => {
+      for (const step of [() => win.show(), () => win.unminimize(), () => win.setFocus()]) await step().catch(() => {});
+      if (disposed) return;
+      if ('session' in target && views.has(target.session)) selectSession(target.session);
+      else if (!alertsPopover.isOpen) { alertsPopover.show(); refresh(); }
+    })();
   }).catch(() => null);
 }
 window.addEventListener('beforeunload', () => { nativeAttention.disable(); void noticeClicks?.then(listener => listener?.unregister()).catch(() => {}); }, { once: true });

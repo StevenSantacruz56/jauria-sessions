@@ -42,7 +42,10 @@ class MockElement {
   focus() { mockDocument.activeElement = this; }
   setSelectionRange(start: number, end: number) { this.selectionStart = start; this.selectionEnd = end; }
 }
-const mockDocument = { createElement: (tag: string) => new MockElement(tag), activeElement: null as MockElement | null };
+const docListeners = new Set<() => void>();
+const mockDocument = { createElement: (tag: string) => new MockElement(tag), activeElement: null as MockElement | null, visibilityState: 'visible',
+  addEventListener: (name: string, listener: () => void) => { if (name === 'visibilitychange') docListeners.add(listener); },
+  removeEventListener: (name: string, listener: () => void) => { if (name === 'visibilitychange') docListeners.delete(listener); } };
 const walk = (node: MockElement): MockElement[] => [node, ...node.children.flatMap(walk)];
 const settle = async () => { await nextImmediate(); };
 function deferred<T = Data>() {
@@ -161,6 +164,20 @@ test('lost RPC: read-only command queries retain absent running submissions and 
   assert.equal(f.input().value, original.prompt);
   assert.equal((f.view.saveDraft('a') as Data).pending, null);
   assert.match(f.byClass('codex-conversation-feedback')[0].textContent, /sin entrega confirmada/);
+});
+
+test('a hidden window pauses the 3 s conversation poll; becoming visible reads it at once', async t => {
+  const f = fixture(t); await f.selected();
+  assert.equal(f.timers.size, 1);
+  t.after(() => { mockDocument.visibilityState = 'visible'; });
+  mockDocument.visibilityState = 'hidden';
+  await f.poll();
+  assert.equal(f.timers.size, 0, 'no timer while hidden');
+  const reads = f.sent('codex_state').length;
+  mockDocument.visibilityState = 'visible'; for (const listener of docListeners) listener(); await settle();
+  assert.equal(f.sent('codex_state').length, reads + 1, 'visible again: one read now');
+  assert.equal(f.timers.size, 1, 'and the 3 s poll resumes');
+  f.view.dispose(); assert.equal(docListeners.size, 0, 'dispose removes its listener');
 });
 
 test('queued_once clears only after durable acceptance; polling keeps composer identity, selection and newer text', async t => {
