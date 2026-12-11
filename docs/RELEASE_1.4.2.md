@@ -35,9 +35,9 @@ Sigue [la guía de instalación](INSTALLATION.md#actualizar-una-instalación-exi
 
 ## Verificación de la entrega
 
-Resultados de `python3 scripts/build-macos.py` completo sobre el commit `3231634` de la rama `feat/1.4.1` (4 de diciembre de 2026, Mac Apple Silicon). Solo estos resultados validan el paquete.
+Resultados de `python3 scripts/build-macos.py` completo sobre el commit `c46a691` de la rama `feat/1.4.1` (11 de diciembre de 2026, Mac Apple Silicon). Solo estos resultados validan el paquete.
 
-| Batería | Resultado sobre `3231634` |
+| Batería | Resultado sobre `c46a691` |
 | --- | --- |
 | Python (`tests/`) | 24 pasadas |
 | Escritorio, unidad (`node --test tests/*.test.ts`) | 230 pasadas, 0 fallidas, 9 salteadas |
@@ -51,9 +51,9 @@ Resultados de `python3 scripts/build-macos.py` completo sobre el commit `3231634
 
 Las salteadas de la batería de unidad son las que solo corren dentro de las suites de navegador, donde sí se ejecutan. Las del runner son mediciones (latencias, ráfaga del PTY, escalas de Pulso, duración del borrado automático y del recorte rodante) y la comprobación de vuelta atrás, que necesita el binario de la versión anterior. La del puente es la verificación manual de atribución de procesos.
 
-El build produjo el bundle `Jauria.app` 1.4.2 sin firma, empaquetado el mismo día con `scripts/package-macos.py`: `Jauria_1.4.2_aarch64_unsigned.dmg` (imagen UDZO verificada con `hdiutil verify`), SHA-256 `04ee406558d9279efe89129b5bd64bc814000bfbdb37970f39c5cd5325fa6067`, con su `SHA256SUMS` y su recibo JSON. Los commits posteriores a `3231634` hasta la etiqueta solo tocan documentación.
+El build produjo el bundle `Jauria.app` 1.4.2 sin firma, empaquetado el mismo día con `scripts/package-macos.py`: `Jauria_1.4.2_aarch64_unsigned.dmg` (imagen UDZO verificada con `hdiutil verify`), SHA-256 `0c86a6ff8a06f501f60776a16d57959cd48b3c7495489b563263fc21aa210036`, con su `SHA256SUMS` y su recibo JSON. Los commits posteriores a `c46a691` hasta la etiqueta solo tocan documentación. Un primer paquete del 4 de diciembre (`3231634`) no se publicó: el CI encontró después el defecto de «Reconstruir vista» corregido en `b052a2c`.
 
-**Comprobado en la app instalada (builds anteriores de esta rama, 2 y 3 de diciembre):** la vista que se pone al día por lotes (la pestaña del proyecto Danke dejó de quedarse cargando) y el texto ya no encimado. **Sin comprobar en la app instalada:** el build `3231634` en sí, el aviso «CLI sin verificar» tras una actualización real de Claude Code, el tope rodante al recortar una sesión real, el interruptor de Configuración → Sesiones, el aviso «Se liberó…», el vínculo de Pulso al continuar una conversación y la nota de una sesión sin salida guardada. Siguen también sin comprobar los cuatro puntos que dejó abiertos [1.4.0](RELEASE_1.4.0.md#verificación-de-la-entrega).
+**Comprobado en la app instalada (builds anteriores de esta rama, 2, 3 y 11 de diciembre):** la vista que se pone al día por lotes (la pestaña del proyecto Danke dejó de quedarse cargando), el texto ya no encimado y, con el build `3231634` (sin el arreglo de «Reconstruir vista»), abrir y continuar sesiones de Claude Code desde Jauría. **Sin comprobar en la app instalada:** el build `c46a691` en sí, el aviso «CLI sin verificar» tras una actualización real de Claude Code, el tope rodante al recortar una sesión real, el interruptor de Configuración → Sesiones, el aviso «Se liberó…», el vínculo de Pulso al continuar una conversación y la nota de una sesión sin salida guardada. Siguen también sin comprobar los cuatro puntos que dejó abiertos [1.4.0](RELEASE_1.4.0.md#verificación-de-la-entrega).
 
 **Revisión.** El borrado automático tuvo cuatro rondas de revisión con Codex y el tope rodante tres; en ambos casos las primeras encontraron fallos que se corrigieron y la última lo dio por instalable con los límites de abajo. Fueron revisiones de código y de comportamiento; **no fue una auditoría integral de seguridad**.
 
