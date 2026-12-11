@@ -79,19 +79,52 @@ fn session_survivors(_: u32) -> Result<Vec<u32>> { bail!("session inventory is o
 /// cause of the first accepted stop: Terminar (`User`) ends `stopped`, a runner
 /// shutdown ends `interrupted` with `detail.cause="shutdown"`. A later stop of
 /// the other kind never replaces it, and a child that had already exited when
-/// the stop came keeps its own `exited`.
+/// the stop came keeps its own `exited` (see `Owned::signal` for how that is
+/// told apart, and its residual).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StopCause { User, Shutdown }
-struct Lifecycle { reaped: bool, uncertain: bool, stop_cause: Option<StopCause> }
+struct Lifecycle { reaped: bool, uncertain: bool, stop_cause: Option<StopCause>,
+    /// The leader was already exiting right after the signal: the cause holds
+    /// only if it then ended killed by a stop signal (`killed_by_stop`).
+    stop_tentative: bool }
 
-/// The leader already exited (unreaped zombie): WNOHANG|WNOWAIT neither waits
-/// nor reaps. Only called under the `Lifecycle` mutex, before the wait thread
-/// can reap, so the PID is still this child's.
-fn leader_exited(pid: u32) -> bool {
+/// How the leader ended, if it already did (unreaped zombie): `(si_code,
+/// si_status)`. WNOHANG|WNOWAIT neither waits nor reaps. Only called under the
+/// `Lifecycle` mutex, before the wait thread can reap, so the PID is this child's.
+fn leader_end(pid: u32) -> Option<(i32, i32)> {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let result = unsafe { libc::waitid(libc::P_PID, pid as _, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
-    result == 0 && info.si_pid != 0
+    (result == 0 && info.si_pid != 0).then_some((info.si_code, info.si_status))
 }
+fn leader_exited(pid: u32) -> bool { leader_end(pid).is_some() }
+
+/// Ended by a signal a stop sends (SIGTERM, then SIGKILL), not by its own exit.
+fn killed_by_stop((code, status): (i32, i32)) -> bool {
+    matches!(code, libc::CLD_KILLED | libc::CLD_DUMPED) && matches!(status, libc::SIGTERM | libc::SIGKILL)
+}
+
+/// Whether a stop whose signal was just posted is accepted, from the leader as
+/// seen right after kill(): `None` not accepted, `Some(tentative)` accepted.
+fn accepted_after_signal(end: Option<(i32, i32)>, exiting: bool) -> Option<bool> {
+    match end {
+        Some(end) => killed_by_stop(end).then_some(false),
+        None => Some(exiting),
+    }
+}
+
+/// `pbi_flags` bit of a process that started exiting (xnu `P_LEXIT`).
+const PROC_FLAG_INEXIT: u32 = 4;
+/// The leader has started exiting but is not a zombie yet (or can no longer be
+/// inspected, which only happens once it is exiting).
+#[cfg(target_os="macos")]
+fn leader_exiting(pid: u32) -> bool {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    let read = unsafe { libc::proc_pidinfo(pid as i32, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size) };
+    read != size || info.pbi_flags & PROC_FLAG_INEXIT != 0
+}
+#[cfg(not(target_os="macos"))]
+fn leader_exiting(_: u32) -> bool { true }
 struct Owned {
     pid: u32,
     master: Mutex<Box<dyn MasterPty + Send>>,
@@ -103,6 +136,9 @@ struct Owned {
     publication: Mutex<()>,
     done: Mutex<bool>,
     wake: Condvar,
+    /// Test seam: runs in `signal` between the liveness check and `kill()`.
+    #[cfg(test)]
+    before_kill: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl Owned {
@@ -121,6 +157,8 @@ impl Owned {
         // portable-pty 0.9's Unix spawn calls setsid before exec. The unreaped
         // leader pins this group ID, including when getpgid(zombie) would fail.
         let target = -pid;
+        #[cfg(test)]
+        if let Some(hook) = &*self.before_kill.lock().unwrap() { hook(); }
         if unsafe { libc::kill(target, signal) } < 0 {
             let error = std::io::Error::last_os_error();
             // It exited between the check and the signal: not this stop's doing.
@@ -128,8 +166,27 @@ impl Owned {
             if error.raw_os_error() != Some(libc::ESRCH) { return Err(error.into()); }
         }
         // The first accepted stop wins: shutdown never overwrites Terminar,
-        // nor Terminar a shutdown already under way.
-        if life.stop_cause.is_none() { life.stop_cause = Some(cause); }
+        // nor Terminar a shutdown already under way. It is accepted only if the
+        // leader was alive when the signal was posted. kill() cannot say so (on
+        // macOS it also succeeds for a zombie leader, and for a group where
+        // another process survives it), so look again now that it returned:
+        // - still running, not exiting: it was alive at posting time (a process
+        //   never comes back from exiting): accepted.
+        // - already a zombie: only a death by the stop signal is this stop's;
+        //   a normal exit (or another signal) began before the signal could act,
+        //   since a handler cannot run and exit inside this window.
+        // - exiting, not yet a zombie: tentative; the wait thread keeps it only
+        //   if the leader ends killed by a stop signal.
+        // Residual: a leader that catches the signal and exits normally within
+        // the microseconds between kill() and this check, or that began a normal
+        // exit before kill() and ends it that way, keeps `exited` and its alert.
+        // Both err towards showing an end, never towards hiding one.
+        if life.stop_cause.is_some() { return Ok(()); }
+        let end = leader_end(self.pid);
+        if let Some(tentative) = accepted_after_signal(end, end.is_none() && leader_exiting(self.pid)) {
+            life.stop_cause = Some(cause);
+            life.stop_tentative = tentative;
+        }
         Ok(())
     }
 
@@ -890,8 +947,9 @@ impl Runner {
             return Err(e);
         }
         let owned = Arc::new(Owned { pid, master:Mutex::new(pair.master),writer:Mutex::new(writer),
-            lifecycle:Mutex::new(Lifecycle {reaped:false,uncertain:false,stop_cause:None}),
-            exited:AtomicBool::new(false),reader_done:AtomicBool::new(false),output_lost:AtomicBool::new(false),publication:Mutex::new(()),done:Mutex::new(false),wake:Condvar::new() });
+            lifecycle:Mutex::new(Lifecycle {reaped:false,uncertain:false,stop_cause:None,stop_tentative:false}),
+            exited:AtomicBool::new(false),reader_done:AtomicBool::new(false),output_lost:AtomicBool::new(false),publication:Mutex::new(()),done:Mutex::new(false),wake:Condvar::new(),
+            #[cfg(test)] before_kill:Mutex::new(None) });
         if let Err(error)=self.terminal_streams.register(session.clone()) {
             unsafe {libc::kill(-(pid as i32),libc::SIGKILL);}
             let _=child.wait();
@@ -907,13 +965,15 @@ impl Runner {
             let observed = loop {
                 let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
                 let result = unsafe { libc::waitid(libc::P_PID,pid as _,&mut info,libc::WEXITED | libc::WNOWAIT) };
-                if result == 0 { break Ok(()); }
+                if result == 0 { break Ok((info.si_code, info.si_status)); }
                 let e = std::io::Error::last_os_error();
                 if e.kind() != std::io::ErrorKind::Interrupted { break Err(e); }
             };
             let mut life = owned.lifecycle.lock().unwrap();
             let (status, detail) = match observed {
-                Ok(()) => {
+                Ok(end) => {
+                    // A tentative stop holds only if the leader died by the stop signal.
+                    let cause = if life.stop_tentative && !killed_by_stop(end) { None } else { life.stop_cause };
                     // The unreaped child pins the owned session/group until wait.
                     // End of a managed session also ends its same-group tools,
                     // including natural CLI exit. Escaped groups remain a limit.
@@ -934,7 +994,7 @@ impl Runner {
                         match remaining {
                             Some(Ok(pids)) if !pids.is_empty() => ("needs_attention",json!({"waitResult":detail,"survivors":pids,"reason":"other process groups remain in the managed Unix session; no signals sent to discovered PIDs"})),
                             Some(Err(e)) => ("needs_attention",json!({"waitResult":detail,"inventoryError":e.to_string()})),
-                            _ => match life.stop_cause {
+                            _ => match cause {
                                 Some(StopCause::User) => ("stopped",detail),
                                 // Cut by the runner's own shutdown (reinstall, restart, quit):
                                 // nobody asked this session to end. Resumable as Interrumpida.
@@ -1818,6 +1878,75 @@ mod stop_cause_tests {
         assert!(row["detail"].get("cause").is_none(),"{row}");
         assert_eq!(child.lifecycle.lock().unwrap().stop_cause,None);
         assert_eq!(pending(&r,"natural"),["ended"],"an end of its own is news");
+        Ok(())
+    }
+
+    #[test]
+    fn a_stop_is_accepted_only_if_the_leader_was_alive_when_signaled() {
+        use libc::{CLD_DUMPED, CLD_EXITED, CLD_KILLED, SIGKILL, SIGSEGV, SIGTERM};
+        // Running and not exiting after kill(): it was alive when the signal was posted.
+        assert_eq!(accepted_after_signal(None, false), Some(false));
+        // Exiting but not a zombie yet: wait for how it ends.
+        assert_eq!(accepted_after_signal(None, true), Some(true));
+        // Already dead: only a death by the stop signal is this stop's.
+        for end in [(CLD_KILLED, SIGTERM), (CLD_KILLED, SIGKILL), (CLD_DUMPED, SIGKILL)] { assert_eq!(accepted_after_signal(Some(end), false), Some(false), "{end:?}"); }
+        for end in [(CLD_EXITED, 0), (CLD_EXITED, 143), (CLD_KILLED, SIGSEGV), (CLD_DUMPED, SIGSEGV)] { assert_eq!(accepted_after_signal(Some(end), false), None, "{end:?}"); }
+        // The wait thread keeps a tentative cause on the same rule.
+        assert!(killed_by_stop((CLD_KILLED, SIGKILL)) && !killed_by_stop((CLD_EXITED, 0)));
+    }
+
+    /// A leader that catches SIGTERM and exits with a normal code (as Claude
+    /// can) was alive when the signal was posted: the shutdown is its cause.
+    #[test]
+    fn a_leader_that_handles_the_shutdown_signal_and_exits_normally_is_interrupted() -> Result<()> {
+        let (_tmp,r)=fixture()?;
+        request(&r,"start",json!({"id":"handled","title":"handled","kind":"shell","rows":24,"cols":80}))?;
+        request(&r,"input",json!({"id":"handled","data":"trap '/bin/sleep 0.2; exit 0' TERM; printf 'TRAP_%s\\n' SET\n"}))?;
+        let until=Instant::now()+Duration::from_secs(5);
+        while !printed(&r,"handled","TRAP_SET")? { ensure!(Instant::now()<until,"trap not set"); thread::sleep(Duration::from_millis(10)); }
+        let child=r.owned.lock().unwrap()["handled"].clone();
+        child.signal(libc::SIGTERM,StopCause::Shutdown)?;
+        {
+            let life=child.lifecycle.lock().unwrap();
+            assert_eq!((life.stop_cause,life.stop_tentative),(Some(StopCause::Shutdown),false),"a running leader is not exiting");
+        }
+        let row=ended(&r,"handled",&child);
+        assert_eq!(row["detail"]["signaled"],false,"the handler exited on its own code: {row}");
+        assert_eq!((row["status"].as_str(),row["detail"]["cause"].as_str()),(Some("interrupted"),Some("shutdown")));
+        r.cleanup_owned();
+        Ok(())
+    }
+
+    /// Codex review of 1.4.3 (Alto): the leader exits on its own between the
+    /// liveness check and kill(), leaving another process of its group alive,
+    /// so the group signal succeeds. That end is the child's own.
+    #[test]
+    fn a_leader_that_exits_between_the_check_and_the_signal_keeps_exited() -> Result<()> {
+        let (_tmp,r)=fixture()?;
+        request(&r,"start",json!({"id":"race","title":"race","kind":"shell","rows":24,"cols":80}))?;
+        // A same-group helper (no job control) that survives the leader's exit
+        // and the terminal hangup, so kill(-pgid) still finds someone alive.
+        request(&r,"input",json!({"id":"race","data":"setopt no_monitor no_hup; (trap '' HUP; exec /bin/sleep 30) & printf 'HELPER_%s\\n' UP\n"}))?;
+        let until=Instant::now()+Duration::from_secs(5);
+        while !printed(&r,"race","HELPER_UP")? { ensure!(Instant::now()<until,"helper not started"); thread::sleep(Duration::from_millis(10)); }
+        let child=r.owned.lock().unwrap()["race"].clone();
+        let pid=child.pid;
+        let leader=child.clone();
+        *child.before_kill.lock().unwrap()=Some(Box::new(move || {
+            leader.input(b"exit\n").unwrap();
+            let until=Instant::now()+Duration::from_secs(5);
+            while !leader_exited(pid) { assert!(Instant::now()<until,"leader did not exit"); thread::sleep(Duration::from_millis(2)); }
+            // The group still has the helper: the signal to the group will succeed.
+            assert_eq!(unsafe { libc::kill(-(pid as i32),0) },0,"no other process left in the group");
+        }));
+        child.signal(libc::SIGTERM,StopCause::Shutdown)?;
+        *child.before_kill.lock().unwrap()=None;
+        assert_eq!(child.lifecycle.lock().unwrap().stop_cause,None,"the leader's own exit came first");
+        let row=ended(&r,"race",&child);
+        assert_eq!(row["status"],"exited","{row}");
+        assert!(row["detail"].get("cause").is_none(),"{row}");
+        assert_eq!(pending(&r,"race"),["ended"],"an end of its own is news");
+        r.cleanup_owned();
         Ok(())
     }
 
