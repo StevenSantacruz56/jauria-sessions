@@ -1181,7 +1181,13 @@ mod tests {
         let Trim { rows, bytes, through, .. } = db.trim_session_output("a", 10_000, 0)?;
         let elapsed = started.elapsed();
         eprintln!("rolling trim of 10,000 of 40,000 interleaved rows: {elapsed:?}");
-        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+        // The bound guards against the quadratic plan (every range walking the
+        // session's index: 10,000 x 40,000 row visits, tens of seconds), not
+        // against machine noise. A debug build under the parallel suite took up
+        // to 1.04 s once; the trim alone takes a fraction of that. 1 s in
+        // release, 5 s in debug: either is far below the quadratic case.
+        let bound = std::time::Duration::from_secs(if cfg!(debug_assertions) { 5 } else { 1 });
+        assert!(elapsed < bound, "{elapsed:?} (bound {bound:?})");
         assert_eq!((rows, through), (10_000, 10_000));
         let (rows_after, _, bytes_after, _, _) = db.usage()?;
         assert_eq!((rows_before - rows_after, bytes_before - bytes_after), (10_000, bytes as i64), "the counted budget drops by what the trim reports");
@@ -1379,9 +1385,22 @@ mod tests {
     }
 
     /// The case of the diagnosis (26 MiB in one session): totals are summed in
-    /// SQLite and only the kept tail is walked.
+    /// SQLite and only the kept tail is walked. Measured on demand, like the
+    /// other worst cases, so it never competes with the timed tests:
+    /// `cargo test --release --bin aw-runner session_tail_start_of_a_26_mib -- --ignored --nocapture`.
     #[test]
+    #[ignore]
     fn session_tail_start_of_a_26_mib_session_is_fast() -> Result<()> {
+        tail_of_a_large_session(4_000, 26 * 1024 * 1024)
+    }
+
+    /// The same path on 2.6 MiB, in every run: the tail is a fraction of it.
+    #[test]
+    fn session_tail_start_of_a_large_session_skips_most_of_it() -> Result<()> {
+        tail_of_a_large_session(400, 26 * 1024 * 1024 / 10)
+    }
+
+    fn tail_of_a_large_session(rows: usize, at_least: i64) -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut db = Store::open(&dir.path().join("db"))?;
         for id in ["big", "other"] { db.insert(&json!({"id":id,"title":id,"kind":"fixture","status":"running","rows":24,"cols":80}))?; }
@@ -1389,18 +1408,19 @@ mod tests {
         let row = json!({"method":"jauria/terminalFrames","params":{"generation":"g","frames":[{"index":1,"kind":"output","data":"QUJD".repeat(1700)}]}}).to_string();
         {
             let tx = db.0.transaction()?;
-            for _ in 0..4_000 {
+            for _ in 0..rows {
                 tx.execute("INSERT INTO events(session_id,kind,data) VALUES('big','provider',?)", [&row])?;
                 tx.execute("INSERT INTO events(session_id,kind,data) VALUES('other','output','QQ==')", [])?;
             }
             tx.commit()?;
         }
         let started = std::time::Instant::now();
-        let tail = db.session_tail_start("big", 4 * 1024 * 1024)?;
+        let tail = db.session_tail_start("big", 256 * 1024)?;
         let elapsed = started.elapsed();
         eprintln!("session_tail_start over {} bytes: {elapsed:?} {tail}", tail["totalBytes"]);
-        assert!(tail["totalBytes"].as_i64().unwrap() > 26 * 1024 * 1024);
-        assert!(tail["skippedBytes"].as_i64().unwrap() > 22 * 1024 * 1024);
+        let total = tail["totalBytes"].as_i64().unwrap();
+        assert!(total > at_least, "{total}");
+        assert!(tail["skippedBytes"].as_i64().unwrap() >= total - 256 * 1024);
         assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
         Ok(())
     }
