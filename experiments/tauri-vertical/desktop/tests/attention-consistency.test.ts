@@ -7,6 +7,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Page } from 'playwright';
+import { STATUS_MS } from '../src/interactive-poll.ts';
 
 async function installMock(page: Page, structured: boolean, preferences = false, runner = false) {
   await page.addInitScript(({ structured, preferences, runner }) => {
@@ -124,6 +125,16 @@ async function counts(page: Page, total: number, unseen: number) {
   assert.equal(dock, unseen, `Dock and header must agree (${total} total, ${unseen} new)`);
 }
 
+/**
+ * Waits until the window has read `status` `n` more times after `start` (a snapshot's
+ * statusReads). 1.4.3 reads it every STATUS_MS (3 s, was 1 s); a fixed sleep no longer
+ * guarantees that a later status was applied.
+ */
+async function statusReadsAfter(page: Page, start: number, n = 1) {
+  await page.waitForFunction(([start, n]) => (window as any).attentionFixture.snapshot().statusReads >= start + n,
+    [start, n], { timeout: 4000 + n * STATUS_MS });
+}
+const statusReads = (page: Page) => page.evaluate(() => (window as any).attentionFixture.snapshot().statusReads as number);
 async function transition(page: Page, id: string, status: string) {
   await page.evaluate(({ id, status }) => (window as any).attentionFixture.state(id, status), { id, status });
   await page.waitForFunction(({ id, status }) =>
@@ -223,7 +234,7 @@ test('real browser: attention totals, unseen header and Dock stay consistent', {
           await ended.click();
           await counts(page, 1, 0);
           assert.deepEqual(await page.evaluate(() => (window as any).attentionFixture.marks), [[{ id: 'background', epoch: 5, through: 1 }]]);
-          await page.waitForTimeout(1300);
+          await statusReadsAfter(page, await statusReads(page));
           await counts(page, 1, 0); // The runner confirmed it: a later status never resurrects the end.
         }, false, false, true);
       });
@@ -244,7 +255,7 @@ test('real browser: attention totals, unseen header and Dock stay consistent', {
           assert.equal(await page.locator('#session-list .session-item').count(), 1, 'attended transient must not remain listed');
           await page.locator('[data-filter="open"]').click();
           await page.locator('#session-list .session-item').filter({ hasText: 'Claude background' }).click();
-          await page.waitForTimeout(1300); // A further status poll must not resurrect the end signal.
+          await statusReadsAfter(page, await statusReads(page)); // A further status poll must not resurrect the end signal.
           await counts(page, 1, 0);
           assert.deepEqual(await page.evaluate(start => (window as any).attentionFixture.badges.slice(start).filter((n: number) => n > 0), badgeStart), []);
         });
@@ -321,8 +332,9 @@ test('real browser: attention totals, unseen header and Dock stay consistent', {
           assert.equal(await pane.locator('.session-picker [role="option"][aria-selected="true"]').textContent().then(t => t?.includes('Claude Code')), true);
           await page.keyboard.press('Escape');
           assert.deepEqual(await geometry(page), before, 'the session picker preserves fitted terminal geometry');
-          await page.evaluate(() => (window as any).attentionFixture.history('foreground', 'limited', 'quota'));
-          await page.waitForTimeout(1300);
+          // Change the runner's history state and note the reads so far in one step: the next read carries it.
+          const reads = await page.evaluate(() => { const f = (window as any).attentionFixture; f.history('foreground', 'limited', 'quota'); return f.snapshot().statusReads as number; });
+          await statusReadsAfter(page, reads);
           assert.equal(await pane.locator('.session-state').textContent(), 'Abierta');
           assert.equal(await page.locator('#notice').isVisible(), false);
           await counts(page, 1, 0);
