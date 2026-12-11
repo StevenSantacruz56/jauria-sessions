@@ -310,7 +310,7 @@ impl Runner {
     /// order as rename: a pre-rename snapshot cannot overwrite the renamed fallback.
     fn refresh_status_cache(&self, db: &Store) {
         let value=(|| -> Result<Value> {
-            Ok(json!({"pid":std::process::id(),"generation":self.generation,"sessions":db.sessions()?,"lastSeq":db.last_seq()?,"statusVersion":2,"pulsoVersion":1,"pulsoBoardVersion":1,"pulsoAvailable":self.pulso.as_ref().is_some_and(|p|p.available()),"nativeResumeVersion":1,"terminalSessionVersion":1,"normalTerminalVersion":1,"claudeNativeConfigVersion":1,"terminalStreamVersion":1,"nativePermissionsVersion":1,"runnerVersion":env!("CARGO_PKG_VERSION"),"telemetryVersion":1,"codexVersion":1,"retention":db.retention()?}))
+            Ok(json!({"pid":std::process::id(),"generation":self.generation,"sessions":db.sessions()?,"lastSeq":db.last_seq()?,"statusVersion":2,"pulsoVersion":1,"pulsoBoardVersion":1,"pulsoAvailable":self.pulso.as_ref().is_some_and(|p|p.available()),"nativeResumeVersion":1,"terminalSessionVersion":1,"normalTerminalVersion":1,"claudeNativeConfigVersion":1,"terminalStreamVersion":1,"nativePermissionsVersion":1,"runnerVersion":env!("CARGO_PKG_VERSION"),"runnerCommit":env!("JAURIA_RUNNER_COMMIT"),"telemetryVersion":1,"codexVersion":1,"retention":db.retention()?}))
         })();
         if let Ok(value)=value { *self.status_cache.lock().unwrap()=value; }
     }
@@ -1874,6 +1874,7 @@ mod session_admission_tests {
         let (_tmp,r)=fixture()?;
         let status=request(&r,"status",json!({}))?;
         assert_eq!(status["sessionTailVersion"],1);
+        assert!(status["runnerCommit"].as_str().is_some_and(|c|!c.is_empty()));
         {let mut db=r.db.lock().unwrap();db.insert(&json!({"id":"tail","title":"tail","kind":"shell","status":"exited","rows":24,"cols":80}))?;for _ in 0..3 {db.output("tail","QUJD")?;}}
         assert_eq!(request(&r,"session_tail_start",json!({"id":"tail"}))?,json!({"after":0,"skippedFrames":0,"skippedBytes":0,"totalBytes":12}));
         assert_eq!(request(&r,"session_tail_start",json!({"id":"tail","maxBytes":262144}))?["after"],0);
