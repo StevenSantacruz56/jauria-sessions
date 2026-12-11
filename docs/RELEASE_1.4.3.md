@@ -20,6 +20,7 @@ La versión 1.4.3 aclara cómo terminó cada sesión, lleva a Interrumpidas las 
 - **Solo la cola.** Con un runner que ofrece `session_tail_start`, una sesión cerrada reproduce sus últimos 4 MiB con la línea «[Salida anterior omitida: N MiB · Cargar todo]»; «Cargar todo» pinta el resto.
 - **Retención del runner.** El borrado automático vuelve a comprobar las sesiones abiertas con el bloqueo tomado (B1) y el fin de un turno de Codex ya no aplaza hasta 5 minutos el borrado de una sesión grande (B2).
 - **Lectura del historial más robusta.** Una página vacía que dice que hay más es un error, no un bucle. Solo se reintentan los fallos pasajeros del puente; `Unknown session` falla a la primera.
+- **«Abrir sesión» no pierde el clic.** Un repintado mientras se pulsaba el botón (o el nombre de una herramienta) reescribía su texto y WebKit descartaba el clic; ahora esos textos solo se escriben al cambiar.
 
 ## Compatibilidad y actualización
 

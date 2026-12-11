@@ -221,6 +221,12 @@ const nativeAttention = new NativeAttention({
 function activeView() { return panes[focusedPane]?.id ? views.get(panes[focusedPane].id!) : undefined; }
 // Null-safe: the Configuración controls are moved into its dialog, which is removed on unload.
 function text(selector: string, value: string) { const node = document.querySelector(selector); if (node) node.textContent = value; }
+/**
+ * For text inside something clickable that a refresh repaints: write only on change. Setting the same
+ * text still replaces the node, and WebKit (the app's WKWebView) drops a click whose press and release
+ * land on different text nodes: a repaint while «Abrir sesión» is held swallowed the click.
+ */
+function controlText(selector: string, value: string) { const node = document.querySelector(selector); if (node && node.textContent !== value) node.textContent = value; }
 function closeSidebar() { $('.workspace-shell').classList.remove('sidebar-open'); $('#sidebar-scrim').hidden = true; $('#toggle-sidebar').setAttribute('aria-expanded', 'false'); }
 /**
  * `preset` (Empezar de nuevo aquí, Nueva sesión en esta carpeta): folder, provider and name
@@ -297,13 +303,13 @@ function syncNewSessionDialog(occupied: number, sessions: Session[]) {
   $<HTMLSelectElement>('#session-project').disabled = working; $<HTMLInputElement>('#session-title').disabled = working;
   const terminalSupported = runner?.normalTerminalVersion === 1;
   $<HTMLInputElement>('input[name=provider][value=terminal]').disabled = !terminalSupported || working;
-  text('#new-terminal-status', connecting ? 'Conectando…' : !connected ? 'Sin conexión' : terminalSupported ? 'Shell zsh' : 'Requiere reiniciar runner');
+  controlText('#new-terminal-status', connecting ? 'Conectando…' : !connected ? 'Sin conexión' : terminalSupported ? 'Shell zsh' : 'Requiere reiniciar runner');
   const toolLabel: Record<ToolState, string> = { available: 'CLI disponible', missing: 'CLI no instalada', unknown: 'CLI sin verificar', checking: 'Comprobando…' };
   for (const kind of ['codex', 'claude'] as const) {
     const input = $<HTMLInputElement>(`input[name=provider][value=${kind}]`);
     // A missing CLI cannot be chosen; a preset that names it stays selected so the reason is shown.
     input.disabled = (toolState[kind] === 'missing' && !input.checked) || working;
-    text(`#new-${kind}-status`, toolLabel[toolState[kind]]);
+    controlText(`#new-${kind}-status`, toolLabel[toolState[kind]]);
   }
   const missing = (['codex', 'claude'] as const).filter(kind => toolState[kind] === 'missing');
   $('#provider-help').hidden = !missing.length;
@@ -316,7 +322,7 @@ function syncNewSessionDialog(occupied: number, sessions: Session[]) {
   $('#start-blocked').hidden = !reason; text('#start-blocked-text', reason?.text ?? ''); $('#reconnect-from-dialog').hidden = !reason?.reconnect;
   const startButton = $<HTMLButtonElement>('#start-session');
   startButton.hidden = !!pendingLink; startButton.disabled = !!reason || working;
-  startButton.textContent = openingSession ? 'Abriendo sesión…' : 'Abrir sesión';
+  controlText('#start-session', openingSession ? 'Abriendo sesión…' : 'Abrir sesión');
   startButton.setAttribute('aria-describedby', reason ? 'start-blocked-text' : 'session-capacity');
   $('#session-conflict').hidden = !claudeFolderConflict(sessions, provider, selectedDirectory);
   for (const id of ['cancel-session', 'cancel-session-x']) $<HTMLButtonElement>(`#${id}`).disabled = working;
