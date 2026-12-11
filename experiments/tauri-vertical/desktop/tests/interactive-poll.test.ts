@@ -125,3 +125,20 @@ console.log('PASS interactive polling: immediate wake, bounded activity window')
   assert.ok(undrained > visible, 'draining closed rings is what keeps the rate flat as sessions end');
   console.log('PASS simulated call rate at rest within 3-5 calls/s');
 }
+
+// 1.4.3: the idle sleep never runs past the next `status` read, so attention seen
+// through status lags at most STATUS_MS (not STATUS_MS plus a 1–2 s sleep).
+{
+  let t = 0; const p = new InteractivePoll(() => t);
+  t = 60000; // Quiet for a minute: visible 1 s, hidden 2 s.
+  assert.equal(p.delay(true), 1000); assert.equal(p.delay(false), 2000);
+  for (const foreground of [true, false]) {
+    const started = performance.now();
+    await p.wait(foreground, 40);
+    const slept = performance.now() - started;
+    assert.ok(slept < 500, `${foreground ? 'visible' : 'hidden'} sleep capped at the status due time (${slept.toFixed(0)} ms)`);
+  }
+  const started = performance.now(); await p.wait(true, -5);
+  assert.ok(performance.now() - started < 500, 'an overdue status wakes on the next task');
+  console.log('PASS idle sleep never delays a due status read');
+}

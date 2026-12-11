@@ -38,14 +38,15 @@ export class InteractivePoll {
     if (this.now() < this.outputUntil) return POLL_MS.output;
     return quiet < QUIET_STEP_MS[0] ? steps[0] : quiet < QUIET_STEP_MS[1] ? steps[1] : steps[2];
   }
-  wait(foreground: boolean): Promise<void> {
+  /** `dueIn`: ms until the next `status` read is due; the sleep never runs past it, so status keeps STATUS_MS. */
+  wait(foreground: boolean, dueIn = Infinity): Promise<void> {
     return new Promise(resolve => {
       const finish = () => {
         clearTimeout(timer);
         if (this.wake === finish) { this.wake = undefined; this.wakeOnInput = false; }
         resolve();
       };
-      const timer = setTimeout(finish, this.delay(foreground));
+      const timer = setTimeout(finish, Math.max(0, Math.min(this.delay(foreground) as number, dueIn)));
       // Focus, visibility and more pages always wake it; input only when visible.
       this.wake = finish;
       this.wakeOnInput = foreground;

@@ -1916,7 +1916,7 @@ async function poll(version: number) {
       // xterm and the event counter; rebuilding chrome every 12ms adds latency.
       await evidence();
       const yielding=performance.now();
-      if (!page.hasMore && !nativeMore) await interactivePoll.wait(document.visibilityState === 'visible');
+      if (!page.hasMore && !nativeMore) await interactivePoll.wait(document.visibilityState === 'visible', STATUS_MS - (Date.now() - statusAt));
       else await new Promise(resolve => setTimeout(resolve, 0));
       if(smoke){streamMetrics.lastYieldMs=performance.now()-yielding;streamMetrics.maxYieldMs=Math.max(streamMetrics.maxYieldMs,streamMetrics.lastYieldMs);}
     }
