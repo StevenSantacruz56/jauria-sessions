@@ -490,7 +490,11 @@ pub fn run(db: Arc<Mutex<Store>>, admission: Arc<Mutex<()>>, control: Control,
         control.ready.store(false,Ordering::Release);pumped
     })();
     // The work ended (on its own, by a stop or by a fault): a stop from now on
-    // is not its cause.
+    // is not its cause. Unlike a PTY leader (runner.rs `Owned::signal`) there
+    // is no window where an end of its own takes a stop's cause: the actor
+    // returns Ok only after it read the stop flag (or once its intent channel
+    // is gone, which follows a stop); a provider that exits on its own makes
+    // it return an error, and `finish` ignores the cause of a faulted end.
     let cause = control.resolve_stop();
     control.ready.store(false,Ordering::Release);
     // Cleanup executes for every Result path, including persistence failure.
