@@ -37,6 +37,8 @@ pub fn allowed_args(op: &str) -> Option<&'static [&'static str]> {
         "release" => &["id", "confirmed", "generation"],
         "events" => &["after", "limit"],
         "session_events" => &["id", "after", "limit"],
+        // Start cursor of a session's last maxBytes of saved output (sessionTailVersion 1).
+        "session_tail_start" => &["id", "maxBytes"],
         "history_usage" => &[],
         "terminal_live" => &["id", "after", "limit"],
         "mark_seen" => &["items"],
@@ -56,6 +58,21 @@ pub fn settings_args(args: &Value) -> Result<(Option<u64>, Option<bool>), &'stat
         Some(value) => Some(value.as_bool().ok_or("pulsoAutoAccess must be a boolean")?),
     };
     Ok((limit, auto))
+}
+
+/// `session_tail_start`: bounds of `maxBytes` (stored bytes). The floor is one
+/// page (no saved row is larger), so the tail always holds the newest row.
+pub const TAIL_MIN_BYTES: u64 = 256 * 1024;
+pub const TAIL_MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub const TAIL_DEFAULT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// `session_tail_start` value: `maxBytes`, optional (default 4 MiB), an integer
+/// from 256 KiB to 16 MiB.
+pub fn session_tail_args(args: &Value) -> Result<u64, &'static str> {
+    match args.get("maxBytes") {
+        None => Ok(TAIL_DEFAULT_BYTES),
+        Some(value) => value.as_u64().filter(|n| (TAIL_MIN_BYTES..=TAIL_MAX_BYTES).contains(n)).ok_or("maxBytes must be an integer from 262144 to 16777216"),
+    }
 }
 
 /// `set_provider_signals` value: `enabled`, required and strictly boolean.
@@ -83,6 +100,16 @@ mod tests {
         assert_eq!(history_auto_purge_args(&json!({"enabled":true})), Ok(true));
         for bad in [json!({}), json!({"enabled":0}), json!({"enabled":"false"}), json!({"enabled":null})] { assert!(history_auto_purge_args(&bad).is_err(), "{bad}"); }
         assert_eq!(allowed_args("set_history_auto_purge"), Some(&["enabled"][..]));
+    }
+    #[test]
+    fn session_tail_args_are_optional_and_bounded() {
+        assert_eq!(session_tail_args(&json!({"id":"s"})), Ok(4 * 1024 * 1024));
+        assert_eq!(session_tail_args(&json!({"maxBytes":262144})), Ok(262144));
+        assert_eq!(session_tail_args(&json!({"maxBytes":16777216})), Ok(16777216));
+        for bad in [json!({"maxBytes":262143}), json!({"maxBytes":16777217}), json!({"maxBytes":"4194304"}), json!({"maxBytes":-1}), json!({"maxBytes":1.5}), json!({"maxBytes":null})] {
+            assert!(session_tail_args(&bad).is_err(), "{bad}");
+        }
+        assert_eq!(allowed_args("session_tail_start"), Some(&["id", "maxBytes"][..]));
     }
     #[test]
     fn settings_args_are_optional_and_strict() {

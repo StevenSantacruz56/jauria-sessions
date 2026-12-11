@@ -186,11 +186,14 @@ fn process_end_closes_the_turn_and_unseen_alerts_survive_a_restart() {
     let rows = status["sessions"].as_array().unwrap();
     let w = &rows.iter().find(|r| r["id"] == "w").unwrap()["agent"];
     assert_eq!(w["pending"]["ended"]["seq"], agent["pending"]["ended"]["seq"]);
-    let b = &rows.iter().find(|r| r["id"] == "b").unwrap()["agent"];
+    let b_row = rows.iter().find(|r| r["id"] == "b").unwrap();
+    // The orderly restart cut it (1.4.3): Interrumpida by shutdown, resumable.
+    assert_eq!((b_row["status"].as_str(), b_row["detail"]["cause"].as_str()), (Some("interrupted"), Some("shutdown")));
+    let b = &b_row["agent"];
     assert!(b["state"].is_null(), "no PTY survives a restart");
-    // The orderly restart stopped it: its needs left with the process and the end is the unseen alert.
+    // Its needs left with the process, and a shutdown is not a «terminó» alert.
     assert!(b["pending"].get("needs").is_none(), "a dead process no longer asks for the person");
-    assert!(b["pending"]["ended"]["seq"].as_u64().unwrap() > 0);
+    assert!(b["pending"].get("ended").is_none(), "the shutdown end is not news: {b}");
     let db = Connection::open(app.path("data/runner.sqlite")).unwrap();
     assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
 }

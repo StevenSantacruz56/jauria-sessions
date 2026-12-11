@@ -105,7 +105,7 @@ impl Runner {
     fn codex_control(&self,id:&str,generation:i64)->Result<Control>{
         let jobs=self.codex_jobs.lock().unwrap();let job=jobs.get(id).context("La conexión no está bajo custodia de este runner; no se reenvía la instrucción")?;
         ensure!(!job.worker.is_finished() && job.control.generation==generation && !job.control.stop.load(Ordering::Acquire),"La conexión cambió o se está cerrando");
-        Ok(Control{stop:job.control.stop.clone(),ready:job.control.ready.clone(),tx:job.control.tx.clone(),generation,attention:job.control.attention.clone(),pid:job.control.pid.clone(),retention:job.control.retention.clone()})
+        Ok(Control{stop:job.control.stop.clone(),ready:job.control.ready.clone(),tx:job.control.tx.clone(),generation,attention:job.control.attention.clone(),pid:job.control.pid.clone(),retention:job.control.retention.clone(),stop_cause:job.control.stop_cause.clone()})
     }
     pub(super) fn stop_codex(&self,id:&str,generation:i64)->Result<Value>{
         {
@@ -114,7 +114,7 @@ impl Runner {
             let stored=self.db.lock().unwrap().session(id)?.context("Sesión desconocida")?;
             ensure!(stored["codex"]["generation"]==generation,"La conexión cambió; la detención no se aplica a otra generación");
             if let Some(pulso)=&self.pulso {let _=pulso.revoke_session(id);}
-            if let Some(job)=jobs.get(id){ensure!(job.control.generation==generation,"La conexión cambió");self.attention.stop_requested(id);job.control.ready.store(false,Ordering::Release);job.control.stop.store(true,Ordering::Release);}
+            if let Some(job)=jobs.get(id){ensure!(job.control.generation==generation,"La conexión cambió");self.attention.stop_requested(id);job.control.request_stop(codex_runtime::STOP_USER);}
             else {ensure!(matches!(stored["status"].as_str(),Some("exited"|"stopped"|"failed"|"interrupted"|"released")),"Sesión sin custodia; no se envían señales");return Ok(stored);}
         }
         let until=Instant::now()+Duration::from_secs(10);
@@ -161,7 +161,8 @@ impl Runner {
                 Some(crate::pulso_mcp_config::PulsoMcp::new(std::env::current_exe()?,self.data_dir.join("pulso-grants").join(format!("{id}.json")))?)
             }else{None}
         }else{None};
-        let (control,rx)=codex_runtime::channel(generation);let worker_control=Control{stop:control.stop.clone(),ready:control.ready.clone(),tx:control.tx.clone(),generation,attention:Some(self.attention.clone()),pid:control.pid.clone(),retention:Some(self.retention.clone())};let owner=self.clone();let sid=id.to_owned();
+        let (control,rx)=codex_runtime::channel(generation);let worker_control=Control{stop:control.stop.clone(),ready:control.ready.clone(),tx:control.tx.clone(),generation,attention:Some(self.attention.clone()),pid:control.pid.clone(),retention:Some(self.retention.clone()),stop_cause:control.stop_cause.clone()};let owner=self.clone();let sid=id.to_owned();
+        let done=Arc::new(AtomicBool::new(false));let worker_done=done.clone();
         let worker=thread::Builder::new().name("jauria-codex".into()).spawn(move||{
             let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||codex_runtime::run(owner.db.clone(),owner.mutations.clone(),worker_control,rx,sid.clone(),cwd,pulso_mcp)));
             if let Some(pulso)=&owner.pulso {let _=pulso.revoke_session(&sid);}
@@ -172,10 +173,12 @@ impl Runner {
                 }
             }
             // Its persisted end (final or not) may make room for automatic retention.
+            // Done first: the pass this wakes must not count this worker as live.
+            worker_done.store(true,Ordering::Release);
             owner.retention.finished();
         });
         let worker=match worker{Ok(worker)=>worker,Err(e)=>{self.db.lock().unwrap().state(id,"failed",json!({"reason":"Connection worker not started"}))?;return Err(e.into());}};
-        self.codex_jobs.lock().unwrap().insert(id.to_owned(),CodexJob{control,worker});
+        self.codex_jobs.lock().unwrap().insert(id.to_owned(),CodexJob{control,worker,done});
         self.db.lock().unwrap().session(id)?.context("Sesión desconocida")
     }
 }
@@ -191,7 +194,7 @@ mod tests {
             let (control,rx)=codex_runtime::channel(1);control.ready.store(true,Ordering::Release);
             if full{for _ in 0..32{control.tx.try_send(Intent::Interrupt{identity:Value::Null}).unwrap();}}
             let (tx,end)=std::sync::mpsc::channel();let worker=thread::spawn(move||{let _=end.recv();});
-            r.codex_jobs.lock().unwrap().insert("query".into(),CodexJob{control:control.clone(),worker});
+            r.codex_jobs.lock().unwrap().insert("query".into(),CodexJob{control:control.clone(),worker,done:Default::default()});
             let checked=(||->Result<()>{
                 let result=r.codex_request("codex_turn",&json!({"id":"query","commandId":"c","turnId":"t","attemptId":"a","generation":1,"prompt":"fixture"}));
                 if full{
@@ -213,13 +216,103 @@ mod tests {
         let mut end=claim["result"].clone();end["status"]=json!("interrupted");end["nativeTurnId"]=json!("native-turn");ledger::finish_turn(&db.0,&end)?;}
         let (control,_rx)=codex_runtime::channel(1);control.ready.store(true,Ordering::Release);
         let (tx,rx)=std::sync::mpsc::channel();let worker=thread::spawn(move||{let _=rx.recv();});
-        r.codex_jobs.lock().unwrap().insert("query".into(),CodexJob{control:control.clone(),worker});
+        r.codex_jobs.lock().unwrap().insert("query".into(),CodexJob{control:control.clone(),worker,done:Default::default()});
         let result=(||->Result<()>{
             assert_eq!(r.codex_request("codex_state",&json!({"id":"query"}))?["acceptingTurns"],false);
             let error=r.codex_request("codex_turn",&json!({"id":"query","commandId":"second","turnId":"second-turn","attemptId":"second-attempt","generation":1,"prompt":"must not send"})).unwrap_err();
             assert!(error.to_string().contains("detén y reanuda"));assert!(control.ready.load(Ordering::Acquire));
             assert_eq!(r.db.lock().unwrap().0.query_row("SELECT count(*) FROM provider_commands",[],|row|row.get::<_,i64>(0))?,1);Ok(())
         })();tx.send(()).unwrap();r.codex_jobs.lock().unwrap().remove("query").unwrap().worker.join().unwrap();result
+    }
+    /// S2 for structured Codex: a worker that ends as `codex_runtime::run` does
+    /// (resolve_stop, then finish). It ends when told to (`natural`) or when it
+    /// sees the stop flag, then waits `pending` first: a stop accepted but not
+    /// yet effective, so a second stop can race it.
+    fn structured(r:&Arc<Runner>,tmp:&tempfile::TempDir,id:&str,pending:Duration)->Result<(Control,std::sync::mpsc::Sender<()>)>{
+        {let mut db=r.db.lock().unwrap();db.insert_codex(&json!({"id":id,"title":id,"kind":"codex","cwd":tmp.path(),"status":"running","rows":24,"cols":80}))?;ledger::bind_thread(&db.0,id,1,"native-thread")?;}
+        let (mut control,_rx)=codex_runtime::channel(1);control.attention=Some(r.attention.clone());
+        r.attention.pty(id,&[(crate::agent_signals::Signal::State(crate::agent_signals::Declared::Blocked),None)]);
+        let (natural,end)=std::sync::mpsc::channel::<()>();
+        let (worker_control,db,sid)=(control.clone(),r.db.clone(),id.to_owned());
+        let worker=thread::spawn(move||{
+            loop { if worker_control.stop.load(Ordering::Acquire) {thread::sleep(pending);break;} if end.try_recv().is_ok() {break;} thread::sleep(Duration::from_millis(2)); }
+            let cause=worker_control.resolve_stop();
+            codex_runtime::finish(&db,&worker_control,&sid,None,true,false,cause).unwrap();
+        });
+        r.codex_jobs.lock().unwrap().insert(id.into(),CodexJob{control:control.clone(),worker,done:Default::default()});
+        Ok((control,natural))
+    }
+    fn end_of(r:&Arc<Runner>,id:&str)->Value { r.db.lock().unwrap().session(id).unwrap().unwrap() }
+    fn pending(r:&Arc<Runner>,id:&str)->Vec<String> {
+        r.attention.snapshot(id).map(|v|v["pending"].as_object().map(|p|p.keys().cloned().collect()).unwrap_or_default()).unwrap_or_default()
+    }
+    fn wait_cause(c:&Control,cause:u8){let until=Instant::now()+Duration::from_secs(5);while c.stop_cause.load(Ordering::Acquire)!=cause{assert!(Instant::now()<until,"stop not accepted");thread::sleep(Duration::from_millis(2));}}
+    fn runner()->Result<(tempfile::TempDir,Arc<Runner>)>{
+        let tmp=tempfile::tempdir_in("/tmp")?;fs::set_permissions(tmp.path(),fs::Permissions::from_mode(0o700))?;
+        let r=Arc::new(Runner::open(tmp.path().join("data"),tmp.path().join("sock"),tmp.path().join("token"))?);Ok((tmp,r))
+    }
+
+    #[test]fn structured_terminar_then_shutdown_stays_stopped_without_ended()->Result<()>{
+        let (tmp,r)=runner()?;
+        let (control,_natural)=structured(&r,&tmp,"cx",Duration::from_millis(200))?;
+        let stopper=r.clone();let terminar=thread::spawn(move||stopper.stop_codex("cx",1));
+        wait_cause(&control,codex_runtime::STOP_USER);
+        r.cleanup_owned();
+        terminar.join().unwrap()?;
+        let row=end_of(&r,"cx");
+        assert_eq!(row["status"],"stopped");assert!(row["detail"].get("cause").is_none(),"{row}");
+        assert!(pending(&r,"cx").is_empty(),"{:?}",pending(&r,"cx"));
+        Ok(())
+    }
+    #[test]fn structured_shutdown_then_terminar_is_interrupted_by_shutdown_without_ended()->Result<()>{
+        let (tmp,r)=runner()?;
+        let (control,_natural)=structured(&r,&tmp,"cx",Duration::from_millis(200))?;
+        let closer=r.clone();let shutdown=thread::spawn(move||closer.cleanup_owned());
+        wait_cause(&control,codex_runtime::STOP_SHUTDOWN);
+        // A Terminar that had already passed its checks: what stop_codex does.
+        r.attention.stop_requested("cx");control.request_stop(codex_runtime::STOP_USER);
+        shutdown.join().unwrap();
+        let row=end_of(&r,"cx");
+        assert_eq!((row["status"].as_str(),row["detail"]["cause"].as_str()),(Some("interrupted"),Some("shutdown")));
+        assert!(pending(&r,"cx").is_empty(),"no «terminó» and no «needs»: {:?}",pending(&r,"cx"));
+        Ok(())
+    }
+    #[test]fn structured_shutdown_of_a_live_connection_is_interrupted()->Result<()>{
+        let (tmp,r)=runner()?;
+        structured(&r,&tmp,"cx",Duration::ZERO)?;
+        r.cleanup_owned();
+        let row=end_of(&r,"cx");
+        assert_eq!((row["status"].as_str(),row["detail"]["cause"].as_str()),(Some("interrupted"),Some("shutdown")));
+        assert!(pending(&r,"cx").is_empty(),"{:?}",pending(&r,"cx"));
+        // Resumable: codex_resume accepts an interrupted session as final.
+        assert!(crate::storage::final_status("interrupted"));
+        Ok(())
+    }
+    #[test]fn structured_end_of_its_own_before_the_shutdown_keeps_exited()->Result<()>{
+        let (tmp,r)=runner()?;
+        let (control,natural)=structured(&r,&tmp,"cx",Duration::ZERO)?;
+        natural.send(())?;
+        let until=Instant::now()+Duration::from_secs(5);
+        while end_of(&r,"cx")["status"]=="running" {assert!(Instant::now()<until);thread::sleep(Duration::from_millis(2));}
+        r.cleanup_owned();
+        assert_eq!(control.stop_cause.load(Ordering::Acquire),codex_runtime::STOP_CLOSED,"the late stop was not accepted");
+        assert_eq!(end_of(&r,"cx")["status"],"exited");
+        assert_eq!(pending(&r,"cx").iter().filter(|k|*k=="ended").count(),1,"an end of its own is news");
+        Ok(())
+    }
+    #[test]fn structured_stop_causes_first_accepted_wins_and_close_fences_late_stops(){
+        let (c,_rx)=codex_runtime::channel(1);
+        c.request_stop(codex_runtime::STOP_SHUTDOWN);c.request_stop(codex_runtime::STOP_USER);
+        assert_eq!(c.resolve_stop(),codex_runtime::STOP_SHUTDOWN,"a pending shutdown stop is the cause even if the work then ends");
+        let (c,_rx)=codex_runtime::channel(1);
+        assert_eq!(c.resolve_stop(),codex_runtime::STOP_NONE);
+        c.request_stop(codex_runtime::STOP_SHUTDOWN);
+        assert!(c.stop.load(Ordering::Acquire));
+        assert_eq!(c.stop_cause.load(Ordering::Acquire),codex_runtime::STOP_CLOSED);
+        // The flag alone (unconfirmed interrupt or answer) still ends `stopped`.
+        let (c,_rx)=codex_runtime::channel(1);
+        c.stop.store(true,Ordering::Release);
+        assert_eq!(c.resolve_stop(),codex_runtime::STOP_FLAG);
     }
     #[test]fn querying_an_unobserved_command_has_no_start_or_ledger_effect()->Result<()>{
         let tmp=tempfile::tempdir_in("/tmp")?;fs::set_permissions(tmp.path(),fs::Permissions::from_mode(0o700))?;
