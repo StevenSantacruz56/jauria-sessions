@@ -944,6 +944,48 @@ impl Store {
         Self::event_page_rows(out, after, limit, more)
     }
 
+    /// Where to start replaying one session so that its saved output after that
+    /// point weighs at most `max_bytes` (sessionTailVersion 1). Output means the
+    /// rows a purge removes (`output`/`provider`), weighed as stored (encoded
+    /// bytes, the measure of `history_usage` and of the quotas).
+    ///
+    /// `after` is a `session_events` cursor: the seq of the newest saved output
+    /// row left out, or 0 when everything fits (a full replay, as before). Other
+    /// rows after it (state, resize, purge markers) are replayed as usual; rows a
+    /// purge or rolling trim removed are not counted, they no longer exist.
+    /// Totals are summed in SQLite (one index range per kind); only the tail that
+    /// is kept is walked, newest first, one bounded seek per kind.
+    pub fn session_tail_start(&self, id: &str, max_bytes: i64) -> Result<Value> {
+        ensure!(max_bytes > 0, "invalid tail size");
+        ensure!(self.0.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?)",[id],|r|r.get::<_,bool>(0))?, "Unknown session");
+        const SIZE: &str = "length(CAST(data AS BLOB))";
+        let (rows, bytes): (i64, i64) = self.0.query_row(&format!(
+            "SELECT (SELECT COUNT(*) FROM events WHERE session_id=?1 AND kind='output')+(SELECT COUNT(*) FROM events WHERE session_id=?1 AND kind='provider'),
+                    (SELECT COALESCE(SUM({SIZE}),0) FROM events WHERE session_id=?1 AND kind='output')+(SELECT COALESCE(SUM({SIZE}),0) FROM events WHERE session_id=?1 AND kind='provider')"),
+            [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let page = |after: i64, skipped_rows: i64, skipped_bytes: i64| json!({"after":after,"skippedFrames":skipped_rows,"skippedBytes":skipped_bytes,"totalBytes":bytes});
+        if bytes <= max_bytes { return Ok(page(0, 0, 0)); }
+        let sql = format!("SELECT seq,{SIZE} FROM events WHERE session_id=?1 AND kind=?2 ORDER BY seq DESC");
+        let (mut output, mut provider) = (self.0.prepare(&sql)?, self.0.prepare(&sql)?);
+        let (mut output, mut provider) = (output.query(params![id, "output"])?, provider.query(params![id, "provider"])?);
+        let next = |rows: &mut rusqlite::Rows<'_>| -> Result<Option<(i64, i64)>> { Ok(match rows.next()? { Some(r) => Some((r.get(0)?, r.get(1)?)), None => None }) };
+        let (mut a, mut b) = (next(&mut output)?, next(&mut provider)?);
+        let (mut kept_rows, mut kept_bytes) = (0i64, 0i64);
+        loop {
+            // Newest first across both kinds (merge of two descending index scans).
+            let (seq, size) = match (a, b) {
+                (Some(x), Some(y)) if x.0 > y.0 => { a = next(&mut output)?; x }
+                (Some(x), None) => { a = next(&mut output)?; x }
+                (_, Some(y)) => { b = next(&mut provider)?; y }
+                // Unreachable while bytes > max_bytes; kept for safety.
+                (None, None) => return Ok(page(0, 0, 0)),
+            };
+            if kept_bytes + size > max_bytes { return Ok(page(seq, rows - kept_rows, bytes - kept_bytes)); }
+            kept_rows += 1;
+            kept_bytes += size;
+        }
+    }
+
     /// Last seq of the run of rolling markers of `id` that continues after
     /// `from`, and whether any event of the session follows it.
     fn rolling_run_end(&self, id: &str, from: i64, kinds: &[String]) -> Result<(i64, Option<String>, bool)> {
@@ -1253,6 +1295,113 @@ mod tests {
         // Recovery reads the trim from the archive.
         assert_eq!(db.rolling_archive("a")?, Some((Some(101), 110)));
         assert_eq!(db.rolling_archive("b")?, None);
+        Ok(())
+    }
+
+    /// Saved output bytes of `id` after `after`, and the size of the row at `after`.
+    fn tail_bytes(db: &Store, id: &str, after: i64) -> Result<(i64, i64)> {
+        Ok(db.0.query_row("SELECT COALESCE(SUM(CASE WHEN seq>?2 THEN length(CAST(data AS BLOB)) END),0),COALESCE(SUM(CASE WHEN seq=?2 THEN length(CAST(data AS BLOB)) END),0)
+            FROM events WHERE session_id=?1 AND kind IN ('output','provider')", params![id, after], |r| Ok((r.get(0)?, r.get(1)?)))?)
+    }
+
+    #[test]
+    fn session_tail_start_bounds_the_replayed_output_and_counts_what_it_skips() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(&dir.path().join("db"))?;
+        for id in ["a", "b", "empty"] { db.insert(&json!({"id":id,"title":id,"kind":"fixture","status":"running","rows":24,"cols":80}))?; }
+        // Legacy `output` and native `provider` rows interleaved with another session, plus a resize.
+        let frame = |n: u64| json!({"method":"jauria/terminalFrames","params":{"generation":"g","frames":[{"index":n,"kind":"output","data":"QUJD".repeat(200)}]}});
+        for n in 1..=60u64 {
+            if n % 3 == 0 { db.output("a", &"QQ==".repeat(100))?; } else { db.provider_event("a", &frame(n))?; }
+            db.output("b", "QQ==")?;
+            if n == 30 { db.resize("a", 30, 100)?; }
+        }
+        let total: i64 = db.0.query_row("SELECT SUM(length(CAST(data AS BLOB))) FROM events WHERE session_id='a' AND kind IN ('output','provider')", [], |r| r.get(0))?;
+        // Everything fits: replay from the start, as today.
+        assert_eq!(db.session_tail_start("a", total)?, json!({"after":0,"skippedFrames":0,"skippedBytes":0,"totalBytes":total}));
+        for max in [total - 1, total / 2, 2_000, 900] {
+            let tail = db.session_tail_start("a", max)?;
+            let after = tail["after"].as_i64().unwrap();
+            let (kept, at) = tail_bytes(&db, "a", after)?;
+            assert!(after > 0 && at > 0, "the cursor is a saved output row of the session: {tail}");
+            assert!(kept <= max && kept + at > max, "largest tail within {max}: kept {kept}, next {at}");
+            assert_eq!(tail["skippedBytes"].as_i64().unwrap(), total - kept);
+            let skipped: i64 = db.0.query_row("SELECT COUNT(*) FROM events WHERE session_id='a' AND kind IN ('output','provider') AND seq<=?", [after], |r| r.get(0))?;
+            assert_eq!(tail["skippedFrames"].as_i64().unwrap(), skipped);
+            assert_eq!(tail["totalBytes"], total);
+            // A session_events cursor: the next page starts right after it, in this session only.
+            let page = db.session_events("a", after, 256)?;
+            assert!(page["events"].as_array().unwrap().iter().all(|e| e["seq"].as_i64().unwrap() > after && e["sessionId"] == "a"));
+        }
+        // Empty and unknown sessions.
+        assert_eq!(db.session_tail_start("empty", 1)?, json!({"after":0,"skippedFrames":0,"skippedBytes":0,"totalBytes":0}));
+        assert!(db.session_tail_start("missing", 1).unwrap_err().to_string().contains("Unknown session"));
+        Ok(())
+    }
+
+    /// After a rolling trim (and an explicit purge) only the retained rows count;
+    /// the cursor never lands inside a run of markers, and a replay from it reads
+    /// the retained rows after it.
+    #[test]
+    fn session_tail_start_counts_only_what_a_rolling_trim_or_purge_retained() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(&dir.path().join("db"))?;
+        for id in ["a", "b", "p"] { db.insert(&json!({"id":id,"title":id,"kind":"fixture","status":"running","rows":24,"cols":80}))?; }
+        let frame = |n: u64| json!({"method":"jauria/terminalFrames","params":{"generation":"g","frames":[{"index":n,"kind":"output","data":"QUJD".repeat(100)}]}});
+        for n in 1..=100u64 { db.provider_event("a", &frame(n))?; db.output("b", "QQ==")?; }
+        let Trim { rows, .. } = db.trim_session_output("a", 40, 0)?;
+        assert_eq!(rows, 40);
+        let retained: i64 = db.0.query_row("SELECT SUM(length(CAST(data AS BLOB))) FROM events WHERE session_id='a' AND kind='provider'", [], |r| r.get(0))?;
+        let all = db.session_tail_start("a", retained)?;
+        assert_eq!((all["after"].as_i64(), all["totalBytes"].as_i64()), (Some(0), Some(retained)), "the trimmed rows weigh nothing");
+        // Half the retained output: the cursor is a retained provider row, after the markers.
+        let tail = db.session_tail_start("a", retained / 2)?;
+        let after = tail["after"].as_i64().unwrap();
+        let kind: String = db.0.query_row("SELECT kind FROM events WHERE seq=?", [after], |r| r.get(0))?;
+        assert_eq!(kind, "provider");
+        let last_marker: i64 = db.0.query_row("SELECT MAX(seq) FROM events WHERE session_id='a' AND kind='purged'", [], |r| r.get(0))?;
+        assert!(after > last_marker);
+        let kept: i64 = db.0.query_row("SELECT COUNT(*) FROM events WHERE session_id='a' AND kind='provider' AND seq>?", [after], |r| r.get(0))?;
+        assert!(kept >= 29, "{kept}");
+        assert_eq!(tail["skippedFrames"].as_i64().unwrap() + kept, 60, "skipped + kept retained rows");
+        let (events, _) = {
+            let mut out = Vec::new(); let mut cursor = after;
+            loop { let page = db.session_events("a", cursor, 256)?; for e in page["events"].as_array().unwrap() { cursor = e["seq"].as_i64().unwrap(); out.push(e.clone()); } if page["hasMore"] == false { break (out, cursor); } }
+        };
+        assert_eq!(events.iter().filter(|e| e["kind"] == "provider").count() as i64, kept);
+        assert!(events.iter().all(|e| e["kind"] != "purged"));
+        // Explicit purge of a final session: nothing left to weigh.
+        for n in 1..=5u64 { db.provider_event("p", &frame(n))?; }
+        db.state("p", "exited", json!({}))?;
+        db.purge_history(&["p".to_owned()])?;
+        assert_eq!(db.session_tail_start("p", 1)?, json!({"after":0,"skippedFrames":0,"skippedBytes":0,"totalBytes":0}));
+        Ok(())
+    }
+
+    /// The case of the diagnosis (26 MiB in one session): totals are summed in
+    /// SQLite and only the kept tail is walked.
+    #[test]
+    fn session_tail_start_of_a_26_mib_session_is_fast() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(&dir.path().join("db"))?;
+        for id in ["big", "other"] { db.insert(&json!({"id":id,"title":id,"kind":"fixture","status":"running","rows":24,"cols":80}))?; }
+        db.set_test_limits(1 << 40, 1 << 40, 1)?;
+        let row = json!({"method":"jauria/terminalFrames","params":{"generation":"g","frames":[{"index":1,"kind":"output","data":"QUJD".repeat(1700)}]}}).to_string();
+        {
+            let tx = db.0.transaction()?;
+            for _ in 0..4_000 {
+                tx.execute("INSERT INTO events(session_id,kind,data) VALUES('big','provider',?)", [&row])?;
+                tx.execute("INSERT INTO events(session_id,kind,data) VALUES('other','output','QQ==')", [])?;
+            }
+            tx.commit()?;
+        }
+        let started = std::time::Instant::now();
+        let tail = db.session_tail_start("big", 4 * 1024 * 1024)?;
+        let elapsed = started.elapsed();
+        eprintln!("session_tail_start over {} bytes: {elapsed:?} {tail}", tail["totalBytes"]);
+        assert!(tail["totalBytes"].as_i64().unwrap() > 26 * 1024 * 1024);
+        assert!(tail["skippedBytes"].as_i64().unwrap() > 22 * 1024 * 1024);
+        assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
         Ok(())
     }
 

@@ -591,6 +591,8 @@ impl Runner {
             result["pulsoBoardCardsVersion"]=json!(1);
             result["sessionEventsVersion"]=json!(1);
             result["historyUsageVersion"]=json!(1);
+            // 1.4.3: session_tail_start {id, maxBytes} → {after, skippedFrames, skippedBytes, totalBytes}.
+            result["sessionTailVersion"]=json!(1);
             // 1.4.1: automatic retention. Effective setting and the last pass that
             // freed something, from memory: current even with the cached fallback.
             result["historyAutoPurgeVersion"]=json!(1);
@@ -621,6 +623,11 @@ impl Runner {
             let limit=args.get("limit").map(|v|v.as_u64().context("invalid limit")).transpose()?.unwrap_or(64);
             ensure!((1..=256).contains(&limit),"invalid limit");
             return self.db.lock().unwrap().session_events(id,after,limit as usize);
+        }
+        if op == "session_tail_start" {
+            let id=args["id"].as_str().context("id required")?;validate_id(id)?;
+            let max=crate::rpc_contract::session_tail_args(args).map_err(anyhow::Error::msg)?;
+            return self.db.lock().unwrap().session_tail_start(id,max as i64);
         }
         if op=="resume_native" {
             let _workspace=self.workspace_mutations.try_lock().map_err(|_|anyhow::anyhow!("Hay otra apertura de sesión en curso; consulta su estado antes de reintentar"))?;
@@ -1861,6 +1868,22 @@ mod session_admission_tests {
             assert!(request(&r,op,args).unwrap_err().to_string().contains("en curso"),"{op}");
         }
         assert!(r.db.lock().unwrap().sessions()?.is_empty());Ok(())
+    }
+    #[test]
+    fn session_tail_start_is_announced_validated_and_answers_a_cursor() -> Result<()> {
+        let (_tmp,r)=fixture()?;
+        let status=request(&r,"status",json!({}))?;
+        assert_eq!(status["sessionTailVersion"],1);
+        {let mut db=r.db.lock().unwrap();db.insert(&json!({"id":"tail","title":"tail","kind":"shell","status":"exited","rows":24,"cols":80}))?;for _ in 0..3 {db.output("tail","QUJD")?;}}
+        assert_eq!(request(&r,"session_tail_start",json!({"id":"tail"}))?,json!({"after":0,"skippedFrames":0,"skippedBytes":0,"totalBytes":12}));
+        assert_eq!(request(&r,"session_tail_start",json!({"id":"tail","maxBytes":262144}))?["after"],0);
+        for bad in [json!({"id":"tail","maxBytes":1}),json!({"id":"tail","maxBytes":"4194304"}),json!({"id":"tail","maxBytes":16777217})] {
+            assert!(request(&r,"session_tail_start",bad.clone()).unwrap_err().to_string().contains("maxBytes"),"{bad}");
+        }
+        assert!(request(&r,"session_tail_start",json!({"id":"tail","after":0})).unwrap_err().to_string().contains("unexpected argument"));
+        assert!(request(&r,"session_tail_start",json!({"id":"../x"})).is_err());
+        assert!(request(&r,"session_tail_start",json!({"id":"missing"})).unwrap_err().to_string().contains("Unknown session"));
+        Ok(())
     }
     #[test]
     fn existing_exact_session_retries_do_not_spawn() -> Result<()> {
