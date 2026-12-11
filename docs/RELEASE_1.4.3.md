@@ -13,7 +13,7 @@ La versión 1.4.3 aclara cómo terminó cada sesión, lleva a Interrumpidas las 
 ## Qué cambia
 
 - **Interrumpidas y Terminadas.** Liberar plaza pasa a Terminadas («Se liberó la plaza»). Un fallo antes de iniciar el proceso dice «No se inició». La cabecera de Historial dice la causa: código de salida, señal, Terminar o apagado del runner, plaza liberada, caída o generación anterior.
-- **Apagado del runner.** Con el runner 1.4.3, una sesión de terminal, Claude Code o Codex en terminal que cortó el apagado queda en Interrumpidas con «Continuar conversación» y el texto «Interrumpida por apagado del runner (al reiniciar o actualizar Jauría)», sin aviso en la campana.
+- **Apagado del runner.** Con el runner 1.4.3, una sesión de terminal, Claude Code, Codex en terminal o Codex en modo conversación que cortó el apagado queda en Interrumpidas, con «Continuar conversación» (Claude Code con identidad registrada, Codex en modo conversación con turnos) o «Empezar de nuevo aquí» (el resto), y el texto «Interrumpida por apagado del runner (al reiniciar o actualizar Jauría)», sin aviso en la campana.
 - **Textos y colores.** «Turno terminado» sustituye a «Terminaron» en la vista por estado. Una Interrumpida lleva un anillo ámbar y una plaza liberada un anillo gris a medio llenar.
 - **Versión.** Arriba en Configuración: «Jauría 1.4.3 · commit abc1234» y «Runner 1.4.3 · commit abc1234», con aviso si no coinciden. También en el logo (al pasar el puntero) y como «v1.4.3» en la barra de estado. El diagnóstico incluye la versión y el commit de la app.
 - **Historial en lo último.** Una capa «Cargando historial… N %» tapa el terminal mientras se reproduce su salida guardada; al terminar se ve la última línea de una vez. A los 3 s aparece «Mostrar ahora».
@@ -38,7 +38,6 @@ Pendiente: resultados de `python3 scripts/build-macos.py` completo sobre el comm
 
 - **La causa de un `stopped` antiguo no se recupera:** la cabecera dice «Se detuvo desde Jauría (Terminar o apagado del runner)».
 - **Reproducir solo la cola** puede empezar a mitad de una secuencia de pantalla: los colores o la posición de las primeras líneas pueden verse mal hasta que el programa vuelva a dibujar. «Cargar todo» pinta desde el principio.
-- **Codex en modo conversación** sigue quedando como Terminada (`stopped`) al apagar el runner.
 - **La capa de carga no acelera la reproducción completa:** con un runner sin `session_tail_start`, una sesión de 26 MiB tarda lo mismo que en 1.4.2, solo que tapada.
 - **El porcentaje** se calcula sobre la secuencia global del historial, así que avanza a saltos cuando la sesión está intercalada con otras.
 - Los demás límites de [1.4.2](RELEASE_1.4.2.md#límites-conocidos) siguen vigentes. Solo macOS Apple Silicon. DMG sin firma Developer ID ni notarización.
