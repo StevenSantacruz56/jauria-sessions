@@ -89,6 +89,20 @@ try {
           } finally { await page.close(); }
         });
 
+        await t.test('a repaint while the Historial filter is held keeps the click (WebKit drops it if its count text is rewritten)', async () => {
+          const page = await browser.newPage({ viewport: { width: 1220, height: 800 } });
+          try {
+            await install(page); await ready(page);
+            const filter = page.locator('button[data-filter="closed"]');
+            assert.equal(await filter.getAttribute('aria-pressed'), 'false');
+            // Press on the count, repaint (refresh on window blur, as a status poll does), release.
+            const box = (await page.locator('#closed-count').boundingBox())!;
+            await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2); await page.mouse.down();
+            await page.evaluate(() => window.dispatchEvent(new Event('blur'))); await page.mouse.up();
+            await page.waitForFunction(() => document.querySelector('button[data-filter="closed"]')?.getAttribute('aria-pressed') === 'true', undefined, { timeout: 3000 });
+          } finally { await page.close(); }
+        });
+
         await t.test('session picker: Tab leaves naturally, Home/End move the active option only while the query is empty', async () => {
           const page = await browser.newPage({ viewport: { width: 1220, height: 800 } });
           try {

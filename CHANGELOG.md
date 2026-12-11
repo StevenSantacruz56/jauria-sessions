@@ -37,7 +37,7 @@ Estados de sesión que dicen la causa, sesiones cortadas al apagar el runner en 
 
 ### Nueva sesión
 
-- **«Abrir sesión» ya no pierde el clic.** Cada repintado (estado del runner, foco de la ventana) reescribía el texto del botón y de las herramientas aunque no cambiara; WebKit, el motor de la app, descarta un clic cuyo botón se pulsa sobre un texto y se suelta sobre otro. Ahora esos textos solo se escriben al cambiar. Era la causa de la prueba intermitente del vínculo de Pulso en WebKit.
+- **«Abrir sesión» ya no pierde el clic.** Cada repintado (estado del runner, foco de la ventana) reescribía el texto del botón y de las herramientas aunque no cambiara; WebKit, el motor de la app, descarta un clic cuyo botón se pulsa sobre un texto y se suelta sobre otro. Ahora esos textos solo se escriben al cambiar, también en otros controles que se repintan solos: los contadores de los filtros (Abiertas, Historial, avisos), «Necesita atención» de la barra de estado, el resumen de recursos, «Activar avisos de macOS…», «Actualizar» en Uso y recursos y «Cancelar turno» de Codex. Era la causa de la prueba intermitente del vínculo de Pulso en WebKit.
 
 ## [1.4.2] - 2026-12-04
 

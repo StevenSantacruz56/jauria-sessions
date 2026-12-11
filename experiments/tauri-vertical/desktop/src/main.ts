@@ -216,15 +216,15 @@ const nativeAttention = new NativeAttention({
   send: (kind, id) => sendNotification({ ...nativeNoticeContent(kind), id }),
 }, id => connected && !replaying && !isAttended(id), value => {
   text('#native-notification-status', value);
-  text('#enable-native-notifications', nativeAttention.enabled ? 'Desactivar avisos de macOS' : 'Activar avisos de macOS…');
+  controlText('#enable-native-notifications', nativeAttention.enabled ? 'Desactivar avisos de macOS' : 'Activar avisos de macOS…');
 });
 function activeView() { return panes[focusedPane]?.id ? views.get(panes[focusedPane].id!) : undefined; }
 // Null-safe: the Configuración controls are moved into its dialog, which is removed on unload.
 function text(selector: string, value: string) { const node = document.querySelector(selector); if (node) node.textContent = value; }
 /**
- * For text inside something clickable that a refresh repaints: write only on change. Setting the same
- * text still replaces the node, and WebKit (the app's WKWebView) drops a click whose press and release
- * land on different text nodes: a repaint while «Abrir sesión» is held swallowed the click.
+ * Text inside something clickable that refresh repaints: write only on change. Setting the same
+ * text still replaces the node, and WebKit (the app's WKWebView) drops a click whose press and
+ * release land on different text nodes: a repaint while «Abrir sesión» is held swallowed the click.
  */
 function controlText(selector: string, value: string) { const node = document.querySelector(selector); if (node && node.textContent !== value) node.textContent = value; }
 function closeSidebar() { $('.workspace-shell').classList.remove('sidebar-open'); $('#sidebar-scrim').hidden = true; $('#toggle-sidebar').setAttribute('aria-expanded', 'false'); }
@@ -838,8 +838,8 @@ function refresh() {
   if (planning !== pulsoShown) { pulsoShown = planning; if (planning) pulsoPanel?.show(); else { pulsoPanel?.hide(); loadSidebarProjects(); } }
   renderProjectList(planning);
 
-  if (!connected) text('#telemetry-summary','Recursos sin conexión');
-  else if ($('#telemetry-summary').textContent === 'Recursos sin conexión') text('#telemetry-summary','Jauría · CPU — · RAM —');
+  if (!connected) controlText('#telemetry-summary','Recursos sin conexión');
+  else if ($('#telemetry-summary').textContent === 'Recursos sin conexión') controlText('#telemetry-summary','Jauría · CPU — · RAM —');
   text('#connection-state', connecting ? 'Conectando…' : connected ? 'Conectado' : 'Sin conexión');
   $('#connection-dot').dataset.state = connected ? 'running' : 'failed';
   // Acerca de y diagnóstico (Configuración): the runner version next to the app's, and what to do when they differ.
@@ -883,7 +883,7 @@ function refresh() {
   alertButton.dataset.total = String(total); alertButton.dataset.unread = String(unseen);
   const alertLabel = `Avisos: ${total} sesiones requieren atención; ${unseen} nuevas`;
   alertButton.setAttribute('aria-label', alertLabel);
-  text('#session-alerts-count', String(unseen)); $('#session-alerts-count').hidden = unseen === 0;
+  controlText('#session-alerts-count', String(unseen)); $('#session-alerts-count').hidden = unseen === 0;
   $('#session-alerts').title = `${alertLabel}. ${total - unseen} ya vistas o atendidas.\n` + alerts.map(a => `${views.get(a.id)?.session.title}: ${a.reason}`).join('\n') + (hidden ? `\ny ${hidden} más sin listar` : '');
   // Same priority as the sidebar: action, notices, unseen finish, working, waiting, no report.
   const rows = alertRows(alerts, id => views.get(id)?.session.title, id => activityById.get(id));
@@ -908,7 +908,7 @@ function refresh() {
   if (announcement) text('#attention-announcer', announcement);
   // Status bar: fixed 28 px, one line. Counters keep their slot when they change.
   const counts = statusCounts(sessions.map(s => activityById.get(s.id)?.kind ?? 'unreported'));
-  $('#status-needs').hidden = counts.needs === 0; text('#status-needs-text', needsLabel(counts.needs));
+  $('#status-needs').hidden = counts.needs === 0; controlText('#status-needs-text', needsLabel(counts.needs));
   // The button opens the session that needs you most: the priority alert when it is one, else the first such session.
   const needsKind = (id: string) => ['needs', 'notice'].includes(activityById.get(id)?.kind ?? '');
   const needsTarget = firstAlert && needsKind(firstAlert.id) ? sessions.find(s => s.id === firstAlert.id) : sessions.find(s => needsKind(s.id));
@@ -926,8 +926,8 @@ function refresh() {
   if (filter === 'attention' && count('attention') === 0) filter = openFilter();
   text('#capacity', `${occupied} de ${sessionLimit()} plazas`);
   $('#capacity').title = `${occupied} de ${sessionLimit()} plazas ocupadas`;
-  text('#open-count', String(open + sessions.filter(interruptedNow).length)); text('#closed-count', String(count('closed')));
-  text('#attention-count', `${total} ${total === 1 ? 'aviso' : 'avisos'}`);
+  controlText('#open-count', String(open + sessions.filter(interruptedNow).length)); controlText('#closed-count', String(count('closed')));
+  controlText('#attention-count', `${total} ${total === 1 ? 'aviso' : 'avisos'}`);
   $('#attention-filter').hidden = count('attention') === 0;
   const tab = filter === 'activity' ? 'open' : filter;
   document.querySelectorAll<HTMLButtonElement>('[data-filter]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.filter === tab)));
@@ -2369,7 +2369,7 @@ function showAttention() {
 }
 $('#enable-native-notifications').addEventListener('click', async () => {
   if (nativeAttention.enabled) {
-    nativeAttention.disable(); text('#enable-native-notifications', 'Activar avisos de macOS…'); text('#native-notification-status', 'Desactivadas. Los avisos dentro de Jauría siguen disponibles.'); return;
+    nativeAttention.disable(); controlText('#enable-native-notifications', 'Activar avisos de macOS…'); text('#native-notification-status', 'Desactivadas. Los avisos dentro de Jauría siguen disponibles.'); return;
   }
   const button = $<HTMLButtonElement>('#enable-native-notifications'); button.disabled = true;
   // The click listener first: the plugin only tracks notices shown while it exists.
@@ -2944,7 +2944,7 @@ const telemetryPanel = mountTelemetry({
   sessionTitle: id => runner?.sessions.find(session => session.id === id)?.title ?? null,
   // The status bar total is hidden below 1050 px (style.css): no polling for it then.
   wantsSummary: () => !document.hidden && $('#telemetry-summary').getClientRects().length > 0,
-  onSummary: summary => text('#telemetry-summary', summary),
+  onSummary: summary => controlText('#telemetry-summary', summary),
   sessionOfPid: pid => runner?.sessions.find(session => session.pid === pid)?.id ?? null,
   // Below 860 px the sidebar is a drawer that closes on open: its row is then
   // hidden, so focus goes to the visible «Mostrar navegación» button instead.
