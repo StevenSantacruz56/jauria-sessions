@@ -811,13 +811,14 @@ function syncVersion() {
   text('#version-runner', !runner ? 'Runner: sin conexión'
     : `Runner ${runner.runnerVersion ?? 'anterior a 1.1, sin número'} · ${runner.runnerCommit === undefined ? 'commit no informado (runner anterior a 1.4.3)' : commit(runnerCommit)}${connected ? '' : ' · sin conexión'}`);
   const mismatch = !!runner && (runner.runnerVersion !== appVersion || commitsDiffer(appCommit, runnerCommit));
-  const warning = $('#version-mismatch'); if (warning.hidden !== !mismatch) warning.hidden = !mismatch;
+  // Configuración may not be mounted (or was disposed): every node is optional here.
+  const warning = document.querySelector<HTMLElement>('#version-mismatch'); if (warning && warning.hidden !== !mismatch) warning.hidden = !mismatch;
   if (mismatch) text('#version-mismatch', runner!.runnerVersion !== appVersion
     ? `La app y el runner no coinciden (${appVersion} y ${runner!.runnerVersion ?? 'anterior'}). Reinicia el runner desde Acerca de y diagnóstico cuando no tengas trabajo en curso.`
     : `La app y el runner son de compilaciones distintas (${appCommit} y ${runnerCommit}). Reinicia el runner desde Acerca de y diagnóstico cuando no tengas trabajo en curso.`);
   const label = `Jauría ${appVersion} · ${commit(appCommit)}${runner ? ` · runner ${runner.runnerVersion ?? 'anterior'}${runnerCommit !== 'unknown' ? ` (${runnerCommit})` : ''}` : ''}${mismatch ? ' · no coinciden' : ''}`;
-  const brand = $('.brand-lockup'); if (brand.title !== label) brand.title = label;
-  const suffix = $('#status-version');
+  const brand = document.querySelector<HTMLElement>('.brand-lockup'); if (brand && brand.title !== label) brand.title = label;
+  const suffix = document.querySelector<HTMLElement>('#status-version'); if (!suffix) return;
   text('#status-version', `v${appVersion}`);
   if (suffix.title !== label) suffix.title = label;
   if (suffix.dataset.mismatch !== String(mismatch)) suffix.dataset.mismatch = String(mismatch);
