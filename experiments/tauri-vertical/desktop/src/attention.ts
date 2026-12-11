@@ -69,7 +69,7 @@ export class SessionAttention {
       // the sidebar's Interrumpidas. Custody in doubt (needs_attention) stays until its source changes.
       const ended = s.status === 'interrupted' || s.status === 'failed';
       if (this.acknowledged.has(s.id) && this.acknowledged.get(s.id) !== s.status) this.acknowledged.delete(s.id);
-      if (lifecycleIncident(s.status) && !(ended && (this.retired(s.id) || this.acknowledged.get(s.id) === s.status))) add(`state:${s.status}`, s.status === 'needs_attention' ? 'Estado de sesión incierto · revisar custodia o recuperación' : ended ? `${statusLabel(s.status)} · ${interruptionDetail(s.status, s.detail)}` : statusLabel(s.status));
+      if (lifecycleIncident(s.status, s.detail) && !(ended && (this.retired(s.id) || this.acknowledged.get(s.id) === s.status))) add(`state:${s.status}`, s.status === 'needs_attention' ? 'Estado de sesión incierto · revisar custodia o recuperación' : ended ? `${statusLabel(s.status)} · ${interruptionDetail(s.status, s.detail)}` : statusLabel(s.status));
       const p = s.transport === 'app-server' ? this.permissions.get(s.id) : undefined;
       const stale = !!p && (p.stale || p.generation !== s.codex?.generation);
       if (stale && !p?.count) add('unconfirmed', 'Estado de permisos sin confirmar');

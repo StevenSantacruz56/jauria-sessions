@@ -18,6 +18,10 @@ struct Layout { data_dir: PathBuf, socket: PathBuf, token_file: PathBuf }
 #[derive(Default)]
 struct Bridge { layout: Mutex<Option<Layout>>, connect: Mutex<()>, resources: Arc<Mutex<resources::ResourcesSampler>>, diagnostic: Mutex<Option<(String,String)>> }
 type Result<T> = std::result::Result<T, String>;
+/// The app this window belongs to (1.4.3): version and short commit, injected by build.rs («unknown» without Git).
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const APP_COMMIT: &str = env!("JAURIA_APP_COMMIT");
+fn app_build() -> Value { json!({"version": APP_VERSION, "commit": APP_COMMIT}) }
 fn error(e: impl std::fmt::Display) -> String { e.to_string() }
 
 fn private_dir(path: &Path) -> Result<()> {
@@ -112,6 +116,8 @@ fn bridge_fields(op: &str) -> Option<&'static [&'static str]> {
         "stop" => &["id","generation"], "interrupt" => &["id"], "events" => &["after","limit"],
         "terminal_live" => &["id","after","limit"],
         "session_events" => &["id","after","limit"],
+        // 1.4.3 (runner sessionTailVersion 1): the cursor from which a closed session's saved tail weighs at most maxBytes.
+        "session_tail_start" => &["id","maxBytes"],
         "history_usage" => &[],
         "mark_seen" => &["items"],
         _ => return None,
@@ -165,6 +171,8 @@ fn validate(op: &str, args: &Value) -> Result<()> {
     if op == "input" && args["data"].as_str().is_none_or(|s| s.len() > 16 * 1024) { return Err("Entrada inválida o mayor de 16 KiB".into()); }
     if op == "events" && (args["after"].as_u64().is_none() || args["limit"].as_u64().is_none_or(|n| !(1..=1000).contains(&n))) { return Err("Cursor o límite inválido".into()); }
     if op == "session_events" && (args["after"].as_u64().is_none_or(|n| n > i64::MAX as u64) || args["limit"].as_u64().is_none_or(|n| !(1..=256).contains(&n))) { return Err("Cursor o límite de historial inválido".into()); }
+    // Same bounds as the runner (rpc_contract::session_tail_args): optional, default 4 MiB, 256 KiB to 16 MiB.
+    if op == "session_tail_start" && args.get("maxBytes").is_some_and(|v| v.as_u64().is_none_or(|n| !(262_144..=16_777_216).contains(&n))) { return Err("Tamaño de cola de historial inválido".into()); }
     if op == "terminal_live" && (args["after"].as_u64().is_none() || args["limit"].as_u64().is_none_or(|n| !(1..=64).contains(&n))) { return Err("Cursor o límite de terminal inválido".into()); }
     if op == "mark_seen" {
         // Seen state only: 1..64 items of exactly {id, epoch:u64>0, through:u64}.
@@ -208,7 +216,7 @@ async fn connect_runner(app: tauri::AppHandle) -> Result<Value> {
         }
         let status = status?;
         if status["ok"] != true { return Err("Runner rechazó conexión".into()); }
-        Ok(json!({"dataDir":layout.data_dir,"socket":layout.socket,"status":status["result"],"smoke":std::env::var("AW_VERTICAL_SMOKE").as_deref()==Ok("1")}))
+        Ok(json!({"dataDir":layout.data_dir,"socket":layout.socket,"status":status["result"],"app":app_build(),"smoke":std::env::var("AW_VERTICAL_SMOKE").as_deref()==Ok("1")}))
     }).await.map_err(error)?;
     result
 }
@@ -495,7 +503,7 @@ async fn restart_runner(app:tauri::AppHandle,state:tauri::State<'_,Bridge>)->Res
     let layout=state.layout.lock().map_err(error)?.clone().ok_or("Conecta primero")?;
     tauri::async_runtime::spawn_blocking(move|| {
         let window=app.get_webview_window("main").ok_or("Ventana de confirmación no disponible")?;
-        let confirmed=app.dialog().message(format!("Perfil: {}\n\nSe detendrán TODAS las sesiones administradas de este perfil y se reiniciará el runner con la versión de Jauria abierta. Se conservan archivos e historial. Una operación interrumpida puede requerir revisión. Confirma solo cuando puedas detener este trabajo.",layout.data_dir.display())).parent(&window).title("Reiniciar runner de Jauria").kind(MessageDialogKind::Warning).buttons(MessageDialogButtons::OkCancel).blocking_show();
+        let confirmed=app.dialog().message(format!("Perfil: {}\n\nSe detendrán TODAS las sesiones administradas de este perfil y se reiniciará el runner con la versión de Jauria abierta. Se conservan archivos e historial. Con un runner 1.4.3 o posterior, las sesiones abiertas quedan en Interrumpidas y puedes continuarlas; con uno anterior quedan como Terminadas. Confirma solo cuando puedas detener este trabajo.",layout.data_dir.display())).parent(&window).title("Reiniciar runner de Jauria").kind(MessageDialogKind::Warning).buttons(MessageDialogButtons::OkCancel).blocking_show();
         if !confirmed{return Ok(false);}
         let response=rpc(&layout,"shutdown",json!({}))?;
         if response["ok"]!=true{return Err("El runner no confirmó el cierre".into());}
@@ -513,6 +521,8 @@ async fn preview_diagnostic(state: tauri::State<'_,Bridge>) -> Result<Value> {
     let response=tauri::async_runtime::spawn_blocking(move||rpc(&layout,"diagnostic_preview",json!({}))).await.map_err(error)??;
     if response["ok"]!=true {return Err("No se pudo preparar diagnóstico".into());}
     let mut result=response["result"].clone();
+    // The runner does not know which app is open: its version and commit come from here (1.4.3).
+    if let Some(object)=result.as_object_mut() { object.insert("app".into(), app_build()); }
     // Whether the window's web engine helpers can be attributed (no PIDs).
     if result["telemetry"].is_object() {
         let status=tauri::async_runtime::spawn_blocking(||resource_tree::observe_app(std::process::id())["helpersStatus"].clone()).await.map_err(error)?;
@@ -717,6 +727,16 @@ mod tests {
             assert!(validate("session_events",&args).is_err(),"{args}");
         }
     }
+    #[test]
+    fn session_tail_start_takes_an_id_and_a_bounded_integer_size() {
+        for bytes in [262_144u64, 4 * 1024 * 1024, 16_777_216] { assert!(validate("session_tail_start",&json!({"id":"native","maxBytes":bytes})).is_ok(), "{bytes}"); }
+        assert!(validate("session_tail_start",&json!({"id":"native"})).is_ok(), "maxBytes is optional (runner default 4 MiB)");
+        for args in [json!({"id":"native","maxBytes":262_143}),json!({"id":"native","maxBytes":65_536}),json!({"id":"native","maxBytes":null}),json!({"id":"native","maxBytes":16_777_217}),json!({"id":"native","maxBytes":4194304.5}),json!({"id":"native","maxBytes":-1}),
+            json!({"id":"native","maxBytes":"4194304"}),json!({"maxBytes":4194304}),json!({"id":"../x","maxBytes":4194304}),json!({"id":7,"maxBytes":4194304}),
+            json!({"id":"native","maxBytes":4194304,"after":0})] {
+            assert!(validate("session_tail_start",&args).is_err(),"{args}");
+        }
+    }
 
     #[test]
     fn interactive_requires_canonical_directory() {
@@ -785,6 +805,10 @@ mod rpc_contract_tests {
                     start_policy::validate_start_mode(op, &args, entry["smoke"] == true).unwrap_or_else(|e| panic!("start policy {op}: {e}"));
                 }
             }
+            // An operation whose runner side lands in a sibling branch (1.4.3: session_tail_start, PR #5) is marked
+            // `pendingRunner` in the table; it is skipped only while this runner source does not know it, and
+            // checked in full once both branches are together.
+            if entry["pendingRunner"].is_string() && rpc_contract::allowed_args(op).is_none() { continue; }
             let allowed = rpc_contract::allowed_args(op).unwrap_or_else(|| panic!("runner does not know {op}"));
             for key in args.as_object().unwrap().keys() {
                 assert!(allowed.contains(&key.as_str()), "runner rejects {op}.{key}");
@@ -807,6 +831,10 @@ mod rpc_contract_tests {
         for op in ops {
             let runner = rpc_contract::allowed_args(op).unwrap_or_else(|| panic!("runner does not know {op}"));
             for key in bridge_fields(op).unwrap() { assert!(runner.contains(key), "bridge lets {op}.{key} through, the runner rejects it"); }
+        }
+        // session_tail_start (1.4.3): checked as soon as the runner source knows it.
+        if let Some(runner) = rpc_contract::allowed_args("session_tail_start") {
+            for key in bridge_fields("session_tail_start").unwrap() { assert!(runner.contains(key), "bridge lets session_tail_start.{key} through, the runner rejects it"); }
         }
         // Operations the bridge must never forward generically.
         for op in ["shutdown","diagnostic_preview","release","register_project","create_task"] { assert!(bridge_fields(op).is_none(), "{op}"); }

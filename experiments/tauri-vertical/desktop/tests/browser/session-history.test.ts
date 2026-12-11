@@ -19,7 +19,8 @@ const url = server.resolvedUrls!.local[0];
 
 /** `extra` (1.4.1): closed sessions without saved output (one over the local limit) and one whose ring this runner already dropped. */
 /** `rolled` (1.4.1): a closed session whose oldest output the runner's rolling trim dropped. */
-type Options = { lazy: boolean; bulk: number; holdLegacy?: boolean; extra?: boolean; codex?: boolean; fails?: Record<string, number>; purgeRuns?: boolean; rolled?: boolean };
+/** `tail` (1.4.3): the runner announces sessionTailVersion 1 and answers session_tail_start for `bulk` and `framed`. */
+type Options = { lazy: boolean; bulk: number; holdLegacy?: boolean; extra?: boolean; codex?: boolean; fails?: Record<string, number>; purgeRuns?: boolean; rolled?: boolean; tail?: boolean };
 
 async function install(page: Page, options: Options) {
   await page.addInitScript(options => {
@@ -55,6 +56,12 @@ async function install(page: Page, options: Options) {
       push('rolled', 'provider', frames('g0', [50, 51, 52].map((index, i) => ({ index, kind: 'output', data: b64(`ROLLED-${i + 1}\r\n`) }))));
       push('rolled', 'state', JSON.stringify({ id: 'rolled', status: 'exited', rows: 24, cols: 120 }));
     }
+    if (options.tail) {
+      // A framed closed session in three stored rows: frames 1-2, 3-4, 5. Its tail starts after the first row.
+      push('framed', 'provider', frames('g0', [{ index: 1, kind: 'resize', data: { rows: 24, cols: 80 } }, { index: 2, kind: 'output', data: b64('FRAMED-2\r\n') }]));
+      push('framed', 'provider', frames('g0', [3, 4].map(index => ({ index, kind: 'output', data: b64(`FRAMED-${index}\r\n`) }))));
+      push('framed', 'provider', frames('g0', [{ index: 5, kind: 'output', data: b64('FRAMED-5\r\n') }]));
+    }
     if (options.extra) {
       push('empty', 'state', JSON.stringify({ id: 'empty', status: 'exited' }));
       push('evicted', 'provider', frames(generation, [{ index: 1, kind: 'resize', data: { rows: 24, cols: 80 } }, ...[1, 2, 3].map(i => ({ index: i + 1, kind: 'output', data: b64(`EVICTED-${i}\r\n`) }))]));
@@ -73,6 +80,7 @@ async function install(page: Page, options: Options) {
       { ...base, id: 'old-frames', title: 'Marcos guardados', status: 'exited', detail: { terminalStream: { generation: 'g0', history: { state: 'complete', durableFrame: 5, lastFrame: 5 } } } },
       { ...base, id: 'bulk', title: 'Grande', status: 'exited' },
       ...(options.purgeRuns ? [{ ...base, id: 'runs', title: 'Purgada a tramos', status: 'exited' }] : []),
+      ...(options.tail ? [{ ...base, id: 'framed', title: 'Con cola', status: 'exited', terminalStream: { generation: 'g0', history: { state: 'complete', durableFrame: 5, lastFrame: 5 } } }] : []),
       ...(options.rolled ? [{ ...base, id: 'rolled', title: 'Rodante', status: 'exited', cols: 120, terminalStream: { generation: 'g0', history: { state: 'incomplete', reason: 'session_rolling', retainedFromFrame: 50, durableFrame: 52, lastFrame: 52 } } }] : []),
       ...(options.extra ? [
         { ...base, id: 'empty', title: 'Sin salida', status: 'exited' },
@@ -83,7 +91,7 @@ async function install(page: Page, options: Options) {
       // A live structured Codex conversation: its history comes only from the archive.
       ...(options.codex ? [{ ...base, id: 'chat', title: 'Conversación', kind: 'codex', transport: 'app-server', status: 'running', codex: { generation: 1, status: 'idle', nativeThreadId: 'synthetic' } }] : []),
     ];
-    const status = () => structuredClone({ pid: 5, generation, terminalStreamVersion: 1, normalTerminalVersion: 1, ...(options.lazy ? { sessionEventsVersion: 1 } : {}), sessions: sessions(), lastSeq: events.length });
+    const status = () => structuredClone({ pid: 5, generation, terminalStreamVersion: 1, normalTerminalVersion: 1, ...(options.lazy ? { sessionEventsVersion: 1 } : {}), ...(options.tail ? { sessionTailVersion: 1 } : {}), sessions: sessions(), lastSeq: events.length });
     const calls: any[] = []; const inputs: any[] = [];
     let firstLive: number | null = null; let tick = 0; let release: (() => void) | null = null;
     const page = (list: any[], after: number, limit: number) => {
@@ -91,7 +99,7 @@ async function install(page: Page, options: Options) {
       return { events: slice, lastSeq: slice.length ? slice.at(-1).seq : after, hasMore: rest.length > slice.length };
     };
     let legacyGate: ((fail: boolean) => void) | null = null;
-    w.archiveFixture = { calls, inputs, events, get firstLive() { return firstLive; }, holdBulk: false, holdEmpty: false, failEmpty: false, legacyFails: false,
+    w.archiveFixture = { calls, inputs, events, get firstLive() { return firstLive; }, holdBulk: false, holdEmpty: false, failEmpty: false, legacyFails: false, emptyMore: '', unknown: '',
       /** session_events of these ids fail like a bridge timeout: `fails[id]` times (Infinity: always). */
       fails: { ...(options.fails ?? {}) } as Record<string, number>, release() { release?.(); release = null; },
       get legacyWaiting() { return !!legacyGate; }, failLegacy() { w.archiveFixture.legacyFails = true; legacyGate?.(true); legacyGate = null; },
@@ -118,13 +126,23 @@ async function install(page: Page, options: Options) {
         return { ok: true, result: page(events, args.after, Math.min(args.limit, 256)) };
       }
       if (a.op === 'session_events') {
-        if (!sessions().some(s => s.id === args.id)) return { ok: false, error: 'Unknown session' };
+        if (!sessions().some(s => s.id === args.id) || w.archiveFixture.unknown === args.id) return { ok: false, error: 'Unknown session' };
+        // A broken runner (B3a): an empty page that says there is more.
+        if (w.archiveFixture.emptyMore === args.id) return { ok: true, result: { events: [], lastSeq: 0, hasMore: true } };
         if (args.id === 'bulk' && w.archiveFixture.holdBulk && args.after > 0) await new Promise<void>(resolve => { release = resolve; });
         if (args.id === 'empty' && w.archiveFixture.holdEmpty) await new Promise<void>(resolve => { release = resolve; });
         if (args.id === 'empty' && w.archiveFixture.failEmpty) return { ok: false, error: 'Fallo sintético de lectura' };
         if (args.id === 'legacy-live' && options.holdLegacy && (w.archiveFixture.legacyFails || await new Promise<boolean>(resolve => { legacyGate = resolve; }))) return { ok: false, error: 'Fallo sintético de lectura' };
         if ((w.archiveFixture.fails[args.id] ?? 0) > 0) { w.archiveFixture.fails[args.id]--; throw new Error('Runner no respondió a tiempo'); }
         return { ok: true, result: page(events.filter(e => e.sessionId === args.id), args.after, Math.min(args.limit, 256)) };
+      }
+      if (a.op === 'session_tail_start') {
+        if (!options.tail) return { ok: false, error: 'Unexpected synthetic RPC session_tail_start' };
+        const own = events.filter(e => e.sessionId === args.id);
+        // bulk: the last 100 rows weigh the asked size; framed: everything after its first row.
+        const keep = args.id === 'bulk' ? 100 : args.id === 'framed' ? own.length - 1 : own.length;
+        const cut = own.length - keep;
+        return { ok: true, result: { after: cut > 0 ? own[cut - 1].seq : 0, skippedFrames: cut, skippedBytes: cut > 0 ? (args.id === 'bulk' ? 5 * 1024 * 1024 : 2048) : 0, totalBytes: 6 * 1024 * 1024 } };
       }
       if (a.op === 'terminal_live' && args.id === 'evicted') return { ok: true, result: { archivedOnly: true, sessionId: 'evicted', generation } };
       if (a.op === 'terminal_live') {
@@ -215,15 +233,119 @@ try {
         assert.deepEqual(await page.evaluate(() => (window as any).archiveFixture.inputs), [], 'reading history sends nothing to any session');
       });
 
-      await t.test('a large closed session shows its own progress while it is read', async () => {
+      const cover = (page: Page) => page.evaluate(() => { const n = document.querySelector('#history-terminal .history-cover') as HTMLElement | null; return n ? n.textContent : null; });
+      const atBottom = (page: Page) => page.evaluate(() => { const v = document.querySelector('#history-terminal .xterm-viewport') as HTMLElement; return v.scrollTop + v.clientHeight >= v.scrollHeight - 1; });
+
+      await t.test('1.4.3: a large closed session opens on its last line: covered while read underneath, then shown in one go', async () => {
         const page = await open({ lazy: true, bulk: 3000 });
         await page.evaluate(() => { (window as any).archiveFixture.holdBulk = true; });
         await openHistory(page, 'bulk');
-        await page.waitForFunction(() => document.querySelector('#notice-text')?.textContent === 'Recuperando el historial de «Grande»…');
+        await page.waitForFunction(() => /Cargando historial/.test(document.querySelector('#history-terminal .history-cover')?.textContent ?? ''));
+        // Covered, not hidden: the terminal keeps its box (geometry and fit) under the cover.
+        const box = await page.locator('#history-terminal .xterm').evaluate(n => { const r = n.getBoundingClientRect(); return { w: r.width > 100, h: r.height > 100, display: getComputedStyle(n.parentElement!).display }; });
+        assert.deepEqual(box, { w: true, h: true, display: 'block' });
+        const coverBox = await page.locator('#history-terminal .history-cover').evaluate(n => { const c = n.getBoundingClientRect(); const t = n.parentElement!.getBoundingClientRect(); return c.width >= t.width - 1 && c.height >= t.height - 1 && getComputedStyle(n).backgroundColor !== 'rgba(0, 0, 0, 0)'; });
+        assert.equal(coverBox, true, 'opaque and over the whole terminal');
         assert.equal(await page.locator('#connection-state').textContent(), 'Conectado');
         await page.evaluate(() => { const h = (window as any).archiveFixture; h.holdBulk = false; h.release(); });
+        await page.waitForFunction(() => !document.querySelector('#history-terminal .history-cover'), undefined, { timeout: 20000 });
+        assert.match(await historyText(page), /BULK-2999/);
+        assert.equal(await atBottom(page), true, 'the viewport is at the last line');
+        const reads = (await calls(page)).filter(c => c.op === 'session_events' && c.args.id === 'bulk');
+        assert.ok(reads.every(c => c.args.limit <= 256), 'pages within the 256 limit');
+        assert.equal((await calls(page)).filter(c => c.op === 'session_tail_start').length, 0, 'a runner without sessionTailVersion reads everything');
+      });
+
+      await t.test('1.4.3: «Mostrar ahora» after 3 s shows the read as it goes', async () => {
+        const page = await open({ lazy: true, bulk: 3000 });
+        await page.evaluate(() => { (window as any).archiveFixture.holdBulk = true; });
+        await openHistory(page, 'bulk');
+        await page.locator('#history-terminal .history-cover').waitFor();
+        assert.equal(await page.locator('#history-terminal .history-cover-show').isHidden(), true, 'not before 3 s');
+        await page.locator('#history-terminal .history-cover-show').waitFor({ state: 'visible', timeout: 6000 });
+        await page.locator('#history-terminal .history-cover-show').click();
+        assert.equal(await cover(page), null);
+        await page.evaluate(() => { const h = (window as any).archiveFixture; h.holdBulk = false; h.release(); });
         await page.waitForFunction(() => document.querySelector('#history-terminal .xterm-rows')?.textContent?.includes('BULK-2999'), undefined, { timeout: 20000 });
-        await page.waitForFunction(() => document.querySelector('#notice-text')?.textContent !== 'Recuperando el historial de «Grande»…' || (document.querySelector('#notice') as HTMLElement).hidden);
+        assert.equal(await cover(page), null);
+      });
+
+      await t.test('1.4.3: changing session in the middle of a read keeps each read and each cover with its own session', async () => {
+        const page = await open({ lazy: true, bulk: 3000 });
+        await page.evaluate(() => { (window as any).archiveFixture.holdBulk = true; });
+        await openHistory(page, 'bulk');
+        await page.locator('#history-terminal .history-cover').waitFor();
+        await page.locator('#history-back').click();
+        await openHistory(page, 'old-output');
+        await page.waitForFunction(() => document.querySelector('#history-terminal .xterm-rows')?.textContent?.includes('OLD-9'));
+        await page.waitForFunction(() => !document.querySelector('#history-terminal .history-cover'));
+        assert.doesNotMatch(await historyText(page), /BULK/);
+        await page.evaluate(() => { const h = (window as any).archiveFixture; h.holdBulk = false; h.release(); });
+        await page.locator('#history-back').click();
+        await openHistory(page, 'bulk');
+        await page.waitForFunction(() => document.querySelector('#history-terminal .xterm-rows')?.textContent?.includes('BULK-2999'), undefined, { timeout: 20000 });
+        await page.waitForFunction(() => !document.querySelector('#history-terminal .history-cover'));
+        const bottom = await page.waitForFunction(() => { const v = document.querySelector('#history-terminal .xterm-viewport') as HTMLElement; return v.scrollTop + v.clientHeight >= v.scrollHeight - 1; }, undefined, { timeout: 3000 }).then(() => true, async () => page.evaluate(() => { const v = document.querySelector('#history-terminal .xterm-viewport') as HTMLElement; return `${v.scrollTop} ${v.clientHeight} ${v.scrollHeight}`; }));
+        assert.equal(bottom, true, 'read finished while another session was shown: it still opens at its last line');
+        const text = await historyText(page);
+        assert.doesNotMatch(text, /OLD-/);
+      });
+
+      await t.test('1.4.3: with sessionTailVersion the window replays the last part, says what it left out, and «Cargar todo» brings it', async () => {
+        const page = await open({ lazy: true, bulk: 3000, tail: true });
+        await openHistory(page, 'bulk');
+        await page.waitForFunction(() => document.querySelector('#history-terminal .xterm-rows')?.textContent?.includes('BULK-2999'), undefined, { timeout: 20000 });
+        await page.waitForFunction(() => !document.querySelector('#history-terminal .history-cover'));
+        const tail = (await calls(page)).filter(c => c.op === 'session_tail_start');
+        assert.deepEqual(tail.map(c => c.args), [{ id: 'bulk', maxBytes: 4 * 1024 * 1024 }]);
+        const first = (await calls(page)).find(c => c.op === 'session_events' && c.args.id === 'bulk')!;
+        const cut = await page.evaluate(() => (window as any).archiveFixture.events.filter((e: any) => e.sessionId === 'bulk').at(-101).seq);
+        assert.equal(first.args.after, cut, 'read from the cursor the runner gave');
+        assert.match(await page.locator('#history-omitted').innerText(), /se omitieron 5 MiB/);
+        const search = async (needle: string) => { await page.locator('#history-search').fill(needle); await page.keyboard.press('Enter'); return page.locator('#history-search-count').textContent(); };
+        assert.match(await search('Salida anterior omitida: 5 MiB · Cargar todo') ?? '', /^1 de 1/);
+        assert.match(await search('BULK-0') ?? '', /Sin coincidencias/);
+        assert.match(await search('BULK-2900') ?? '', /^1 de 1/);
+        await page.locator('#history-load-all').click();
+        await page.waitForFunction(() => (document.querySelector('#history-omitted') as HTMLElement).hidden);
+        await page.waitForFunction(() => document.querySelector('#history-terminal .xterm-rows')?.textContent?.includes('BULK-2999') && !document.querySelector('#history-terminal .history-cover'), undefined, { timeout: 20000 });
+        assert.match(await search('BULK-0') ?? '', /^1 de 1/);
+        assert.match(await search('BULK-2999') ?? '', /^1 de 1/, 'painted once');
+        assert.match(await search('Salida anterior omitida') ?? '', /Sin coincidencias/);
+        assert.equal((await calls(page)).filter(c => c.op === 'session_tail_start').length, 1, '«Cargar todo» reads from the first row');
+        assert.deepEqual(await page.evaluate(() => (window as any).archiveFixture.inputs), []);
+      });
+
+      await t.test('1.4.3: a framed tail starts at a later frame without a hole or a desynchronized view', async () => {
+        const page = await open({ lazy: true, bulk: 30, tail: true });
+        await openHistory(page, 'framed');
+        await page.waitForFunction(() => document.querySelector('#history-terminal .xterm-rows')?.textContent?.includes('FRAMED-5'), undefined, { timeout: 10000 });
+        const text = await historyText(page);
+        assert.match(text, /\[Salida anterior omitida: < 0,1 MiB · Cargar todo\].*FRAMED-3.*FRAMED-4.*FRAMED-5/);
+        assert.doesNotMatch(text, /FRAMED-2|Falta aquí un tramo/);
+        const notice = await page.locator('#notice').isVisible() ? await page.locator('#notice-text').textContent() : '';
+        assert.doesNotMatch(notice ?? '', /desincronizada|incompleto/, notice ?? '');
+        assert.doesNotMatch(await page.locator('#history-state').textContent() ?? '', /incompleto/);
+      });
+
+      await t.test('1.4.3 (B3a): an empty page that says there is more is an error at once, not a loop', async () => {
+        const page = await open({ lazy: true, bulk: 30 });
+        await page.evaluate(() => { (window as any).archiveFixture.emptyMore = 'old-output'; });
+        await openHistory(page, 'old-output');
+        await page.waitForFunction(() => document.querySelector('#notice-text')?.textContent?.startsWith('No se pudo recuperar el historial de «Formato antiguo»: Respuesta de historial inválida.'));
+        await page.waitForTimeout(500);
+        assert.equal((await calls(page)).filter(c => c.op === 'session_events' && c.args.id === 'old-output').length, 1);
+        assert.equal(await cover(page), null, 'the cover leaves with the error');
+        assert.equal(await page.locator('#connection-state').textContent(), 'Conectado');
+      });
+
+      await t.test('1.4.3 (B3b): an answer of the runner such as Unknown session is not retried', async () => {
+        const page = await open({ lazy: true, bulk: 30 });
+        await page.evaluate(() => { (window as any).archiveFixture.unknown = 'old-output'; });
+        await openHistory(page, 'old-output');
+        await page.waitForFunction(() => document.querySelector('#notice-text')?.textContent?.startsWith('No se pudo recuperar el historial de «Formato antiguo»: Unknown session'), undefined, { timeout: 2000 });
+        await page.waitForTimeout(800);
+        assert.equal((await calls(page)).filter(c => c.op === 'session_events' && c.args.id === 'old-output').length, 1);
       });
 
       await t.test('a live session shows its archived beginning and then its live output, once each; a live session without a ring reads its history at connect', async () => {
@@ -292,6 +414,7 @@ try {
         await page.waitForFunction(() => document.querySelector('#notice-text')?.textContent?.startsWith('No se pudo recuperar el historial de «Sin salida»'));
         await page.waitForTimeout(300);
         assert.equal(await note(page), null);
+        assert.equal(await page.locator('#history-terminal .history-cover').count(), 0, 'no cover left after a failed read');
       });
 
       await t.test('a history read that times out is retried from its cursor: painted once, no lasting error (1.4.1)', async () => {

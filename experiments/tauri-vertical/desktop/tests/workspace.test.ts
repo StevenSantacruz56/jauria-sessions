@@ -18,10 +18,10 @@ function session(overrides: Partial<WorkspaceSession> = {}): WorkspaceSession {
   return { id: 'session-1', title: 'Revisión de sesión', kind: 'codex', status: 'running', cwd: null, rows: 24, cols: 80, ...overrides };
 }
 
-test('etiquetas: cuatro categorías (1.4.0); abierta no significa turno en progreso', () => {
+test('etiquetas: cuatro categorías (1.4.0; 1.4.3: plaza liberada es Terminada); abierta no significa turno en progreso', () => {
   const labels = {
     starting: 'Abriendo', running: 'Abierta', exited: 'Terminada', stopped: 'Terminada',
-    released: 'Interrumpida', needs_attention: 'Sin confirmar — ocupa plaza', failed: 'Interrumpida',
+    released: 'Terminada', needs_attention: 'Sin confirmar — ocupa plaza', failed: 'Interrumpida',
     interrupted: 'Interrumpida', unknown: 'Sin confirmar — ocupa plaza',
   };
   for (const [status, label] of Object.entries(labels)) assert.equal(statusLabel(status), label);
@@ -45,7 +45,7 @@ test('matriz de filtros por estado observado, incluidos desconocidos (1.4.0: Abi
   const expected: Record<string, SessionFilter[]> = {
     starting: ['all', 'open', 'activity'], running: ['all', 'open', 'activity'],
     needs_attention: ['all', 'open', 'activity', 'attention'], failed: ['all', 'activity', 'attention'], interrupted: ['all', 'activity', 'attention'],
-    exited: ['all', 'closed'], stopped: ['all', 'closed'], released: ['all', 'activity'],
+    exited: ['all', 'closed'], stopped: ['all', 'closed'], released: ['all', 'closed'],
     unknown: ['all', 'open', 'activity', 'attention'], future_status: ['all', 'open', 'activity', 'attention'], done: ['all', 'open', 'activity', 'attention'], '': ['all', 'open', 'activity', 'attention'],
   };
   const filters: SessionFilter[] = ['all', 'open', 'activity', 'attention', 'closed'];

@@ -2,31 +2,62 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFile } from 'node:fs/promises';
-import { CLOSED, category, categoryLabel, continuation, dismissedKey, dismissedLimit, interruptionDetail, isClosed, lifecycleIncident, lifecycleLabel, orderRecent, readDismissed, saveDismissed, withDismissed } from '../src/session-lifecycle.ts';
+import { CLOSED, category, categoryLabel, continuation, dismissedKey, dismissedLimit, endCause, interruptionCause, interruptionDetail, isClosed, lifecycleIncident, lifecycleLabel, orderRecent, readDismissed, saveDismissed, withDismissed } from '../src/session-lifecycle.ts';
 
 test('every runner state has one of four categories; unknown states are Sin confirmar', () => {
   const expected: Record<string, string> = {
-    starting: 'open', running: 'open', needs_attention: 'unconfirmed', interrupted: 'interrupted', failed: 'interrupted', released: 'interrupted',
+    starting: 'open', running: 'open', needs_attention: 'unconfirmed', interrupted: 'interrupted', failed: 'interrupted', released: 'ended',
     exited: 'ended', stopped: 'ended', '': 'unconfirmed', future_status: 'unconfirmed', recuperando: 'unconfirmed', constructor: 'unconfirmed', __proto__: 'unconfirmed',
   };
   for (const [status, value] of Object.entries(expected)) assert.equal(category(status), value, status);
   // Dismissed or continued: an interrupted one is Terminada; nothing else changes.
-  for (const status of ['interrupted', 'failed', 'released']) assert.equal(category(status, true), 'ended');
-  for (const status of ['running', 'needs_attention', 'exited']) assert.equal(category(status, true), category(status));
+  for (const status of ['interrupted', 'failed']) assert.equal(category(status, true), 'ended');
+  for (const status of ['running', 'needs_attention', 'exited', 'released']) assert.equal(category(status, true), category(status));
 });
 
 test('labels: four words, «Abriendo» while it starts, and the reason of an interruption', () => {
   assert.deepEqual((['open', 'unconfirmed', 'interrupted', 'ended'] as const).map(categoryLabel), ['Abierta', 'Sin confirmar — ocupa plaza', 'Interrumpida', 'Terminada']);
-  const labels: Record<string, string> = { starting: 'Abriendo', running: 'Abierta', exited: 'Terminada', stopped: 'Terminada', released: 'Interrumpida', failed: 'Interrumpida', interrupted: 'Interrumpida', needs_attention: 'Sin confirmar — ocupa plaza', odd: 'Sin confirmar — ocupa plaza' };
+  const labels: Record<string, string> = { starting: 'Abriendo', running: 'Abierta', exited: 'Terminada', stopped: 'Terminada', released: 'Terminada', failed: 'Interrumpida', interrupted: 'Interrumpida', needs_attention: 'Sin confirmar — ocupa plaza', odd: 'Sin confirmar — ocupa plaza' };
   for (const [status, label] of Object.entries(labels)) assert.equal(lifecycleLabel(status), label, status);
   assert.equal(interruptionDetail('interrupted'), 'El runner se reinició y el proceso ya no existe');
-  assert.equal(interruptionDetail('failed'), 'No llegó a iniciarse');
-  assert.equal(interruptionDetail('failed', { reason: 'spawn' }), 'No llegó a iniciarse');
-  assert.equal(interruptionDetail('failed', { exitCode: 1 }), 'Terminó con un error', 'it ran: never «No llegó a iniciarse»');
+  assert.equal(interruptionDetail('failed'), 'No se inició');
+  assert.equal(interruptionDetail('failed', { reason: 'spawn' }), 'No se inició');
+  assert.equal(interruptionDetail('failed', { exitCode: 1 }), 'Terminó con un error', 'it ran: never «No se inició»');
   assert.equal(interruptionDetail('failed', { exitCode: 1, outputNotRetained: true }), 'Se detuvo y su último tramo de salida no quedó guardado');
   assert.equal(interruptionDetail('interrupted', { exitCode: 1 }), 'El runner se reinició y el proceso ya no existe');
-  assert.match(interruptionDetail('released'), /plaza/);
+  assert.equal(interruptionDetail('released'), '', '1.4.3: a freed slot is Terminada, its cause is in endCause');
   assert.equal(interruptionDetail('exited'), '');
+});
+
+test('1.4.3: the runner\'s shutdown is its own cause of an Interrumpida, without an alert', () => {
+  assert.equal(interruptionCause({ cause: 'shutdown' }), 'shutdown');
+  assert.equal(interruptionCause({ cause: 'crash' }), 'crash');
+  for (const detail of [undefined, null, {}, { cause: 'user' }, { cause: 1 }]) assert.equal(interruptionCause(detail), null);
+  assert.equal(interruptionDetail('interrupted', { cause: 'shutdown', exitCode: 1, signaled: true }), 'Interrumpida por apagado del runner (al reiniciar o actualizar Jauría)');
+  assert.equal(interruptionDetail('interrupted', { cause: 'crash' }), 'El runner se cerró inesperadamente y el proceso ya no existe');
+  assert.equal(interruptionDetail('interrupted', { cause: 'future' }), 'El runner se reinició y el proceso ya no existe', 'an unknown cause reads as the generic one');
+  assert.equal(category('interrupted'), 'interrupted');
+  assert.equal(lifecycleIncident('interrupted', { cause: 'shutdown' }), false, 'it waits in Interrumpidas, no bell');
+  assert.equal(lifecycleIncident('interrupted', { cause: 'crash' }), true);
+  assert.equal(lifecycleIncident('interrupted'), true);
+  // Continuar conversación is offered as for any interruption (the cause changes the text only).
+  assert.equal(continuation({ kind: 'claude', status: 'interrupted', pid: 42, detail: { cause: 'shutdown' } }, { nativeResume: true }, 'present').action, 'continue');
+});
+
+test('1.4.3: how a closed session ended, for the Historial header', () => {
+  assert.equal(endCause('exited', { exitCode: 0, signaled: false }), 'Terminó por su cuenta (código 0)');
+  assert.equal(endCause('exited', { exitCode: 2 }), 'Terminó con error (código 2)');
+  assert.equal(endCause('exited', { waitResult: { exitCode: 3 } }), 'Terminó con error (código 3)');
+  assert.equal(endCause('exited', { exitCode: 1, signaled: true, wait: 'Killed: 9' }), 'Terminó por una señal (Killed: 9)');
+  assert.equal(endCause('exited', { exitCode: 1, signaled: true, wait: 'x'.repeat(41) }), 'Terminó por una señal', 'a long wait text is left out');
+  assert.equal(endCause('exited', { exitCode: 1, signaled: true, wait: 'a\nb' }), 'Terminó por una señal', 'never a control character');
+  assert.equal(endCause('exited'), 'Terminó por su cuenta');
+  assert.equal(endCause('stopped', { exitCode: 1, signaled: true, wait: 'Killed: 9' }), 'Se detuvo desde Jauría (Terminar o apagado del runner)');
+  assert.equal(endCause('released'), 'Se liberó la plaza');
+  assert.equal(endCause('interrupted', { cause: 'shutdown' }), 'Interrumpida por apagado del runner (al reiniciar o actualizar Jauría)');
+  assert.equal(endCause('interrupted'), 'El runner se reinició y el proceso ya no existe');
+  assert.equal(endCause('failed', { reason: 'spawn' }), 'No se inició');
+  for (const status of ['running', 'starting', 'needs_attention', 'odd']) assert.equal(endCause(status, { exitCode: 0 }), '');
 });
 
 test('closed states free the slot; lifecycle incidents exclude the person’s own Liberar plaza', () => {

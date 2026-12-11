@@ -4,6 +4,37 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 ## [Unreleased]
 
+## [1.4.3] - 2026-12-11
+
+Estados de sesión que dicen la causa, sesiones cortadas al apagar el runner en Interrumpidas, versión y commit visibles, y el historial de una sesión cerrada que abre en lo último. Compatibilidad y verificación en [las notas de 1.4.3](docs/RELEASE_1.4.3.md).
+
+### Estados de sesión
+
+- **«Plaza liberada» ya no es «Interrumpida».** Liberar plaza es una acción de la persona: la sesión pasa a Terminadas y su cabecera dice «Se liberó la plaza». Interrumpidas queda para lo que terminó sin pedirlo (`interrupted`, `failed`).
+- **Un fallo antes de que el proceso existiera dice «No se inició»** (antes «No llegó a iniciarse»).
+- **La cabecera de Historial dice cómo terminó la sesión**: «Terminó por su cuenta (código 0)», «Terminó con error (código N)», «Terminó por una señal (Killed: 9)», «Se detuvo desde Jauría (Terminar o apagado del runner)», «Se liberó la plaza», «Interrumpida por apagado del runner…», «El runner se cerró inesperadamente…» o «El runner se reinició y el proceso ya no existe» (generación anterior). Un `stopped` anterior a 1.4.3 no distingue Terminar del apagado, así que no afirma cuál fue.
+- **Sesiones cortadas por apagar o reinstalar el runner en Interrumpidas.** El runner guarda por sesión la primera causa de parada aceptada (Terminar o apagado) bajo el mismo bloqueo que señaliza al proceso: el apagado nunca pisa un Terminar, y un proceso que ya había salido queda `exited`. Un apagado deja las sesiones de terminal, Claude Code y Codex en terminal como `interrupted` con `detail.cause = "shutdown"` (conserva `exitCode`, `signaled` y `wait`), como fin confirmado: cierra el turno, retira «te necesita» y no emite el aviso «terminó». Las conversaciones estructuradas de Codex siguen terminando `stopped`. La recuperación tras una caída no añade causa. La ventana las muestra en Interrumpidas con «Continuar conversación» y el texto «Interrumpida por apagado del runner (al reiniciar o actualizar Jauría)», sin aviso en la campana. Con un runner anterior siguen como Terminadas. El diálogo de Reiniciar runner lo dice.
+- **«Turno terminado»** en lugar de «Terminaron» como sección de la vista por estado (un agente que terminó su turno sigue abierto), y «Último turno cortado por un reinicio del runner» en lugar de «Último turno interrumpido».
+- **Color propio** para una Interrumpida (anillo ámbar) y para una plaza liberada (anillo gris a medio llenar) en la barra lateral.
+
+### Versión visible
+
+- **Versión y commit arriba en Configuración**: «Jauría 1.4.3 · commit abc1234» y «Runner 1.4.3 · commit abc1234», con aviso si la versión o el commit no coinciden. El logo lo muestra al pasar el puntero y la barra de estado lleva un «v1.4.3» discreto (con un punto ámbar si no coinciden; se oculta en ventanas estrechas).
+- El commit de la app se inyecta al compilar (`build.rs`: `JAURIA_COMMIT` o `git rev-parse --short HEAD`; «commit sin registrar» si no hay ninguno). El del runner llega en `status.runnerCommit` y en su diagnóstico (`runner/build.rs`, la misma regla: `JAURIA_COMMIT` si es un hash válido, si no `git rev-parse --short=10 HEAD` con `-dirty` si había cambios, o `unknown`).
+- **El diagnóstico incluye la app** (`app.version`, `app.commit`), que el runner no conoce.
+
+### Historial
+
+- **Una sesión cerrada abre en lo último.** Mientras se reproduce su salida guardada, el terminal queda tapado por una capa opaca «Cargando historial… N %» (sin ocultarlo, así que su tamaño no cambia); al terminar baja a la última línea y la capa se quita en el mismo pintado. Pasados 3 s aparece «Mostrar ahora». «Reconstruir vista» usa la misma capa. Las páginas son de 256 registros (el máximo del puente y del runner) y se conserva la espera al terminal cada 4 MiB.
+- **RPC nueva del runner `session_tail_start {id, maxBytes}`** (`sessionTailVersion` 1; `maxBytes` opcional, 4 MiB por defecto, de 256 KiB a 16 MiB): responde `{after, skippedFrames, skippedBytes, totalBytes}`, el cursor de `session_events` desde el cual la salida guardada pesa como mucho `maxBytes` (bytes almacenados, la misma medida que `history_usage`; `skippedFrames` cuenta filas). El puente la admite con la misma validación.
+- **Con un runner que ofrece `session_tail_start`**, una sesión cerrada reproduce solo sus últimos 4 MiB, con una primera línea «[Salida anterior omitida: N MiB · Cargar todo]». «Cargar todo» (enlace en esa línea, botón en Historial y en el menú del panel) vuelve a pintar todo desde el principio. Con un runner anterior se reproduce todo, como en 1.4.2.
+- **Una página vacía que dice que hay más** (`{events: [], hasMore: true}`) es una respuesta inválida y no un bucle sin pausa; **solo se reintentan los fallos pasajeros del puente** («Runner no respondió a tiempo», «Runner no disponible», «No se pudo enviar al runner»): una respuesta del runner como `Unknown session` falla a la primera.
+
+### Retención (runner)
+
+- El borrado automático vuelve a comprobar que no hay sesiones abiertas con el bloqueo de escritura tomado, antes de borrar una sesión terminada grande; ya no puede coincidir con una sesión de Codex que arranque justo en ese intervalo (residual B1 de 1.4.2).
+- El fin de un turno de Codex se marca antes de avisar a la retención, así que una sesión grande ya no se aplaza hasta 5 minutos por contarlo como abierto (residual B2).
+
 ## [1.4.2] - 2026-12-04
 
 Historial local que avisa antes de llenarse y se libera solo, sesiones vivas primero al conectar, vínculo de Pulso corregido al continuar una conversación y CPU como porcentaje del equipo. Compatibilidad y verificación en [las notas de 1.4.2](docs/RELEASE_1.4.2.md). La 1.4.1 se preparó pero no llegó a publicarse: todo lo suyo sale en esta versión, junto con los arreglos de terminal y de Nueva sesión de abajo.
@@ -353,7 +384,9 @@ Primera base de desarrollo conservada antes de introducir este changelog.
 - Avisos de sesión, contador en el Dock y notificaciones opcionales de macOS.
 - Correcciones de scroll, geometría, entrada y carga de configuración MCP de Claude Code.
 
-[Unreleased]: https://github.com/StevenSantacruz56/jauria-sessions/compare/v1.4.1...HEAD
+[Unreleased]: https://github.com/StevenSantacruz56/jauria-sessions/compare/v1.4.3...HEAD
+[1.4.3]: https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.4.3
+[1.4.2]: https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.4.2
 [1.4.1]: https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.4.1
 [1.4.0]: https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.4.0
 [1.3.3]: https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.3.3

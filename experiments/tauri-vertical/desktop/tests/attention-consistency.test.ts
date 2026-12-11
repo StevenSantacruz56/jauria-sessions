@@ -205,7 +205,7 @@ test('real browser: attention totals, unseen header and Dock stay consistent', {
           await ended.click();
           await counts(page, 1, 0);
           assert.equal(await rows.count(), 1);
-          assert.match(await rows.textContent() ?? '', /Codex historical failure.*Visto.*Interrumpida · No llegó a iniciarse/s);
+          assert.match(await rows.textContent() ?? '', /Codex historical failure.*Visto.*Interrumpida · No se inició/s);
           const states = await page.evaluate(() => (window as any).attentionFixture.snapshot().sessions);
           assert.equal(states.find((s: any) => s.id === 'old-failed').status, 'failed');
           assert.equal(states.find((s: any) => s.id === 'background').status, 'stopped');
@@ -259,7 +259,7 @@ test('real browser: attention totals, unseen header and Dock stay consistent', {
           await counts(page, 2, 0);
           await page.locator('#attention-filter').click(); // Sidebar list of sessions with alerts.
           const failed = page.locator('#session-list .session-item').filter({ hasText: 'Claude foreground' });
-          assert.match(await failed.textContent() ?? '', /Interrumpida · No llegó a iniciarse/);
+          assert.match(await failed.textContent() ?? '', /Interrumpida · No se inició/);
           assert.doesNotMatch(await failed.textContent() ?? '', /El proceso terminó/);
           await page.locator('[data-filter="open"]').click();
           await page.locator('#session-list .session-item').filter({ hasText: 'Claude background' }).click();
