@@ -1706,6 +1706,7 @@ async function pollNativeView(view: View, version: number, stale = () => false):
   // Only status-owned current runtime sessions have an in-memory live ring.
   if (view.archivedOnly || !metadata || metadata.generation !== runner?.generation || view.session.transport === 'app-server') return {more:false,changed:false};
   const after = view.stream?.lastFrame ?? 0;
+  const cursor = view.stream, duringRebuild = !!view.rebuilding;
   const page = await request<TerminalLive | TerminalArchivedOnly>('terminal_live', { id:view.session.id, after, limit:64 });
   if (version !== loopVersion || disposed || !connected || stale()) return {more:false,changed:false};
   // Two requests may overlap when a stalled background session gains focus.
@@ -1713,6 +1714,11 @@ async function pollNativeView(view: View, version: number, stale = () => false):
   const previous = nativeApplying.get(view.session.id);
   if (previous) await previous;
   if (version !== loopVersion || disposed || !connected || stale()) return {more:false,changed:false};
+  // «Reconstruir vista» read the ring itself: a page asked during it (from its fresh cursor, frame 0) or
+  // before it (from the replaced cursor) describes a gap the rebuilt view already passed. Applied late it
+  // started a catch-up that hid the rebuild's notice. The next poll asks from where the view is now, at
+  // its usual pace (a long rebuild is not a busy loop).
+  if (duringRebuild || view.rebuilding || (cursor && view.stream !== cursor)) return {more:false,changed:false};
   const apply = async (): Promise<{more:boolean;changed:boolean}> => {
     if (page.generation !== metadata.generation) throw new Error('Terminal generation changed');
     if (page.archivedOnly === true) {

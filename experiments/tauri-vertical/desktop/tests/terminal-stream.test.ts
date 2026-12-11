@@ -418,13 +418,17 @@ test('real browser: a session trimmed by the runner shows one line, then its ret
           {seq:6,sessionId:'native',kind:'provider',data:batch([out(50,'cincuenta\r\n'),out(51,'cincuenta y uno\r\n'),out(52,'cincuenta y dos\r\n')])},
         ];
         const frames=[out(53,'cincuenta y tres\r\n'),out(54,'cincuenta y cuatro\r\n')];
-        const inputs:any[]=[];let evidence:any;
+        const inputs:any[]=[];let evidence:any,liveDelay=0,slowPending=0,slowAnswered=0,settled=false;
         const status=()=>structuredClone({pid:5,generation,terminalStreamVersion:1,normalTerminalVersion:1,...(lazy?{sessionEventsVersion:1}:{}),sessions:[session],lastSeq:6});
         Object.defineProperty(document,'hasFocus',{value:()=>false});
         const page=(list:any[],after:number,limit:number)=>{const rest=list.filter(e=>e.seq>after);const slice=rest.slice(0,limit);return{events:slice,lastSeq:slice.length?slice.at(-1).seq:after,hasMore:rest.length>slice.length};};
         w.rollingFixture={inputs,snapshot:()=>evidence,
           /** «Borrar salida…» after the trim: the retained row becomes an explicit marker. */
-          purge(){const row=events.at(-1);row.kind='purged';row.data=JSON.stringify({firstSeq:6,lastSeq:6,reason:'explicit_history_purge'});history.reason='explicit_purge';delete history.retainedFromFrame;}};
+          purge(){const row=events.at(-1);row.kind='purged';row.data=JSON.stringify({firstSeq:6,lastSeq:6,reason:'explicit_history_purge'});history.reason='explicit_purge';delete history.retainedFromFrame;},
+          /** A slow ring read from frame 0 (as on a busy CI runner): the view's poll asks from the rebuilt cursor while the rebuild reads. */
+          slowLive(ms:number){liveDelay=ms;},
+          /** A slow read was answered and a later poll asked again: the late page was handled. */
+          slowSettled:()=>settled};
         w.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'}},async invoke(cmd:string,args:any){
           if(cmd==='connect_runner')return{dataDir:'/synthetic-rolling',socket:'/synthetic',status:status(),smoke:true};
           if(cmd==='probe_tools')return[];
@@ -435,7 +439,10 @@ test('real browser: a session trimmed by the runner shows one line, then its ret
             if(op==='status')return{ok:true,result:status()};
             if(op==='events')return{ok:true,result:page(events,a.after,a.limit)};
             if(op==='session_events')return{ok:true,result:page(events.filter(e=>e.sessionId===a.id),a.after,a.limit)};
-            if(op==='terminal_live')return{ok:true,result:structuredClone({generation,frames:frames.filter(f=>f.index>a.after),gap:a.after+1<53?{firstFrame:a.after+1,lastFrame:52}:null,firstFrame:53,lastFrame:54,durableFrame:52,hasMore:false,session,history})};
+            if(op==='terminal_live'){
+              if(liveDelay&&a.after===0){slowPending++;await new Promise(resolve=>setTimeout(resolve,liveDelay));slowPending--;slowAnswered++;}
+              else if(slowAnswered&&!slowPending)settled=true;
+              return{ok:true,result:structuredClone({generation,frames:frames.filter(f=>f.index>a.after),gap:a.after+1<53?{firstFrame:a.after+1,lastFrame:52}:null,firstFrame:53,lastFrame:54,durableFrame:52,hasMore:false,session,history})};}
             if(op==='input'){inputs.push(a);return{ok:true,result:{}};}
             if(op==='resize')return{ok:true,result:{rows:a.rows,cols:a.cols}};
             if(op==='telemetry')return{ok:true,result:{}};
@@ -465,11 +472,17 @@ test('real browser: a session trimmed by the runner shows one line, then its ret
       await page.waitForFunction(line=>String((window as any).rollingFixture.snapshot()?.sessions[0].lastLines[0]).startsWith(line),line,{timeout:5000}).catch(async()=>assert.fail(`rebuild: the line is at the top: ${await lines()}`));
       await expectView('rebuild');
       // Codex review: after an explicit purge the rebuilt view opens with the purge line, not the rolling one.
-      await page.evaluate(()=>(window as any).rollingFixture.purge());
+      await page.evaluate(()=>{(window as any).rollingFixture.purge();(window as any).rollingFixture.slowLive(400);});
       await page.locator('#dismiss-notice').click().catch(()=>{});
       await page.locator('.pane:nth-child(1) .pane-menu > summary').click();
       await page.locator('.pane:nth-child(1) [data-action="rebuild"]').click();
       await page.waitForFunction(()=>document.querySelector('#notice-text')?.textContent?.includes('vista reconstruida con la salida que se conserva'));
+      // The slow poll answers after the rebuild; the next poll proves it was handled. It must not start a
+      // catch-up of a gap the rebuilt view already passed («Recuperando salida guardada…» over the notice).
+      await page.waitForFunction(()=>(window as any).rollingFixture.slowSettled());
+      assert.ok(await page.locator('#notice').isVisible(),'a late poll does not hide the rebuild notice');
+      assert.match(await page.locator('#notice-text').textContent()??'',/vista reconstruida con la salida que se conserva/,'a late poll does not replace the rebuild notice');
+      assert.doesNotMatch(await page.locator('.session-state').first().textContent()??'',/Recuperando/);
       await page.waitForFunction(()=>String((window as any).rollingFixture.snapshot()?.sessions[0].lastLines[0]).startsWith('[Historial eliminado explícitamente'),undefined,{timeout:5000}).catch(async()=>assert.fail(`purge line first: ${await lines()}`));
       assert.doesNotMatch(await lines(),/Se descartó la salida más antigua|cincuenta y dos/);
       assert.deepEqual(await page.evaluate(()=>(window as any).rollingFixture.inputs),[],'nothing reaches the session');
