@@ -35,6 +35,10 @@ Estados de sesión que dicen la causa, sesiones cortadas al apagar el runner en 
 - El borrado automático vuelve a comprobar que no hay sesiones abiertas con el bloqueo de escritura tomado, antes de borrar una sesión terminada grande; ya no puede coincidir con una sesión de Codex que arranque justo en ese intervalo (residual B1 de 1.4.2).
 - El fin de un turno de Codex se marca antes de avisar a la retención, así que una sesión grande ya no se aplaza hasta 5 minutos por contarlo como abierto (residual B2).
 
+### Nueva sesión
+
+- **«Abrir sesión» ya no pierde el clic.** Cada repintado (estado del runner, foco de la ventana) reescribía el texto del botón y de las herramientas aunque no cambiara; WebKit, el motor de la app, descarta un clic cuyo botón se pulsa sobre un texto y se suelta sobre otro. Ahora esos textos solo se escriben al cambiar. Era la causa de la prueba intermitente del vínculo de Pulso en WebKit.
+
 ## [1.4.2] - 2026-12-04
 
 Historial local que avisa antes de llenarse y se libera solo, sesiones vivas primero al conectar, vínculo de Pulso corregido al continuar una conversación y CPU como porcentaje del equipo. Compatibilidad y verificación en [las notas de 1.4.2](docs/RELEASE_1.4.2.md). La 1.4.1 se preparó pero no llegó a publicarse: todo lo suyo sale en esta versión, junto con los arreglos de terminal y de Nueva sesión de abajo.
