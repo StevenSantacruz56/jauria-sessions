@@ -6,7 +6,7 @@ import { TerminalStreamCursor, type TerminalFrame } from '../src/terminal-stream
 
 test('pages stay within the bridge and runner limits; the tail size is within the bridge range', () => {
   assert.ok(historyPageLimit <= 256);
-  assert.ok(historyTailBytes >= 65_536 && historyTailBytes <= 16_777_216);
+  assert.ok(historyTailBytes >= 262_144 && historyTailBytes <= 16_777_216, "within the runner and bridge bounds");
 });
 
 test('B3a: an empty page that says there is more is invalid (no loop without a pause)', () => {

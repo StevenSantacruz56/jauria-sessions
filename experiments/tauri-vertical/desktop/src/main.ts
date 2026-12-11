@@ -1,5 +1,6 @@
 import { listen } from '@tauri-apps/api/event';
 import { appVersion } from './app-version';
+import { buildCommit, commitLabel, commitsDiffer } from './build-info';
 import { historyCoverPatienceMs, historyPageLimit, historyProgress, historyTailBytes, loadAllColumn, loadAllLabel, mebibytes, omittedLine, parseTailStart, tailOmits, transientHistoryError, validArchivePage } from './history-replay';
 import { mountSettings, settingsArgs, type AppSettings } from './settings-panel';
 import { isPermissionGranted, onAction, requestPermission, sendNotification } from '@tauri-apps/plugin-notification';
@@ -799,18 +800,17 @@ function renderProjectList(planning: boolean) {
 }
 /** Short commit of the open app (bridge, 1.4.3; «unknown» when it was built without Git or the bridge is older). */
 let appCommit = 'unknown';
-function shortCommit(value: unknown): string { return typeof value === 'string' && /^[0-9a-f]{4,40}$/i.test(value) ? value.slice(0, 7).toLowerCase() : 'unknown'; }
 /**
  * Versión (1.4.3): app and runner with their commits at the top of Configuración, a tooltip on the logo and
  * a discreet suffix in the status bar. App and runner differ when their versions do, or both commits are known and do.
  */
 function syncVersion() {
-  const commit = (value: string) => value === 'unknown' ? 'commit sin registrar' : `commit ${value}`;
-  const runnerCommit = runner ? shortCommit(runner.runnerCommit) : 'unknown';
+  const commit = commitLabel;
+  const runnerCommit = runner ? buildCommit(runner.runnerCommit) : 'unknown';
   text('#version-app', `Jauría ${appVersion} · ${commit(appCommit)}`);
   text('#version-runner', !runner ? 'Runner: sin conexión'
     : `Runner ${runner.runnerVersion ?? 'anterior a 1.1, sin número'} · ${runner.runnerCommit === undefined ? 'commit no informado (runner anterior a 1.4.3)' : commit(runnerCommit)}${connected ? '' : ' · sin conexión'}`);
-  const mismatch = !!runner && (runner.runnerVersion !== appVersion || (appCommit !== 'unknown' && runnerCommit !== 'unknown' && runnerCommit !== appCommit));
+  const mismatch = !!runner && (runner.runnerVersion !== appVersion || commitsDiffer(appCommit, runnerCommit));
   const warning = $('#version-mismatch'); if (warning.hidden !== !mismatch) warning.hidden = !mismatch;
   if (mismatch) text('#version-mismatch', runner!.runnerVersion !== appVersion
     ? `La app y el runner no coinciden (${appVersion} y ${runner!.runnerVersion ?? 'anterior'}). Reinicia el runner desde Acerca de y diagnóstico cuando no tengas trabajo en curso.`
@@ -1924,7 +1924,7 @@ async function connect() {
     for (const view of views.values()) { if(view.chat)codexDrafts.set(view.session.id,view.chat.saveDraft(view.session.id)); view.chat?.dispose(); view.disposal(); view.term.dispose(); view.host.remove(); }
     views.clear();windowAttention.reset();runnerAttention.reset();source=windowAttention;programSeen.clear();if(programRefresh!==undefined){clearTimeout(programRefresh);programRefresh=undefined;} stopping.clear(); stopFlights.clear(); stopUncertain.clear(); bindingKnown.clear(); bindingReads.clear(); archiveUnavailable = false; archivePollAt = 0; archiveHasMore = false; announcedAlerts = new Set(); sidebarKey = ''; renderedSeq = 0; runner = null; statusAt = 0; archives.clear(); deferredOpen.clear();
     const config = await invoke<{ dataDir: string; socket: string; status: RunnerStatus; app?: { version?: unknown; commit?: unknown }; smoke: boolean }>('connect_runner');
-    appCommit = shortCommit(config.app?.commit);
+    appCommit = buildCommit(config.app?.commit);
     smoke = config.smoke; connected = true;
     // Per-session history: only live sessions without a terminal ring wait for theirs, each on its own
     // (historyPending); everything else follows the connect cursor at once.

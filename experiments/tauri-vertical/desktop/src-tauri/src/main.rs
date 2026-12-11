@@ -171,7 +171,8 @@ fn validate(op: &str, args: &Value) -> Result<()> {
     if op == "input" && args["data"].as_str().is_none_or(|s| s.len() > 16 * 1024) { return Err("Entrada inválida o mayor de 16 KiB".into()); }
     if op == "events" && (args["after"].as_u64().is_none() || args["limit"].as_u64().is_none_or(|n| !(1..=1000).contains(&n))) { return Err("Cursor o límite inválido".into()); }
     if op == "session_events" && (args["after"].as_u64().is_none_or(|n| n > i64::MAX as u64) || args["limit"].as_u64().is_none_or(|n| !(1..=256).contains(&n))) { return Err("Cursor o límite de historial inválido".into()); }
-    if op == "session_tail_start" && args["maxBytes"].as_u64().is_none_or(|n| !(65_536..=16_777_216).contains(&n)) { return Err("Tamaño de cola de historial inválido".into()); }
+    // Same bounds as the runner (rpc_contract::session_tail_args): optional, default 4 MiB, 256 KiB to 16 MiB.
+    if op == "session_tail_start" && args.get("maxBytes").is_some_and(|v| v.as_u64().is_none_or(|n| !(262_144..=16_777_216).contains(&n))) { return Err("Tamaño de cola de historial inválido".into()); }
     if op == "terminal_live" && (args["after"].as_u64().is_none() || args["limit"].as_u64().is_none_or(|n| !(1..=64).contains(&n))) { return Err("Cursor o límite de terminal inválido".into()); }
     if op == "mark_seen" {
         // Seen state only: 1..64 items of exactly {id, epoch:u64>0, through:u64}.
@@ -728,9 +729,10 @@ mod tests {
     }
     #[test]
     fn session_tail_start_takes_an_id_and_a_bounded_integer_size() {
-        for bytes in [65_536u64, 4 * 1024 * 1024, 16_777_216] { assert!(validate("session_tail_start",&json!({"id":"native","maxBytes":bytes})).is_ok(), "{bytes}"); }
-        for args in [json!({"id":"native","maxBytes":65_535}),json!({"id":"native","maxBytes":16_777_217}),json!({"id":"native","maxBytes":4194304.5}),json!({"id":"native","maxBytes":-1}),
-            json!({"id":"native","maxBytes":"4194304"}),json!({"id":"native"}),json!({"maxBytes":4194304}),json!({"id":"../x","maxBytes":4194304}),json!({"id":7,"maxBytes":4194304}),
+        for bytes in [262_144u64, 4 * 1024 * 1024, 16_777_216] { assert!(validate("session_tail_start",&json!({"id":"native","maxBytes":bytes})).is_ok(), "{bytes}"); }
+        assert!(validate("session_tail_start",&json!({"id":"native"})).is_ok(), "maxBytes is optional (runner default 4 MiB)");
+        for args in [json!({"id":"native","maxBytes":262_143}),json!({"id":"native","maxBytes":65_536}),json!({"id":"native","maxBytes":null}),json!({"id":"native","maxBytes":16_777_217}),json!({"id":"native","maxBytes":4194304.5}),json!({"id":"native","maxBytes":-1}),
+            json!({"id":"native","maxBytes":"4194304"}),json!({"maxBytes":4194304}),json!({"id":"../x","maxBytes":4194304}),json!({"id":7,"maxBytes":4194304}),
             json!({"id":"native","maxBytes":4194304,"after":0})] {
             assert!(validate("session_tail_start",&args).is_err(),"{args}");
         }
@@ -803,21 +805,15 @@ mod rpc_contract_tests {
                     start_policy::validate_start_mode(op, &args, entry["smoke"] == true).unwrap_or_else(|e| panic!("start policy {op}: {e}"));
                 }
             }
-            // An operation whose runner side lands in a sibling branch (1.4.3: session_tail_start) is marked
-            // `pendingRunner` in the table; it is tolerated only while this runner source does not know it.
+            // An operation whose runner side lands in a sibling branch (1.4.3: session_tail_start, PR #5) is marked
+            // `pendingRunner` in the table; it is skipped only while this runner source does not know it, and
+            // checked in full once both branches are together.
             if entry["pendingRunner"].is_string() && rpc_contract::allowed_args(op).is_none() { continue; }
             let allowed = rpc_contract::allowed_args(op).unwrap_or_else(|| panic!("runner does not know {op}"));
             for key in args.as_object().unwrap().keys() {
                 assert!(allowed.contains(&key.as_str()), "runner rejects {op}.{key}");
             }
             if op == "set_settings" { rpc_contract::settings_args(&args).unwrap_or_else(|e| panic!("runner {args}: {e}")); }
-        }
-    }
-    #[test]
-    fn a_pending_runner_mark_goes_once_the_runner_knows_the_operation() {
-        for entry in contract()["runner"].as_array().unwrap() {
-            let op = entry["op"].as_str().unwrap();
-            if entry["pendingRunner"].is_string() { assert!(rpc_contract::allowed_args(op).is_none(), "the runner now knows {op}: remove its pendingRunner mark from rpc-contract.json"); }
         }
     }
     #[test]

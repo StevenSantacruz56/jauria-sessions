@@ -5,7 +5,7 @@
 
 /** `session_events` pages: the bridge and the runner accept at most 256 rows (and the store 256 KiB) per page. */
 export const historyPageLimit = 256;
-/** `session_tail_start`: how much saved output a closed session replays first (above what xterm keeps with 8000 lines). */
+/** `session_tail_start`: how much saved output a closed session replays first (above what xterm keeps with 8000 lines; the runner accepts 256 KiB to 16 MiB). */
 export const historyTailBytes = 4 * 1024 * 1024;
 /** The cover offers «Mostrar ahora» once the read takes longer than this. */
 export const historyCoverPatienceMs = 3000;
