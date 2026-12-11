@@ -490,14 +490,16 @@ impl Attention {
         self.touch(&mut m, id);
     }
 
-    /// Structured Codex: the connection's final state was stored. Same rules
-    /// as a PTY end (`stop_requested` included), without the PTY seal.
+    /// Structured Codex: the connection's final state was stored. A stop the
+    /// person asked for (`stop_requested`) is not news; `interrupted` (the
+    /// runner's shutdown, decided by `Control::resolve_stop`) closes it without
+    /// `ended` and retires «needs», as a PTY end. No PTY seal.
     pub fn structured_ended(&self, id: &str, status: &str) {
         let now = (self.clock)();
         let mut m = lock(&self.inner);
         let requested = m.stop_requested.remove(id);
-        let confirmed = matches!(status, "exited" | "stopped" | "failed");
-        let alert = confirmed && !(requested && status == "stopped");
+        let confirmed = matches!(status, "exited" | "stopped" | "failed" | "interrupted");
+        let alert = matches!(status, "exited" | "failed") || (status == "stopped" && !requested);
         if !alert && !m.records.contains_key(id) { return; }
         let record = self.entry(&mut m, id);
         if confirmed { record.finished_process = true; record.supersede(Kind::Needs); }
@@ -950,6 +952,15 @@ mod tests {
         assert!(a.snapshot("c3").is_none());
         a.structured_ended("c4", "stopped");
         assert!(agent(&a, "c4")["pending"]["ended"].is_object());
+        // Runner shutdown: interrupted, no ended, «needs» retired, earlier alerts kept.
+        a.permission("c7", "00000000-0000-4000-8000-00000000000a", 2);
+        a.pty("c7", &[(State(Blocked), Some(1))]);
+        a.structured_ended("c7", "interrupted");
+        let v = agent(&a, "c7");
+        assert!(v["pending"].get("ended").is_none() && v["pending"].get("needs").is_none(), "{v}");
+        assert!(v["pending"]["permission"].is_object());
+        a.structured_ended("c8", "interrupted");
+        assert!(a.snapshot("c8").is_none());
         // Custody in doubt is not a confirmed end.
         a.structured_ended("c5", "needs_attention");
         assert!(a.snapshot("c5").is_none());

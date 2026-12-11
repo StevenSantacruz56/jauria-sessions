@@ -391,7 +391,9 @@ impl Runner {
         let _guard = self.mutations.lock().unwrap_or_else(|error|error.into_inner());
         if let Some(pulso)=&self.pulso { pulso.shutdown(); }
         let codex_jobs=std::mem::take(&mut *self.codex_jobs.lock().unwrap());
-        for job in codex_jobs.values(){job.control.stop.store(true,Ordering::Release);}
+        // Shutdown stop: their ends are `interrupted` (cause "shutdown"), unless
+        // Terminar came first or the work had already ended.
+        for job in codex_jobs.values(){job.control.request_stop(crate::codex_runtime::STOP_SHUTDOWN);}
         let children: Vec<_> = self.owned.lock().unwrap().values().cloned().collect();
         // Cleanup owned children only; never consult persisted PIDs.
         // A shutdown stop: their ends are `interrupted` (cause "shutdown"), unless

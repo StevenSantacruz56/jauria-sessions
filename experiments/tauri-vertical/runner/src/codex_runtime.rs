@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{collections::{HashMap,HashSet}, io::Read, path::PathBuf, sync::{Arc, Mutex,
-    atomic::{AtomicBool, AtomicU32, Ordering}, mpsc::{self, Receiver, SyncSender, TryRecvError}},
+    atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering}, mpsc::{self, Receiver, SyncSender, TryRecvError}},
     time::{Duration, Instant}};
 use crate::{codex_protocol::{self as codec, Approval, ApprovalKind, Incoming, RpcId},
     codex_store as ledger, codex_transport::Process, storage::Store};
@@ -21,10 +21,46 @@ pub struct Control { pub stop: Arc<AtomicBool>, pub ready:Arc<AtomicBool>, pub t
     /// A label for telemetry attribution only; never signal or trust it.
     pub pid: Arc<AtomicU32>,
     /// Automatic retention worker: told when structured history nears its quota.
-    pub retention: Option<Arc<crate::auto_purge::Wake>> }
+    pub retention: Option<Arc<crate::auto_purge::Wake>>,
+    /// Who asked this connection to stop (STOP_*), shared by every copy.
+    pub stop_cause: Arc<AtomicU8> }
+/// No stop accepted yet.
+pub const STOP_NONE: u8 = 0;
+/// Terminar (`stop` RPC): the end is `stopped`.
+pub const STOP_USER: u8 = 1;
+/// Runner shutdown: the end is `interrupted` with `detail.cause="shutdown"`.
+pub const STOP_SHUTDOWN: u8 = 2;
+/// The worker already resolved its end: later stops are not its cause.
+pub const STOP_CLOSED: u8 = 3;
+/// `resolve_stop` only: the stop flag was raised without a cause (an
+/// unconfirmed interrupt or permission answer); the end is `stopped`, as
+/// before 1.4.3.
+pub const STOP_FLAG: u8 = 4;
+impl Control {
+    /// Same rule as a PTY child (runner.rs `StopCause`): one compare-and-swap
+    /// decides, so the first accepted stop wins, shutdown never replaces
+    /// Terminar (nor the reverse), and a stop that arrives after the worker
+    /// resolved its end changes nothing. The stop flag is raised either way.
+    pub fn request_stop(&self, cause: u8) {
+        let _ = self.stop_cause.compare_exchange(STOP_NONE, cause, Ordering::AcqRel, Ordering::Acquire);
+        self.ready.store(false, Ordering::Release);
+        self.stop.store(true, Ordering::Release);
+    }
+    /// Closes stop acceptance when the connection's work ended; returns the
+    /// cause accepted before that: STOP_USER, STOP_SHUTDOWN, STOP_FLAG or
+    /// STOP_NONE. The flag is read before closing, so a stop that comes after
+    /// the close (and raises the flag) is never mistaken for an earlier one.
+    pub fn resolve_stop(&self) -> u8 {
+        let flagged = self.stop.load(Ordering::Acquire);
+        match self.stop_cause.compare_exchange(STOP_NONE, STOP_CLOSED, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => if flagged { STOP_FLAG } else { STOP_NONE },
+            Err(cause) => cause,
+        }
+    }
+}
 pub fn channel(generation: i64) -> (Control, Receiver<Intent>) {
     let (tx, rx) = mpsc::sync_channel(32);
-    (Control { stop: Arc::new(AtomicBool::new(false)), ready:Arc::new(AtomicBool::new(false)), tx, generation, attention: None, pid: Arc::new(AtomicU32::new(0)), retention: None }, rx)
+    (Control { stop: Arc::new(AtomicBool::new(false)), ready:Arc::new(AtomicBool::new(false)), tx, generation, attention: None, pid: Arc::new(AtomicU32::new(0)), retention: None, stop_cause: Arc::new(AtomicU8::new(STOP_NONE)) }, rx)
 }
 fn lock<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
     m.lock().map_err(|_| anyhow::anyhow!("Actor mutex poisoned"))
@@ -453,19 +489,32 @@ pub fn run(db: Arc<Mutex<Store>>, admission: Arc<Mutex<()>>, control: Control,
             approvals:HashMap::new(), turn:None, rows, deltas_dropped:false }.pump(p,&rx);
         control.ready.store(false,Ordering::Release);pumped
     })();
+    // The work ended (on its own, by a stop or by a fault): a stop from now on
+    // is not its cause.
+    let cause = control.resolve_stop();
     control.ready.store(false,Ordering::Release);
     // Cleanup executes for every Result path, including persistence failure.
     if let Some(p) = process.as_mut() { wait_confirmed &= p.close()["waitConfirmed"] == true; }
-    let mut store = lock(&db)?;
-    if wait_confirmed { ledger::close_session(&store.0,&session_id,control.generation)?; }
-    let stopped = result.is_ok() && control.stop.load(Ordering::Acquire);
-    let final_status=if !wait_confirmed || (result.is_err() && thread_requested){"needs_attention"}else if result.is_err(){"failed"}else if stopped{"stopped"}else{"exited"};
-    store.state(&session_id,final_status,
-        json!({"waitConfirmed":wait_confirmed,"generation":control.generation,"fault":result.is_err(),"reason":result.as_ref().err().map(|error|error.to_string().chars().take(240).collect::<String>())}))?;
-    drop(store);
-    if let Some(attention)=&control.attention { attention.structured_ended(&session_id,final_status); }
+    let reason = result.as_ref().err().map(|error|error.to_string().chars().take(240).collect::<String>());
+    finish(&db, &control, &session_id, reason, wait_confirmed, thread_requested, cause)?;
     ensure!(wait_confirmed, "Owned process quiescence unconfirmed; retain resource fence");
     result
+}
+
+/// Persists and announces the connection's end. `fault`: the reason when the
+/// work ended with an error. `cause`: `Control::resolve_stop`.
+pub(crate) fn finish(db: &Mutex<Store>, control: &Control, session_id: &str, fault: Option<String>, wait_confirmed: bool, thread_requested: bool, cause: u8) -> Result<&'static str> {
+    let mut store = lock(db)?;
+    if wait_confirmed { ledger::close_session(&store.0,session_id,control.generation)?; }
+    let failed = fault.is_some();
+    let final_status = if !wait_confirmed || (failed && thread_requested) {"needs_attention"} else if failed {"failed"}
+        else { match cause { STOP_USER | STOP_FLAG => "stopped", STOP_SHUTDOWN => "interrupted", _ => "exited" } };
+    let mut detail = json!({"waitConfirmed":wait_confirmed,"generation":control.generation,"fault":failed,"reason":fault});
+    if final_status == "interrupted" { detail["cause"] = json!("shutdown"); }
+    store.state(session_id,final_status,detail)?;
+    drop(store);
+    if let Some(attention)=&control.attention { attention.structured_ended(session_id,final_status); }
+    Ok(final_status)
 }
 
 #[cfg(test)]
