@@ -37,6 +37,7 @@ Historial local que avisa antes de llenarse y se libera solo, sesiones vivas pri
 ### Terminal y Nueva sesión
 
 - **Corregido: texto encimado en el terminal** cuando dos lecturas del historial pintaban a la vez la misma vista; ahora cada vista consume sus fragmentos de uno en uno.
+- **Corregido: «Reconstruir vista» perdía su aviso** y mostraba un falso «Recuperando salida guardada…» cuando una lectura de la vista pedida durante la reconstrucción llegaba tarde (sobre todo en equipos lentos); esa lectura ahora se descarta y la siguiente parte desde donde está la vista.
 - **Corregido: una pestaña se quedaba cargando el historial completo** de una sesión larga. Al ponerse al día, la vista escribe por lotes y espera al terminal cada 4 MiB en lugar de en cada fragmento: 93.704 fragmentos pasaron de unos 430 s a 7 s. Varias purgas seguidas se muestran en una sola línea.
 - **Corregido: «Claude Code no está instalado» justo después de que el CLI se actualiza solo.** La comprobación daba 3 s a `--version` y tomaba cualquier demora como CLI ausente. Ahora reintenta una vez con 15 s y, si sigue sin respuesta, lo muestra como «CLI sin verificar» y deja abrir la sesión.
 
