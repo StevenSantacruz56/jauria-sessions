@@ -23,6 +23,7 @@ export function paneMarkup(index: number) {
     + `<button data-action="new-in-folder">Nueva sesión en esta carpeta…</button>`
     + `<button data-action="rename" hidden>Cambiar nombre…</button>`
     + `<button data-action="rebuild" hidden title="Vuelve a pintar la salida que se conserva de esta sesión, sin enviarle nada">Reconstruir vista</button>`
+    + `<button data-action="load-all" hidden title="Vuelve a pintar toda la salida guardada de esta sesión, también la anterior que se omitió al abrirla">Cargar todo el historial</button>`
     + `<button data-action="stop" data-label="Terminar" class="danger stop-button" disabled>${icon('stop')}Terminar sesión…</button>`
     + `<button data-action="release" hidden title="Jauría no puede confirmar que el proceso terminó; libera su plaza sin señalarlo">Liberar plaza…</button>`
     + `<p class="pane-menu-note" hidden></p><button data-action="purge" hidden>Eliminar salida guardada…</button><button data-action="compact" hidden>Compactar eventos antiguos…</button>`
