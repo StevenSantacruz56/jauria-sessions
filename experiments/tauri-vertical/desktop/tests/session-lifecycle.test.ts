@@ -42,6 +42,14 @@ test('1.4.3: the runner\'s shutdown is its own cause of an Interrumpida, without
   assert.equal(lifecycleIncident('interrupted'), true);
   // Continuar conversación is offered as for any interruption (the cause changes the text only).
   assert.equal(continuation({ kind: 'claude', status: 'interrupted', pid: 42, detail: { cause: 'shutdown' } }, { nativeResume: true }, 'present').action, 'continue');
+  // Runner PR #5 (deb4eef): a structured Codex conversation cut by the shutdown also ends interrupted/shutdown, without exitCode.
+  const structured = { kind: 'codex', status: 'interrupted', transport: 'app-server', detail: { cause: 'shutdown' } };
+  assert.equal(interruptionDetail(structured.status, structured.detail), 'Interrumpida por apagado del runner (al reiniciar o actualizar Jauría)');
+  assert.equal(endCause(structured.status, structured.detail), 'Interrumpida por apagado del runner (al reiniciar o actualizar Jauría)');
+  assert.equal(lifecycleIncident(structured.status, structured.detail), false);
+  assert.equal(category(structured.status), 'interrupted');
+  assert.equal(continuation({ ...structured, codex: { nativeThreadId: 't' } }, { nativeResume: true }).action, 'continue', 'with turns: Continuar conversación');
+  assert.equal(continuation({ ...structured, codex: { nativeThreadId: null } }, { nativeResume: true }).action, 'restart');
 });
 
 test('1.4.3: how a closed session ended, for the Historial header', () => {

@@ -305,6 +305,39 @@ test('real browser: native replay is quiet, live survives archive errors, gaps r
 });
 
 
+/**
+ * 1.4.3: «Reconstruir vista» repaints under the opaque cover. Records, in the page, the cover coming and going
+ * in the first pane, whether it covered the whole terminal, whether the visible text had already changed when it came
+ * (the repaint running past, visible; the cursor blink is not text) and how many row changes happened under it, and whether the viewport was at its last line when it left.
+ */
+type CoverRecord={ev:'added';text:string;covers:boolean;opaque:boolean;unchanged:boolean}|{ev:'removed';atBottom:boolean;rowsWhileCovered:number};
+const watchCover=(page:any)=>page.evaluate(()=>{
+  const w=window as any;const log:any[]=[];w.__coverLog=log;w.__coverObserver?.disconnect();
+  const pane=document.querySelector('.pane:nth-child(1)')!;let covered=false,rows=0;const initial=pane.querySelector('.xterm-rows')?.textContent??'';
+  const observer=new MutationObserver(list=>{for(const m of list){
+    for(const n of Array.from(m.addedNodes))if((n as HTMLElement).classList?.contains('history-cover')){const el=n as HTMLElement;covered=true;rows=0;const c=el.getBoundingClientRect(),t=el.parentElement!.getBoundingClientRect();log.push({ev:'added',text:el.querySelector('.history-cover-text')?.textContent??'',covers:c.width>=t.width-1&&c.height>=t.height-1,opaque:getComputedStyle(el).backgroundColor!=='rgba(0, 0, 0, 0)',unchanged:(pane.querySelector('.xterm-rows')?.textContent??'')===initial});}
+    for(const n of Array.from(m.removedNodes))if((n as HTMLElement).classList?.contains('history-cover')){covered=false;const v=pane.querySelector('.xterm-viewport') as HTMLElement;log.push({ev:'removed',atBottom:v.scrollTop+v.clientHeight>=v.scrollHeight-1,rowsWhileCovered:rows});}
+    const target=m.target as Node;const inRows=!!pane.querySelector('.xterm-rows')?.contains(target);
+    if(inRows&&covered)rows++;
+  }});
+  observer.observe(pane,{childList:true,subtree:true,characterData:true});w.__coverObserver=observer;
+});
+const coverLog=(page:any):Promise<CoverRecord[]>=>page.evaluate(()=>(window as any).__coverLog);
+/** The rebuild happened under the cover: it came over the whole terminal before any repaint, the rows changed only under it, and it left at the last line. */
+async function expectCoveredRebuild(page:any,what:string){
+  await page.waitForFunction(()=>((window as any).__coverLog as any[]).some(r=>r.ev==='removed'),undefined,{timeout:10000});
+  assert.equal(await page.locator('.pane:nth-child(1) .history-cover').count(),0,`${what}: no cover left`);
+  const log=await coverLog(page);
+  assert.deepEqual(log.map(r=>r.ev),['added','removed'],`${what}: one cover: ${JSON.stringify(log)}`);
+  const added=log[0] as Extract<CoverRecord,{ev:'added'}>,removed=log[1] as Extract<CoverRecord,{ev:'removed'}>;
+  assert.match(added.text,/^Reconstruyendo vista…$/,what);
+  assert.equal(added.covers,true,`${what}: over the whole terminal`);
+  assert.equal(added.opaque,true,`${what}: opaque`);
+  assert.equal(added.unchanged,true,`${what}: nothing was repainted before the cover came`);
+  assert.ok(removed.rowsWhileCovered>0,`${what}: the repaint happened under the cover`);
+  assert.equal(removed.atBottom,true,`${what}: the viewport is at the last line when the cover leaves`);
+}
+
 test('real browser: the gap notice closes for good, says the cause and «Reconstruir vista» repaints without sending input', {timeout:60000,skip:process.env.TERMINAL_STREAM_BROWSER !== '1'}, async()=>{
   const {chromium,webkit}=await import('playwright');
   const {createServer}=await import('vite');
@@ -369,16 +402,21 @@ test('real browser: the gap notice closes for good, says the cause and «Reconst
     await page.waitForFunction(()=>String((window as any).rebuildFixture.snapshot()?.sessions[0].lastLines).includes('seis'));
     assert.doesNotMatch(await lines(),/uno|dos/,'the gap reset the parser');
     // Partial: the archive keeps 1–3, the ring 6; 4–5 are gone.
+    await watchCover(page);
     await rebuild();
     await page.waitForFunction(()=>document.querySelector('#notice-text')?.textContent?.includes('vista reconstruida con la salida que se conserva'));
+    await expectCoveredRebuild(page,'partial rebuild');
     await page.waitForFunction(()=>/uno.*dos.*seis/.test(String((window as any).rebuildFixture.snapshot()?.sessions[0].lastLines.join('|'))));
     assert.doesNotMatch(await lines(),/cuatro/);
     assert.match(await page.locator('.session-state').first().textContent()??'',/Historial incompleto/,'still partial');
     // Faithful: the archive now holds every frame.
     await page.evaluate(()=>(window as any).rebuildFixture.archiveRest());
     await page.waitForFunction(()=>(window as any).rebuildFixture.snapshot()?.renderedSeq===2);
+    await watchCover(page);
     await rebuild();
     await page.waitForFunction(()=>document.querySelector('#notice-text')?.textContent==='Nativa: vista reconstruida con toda la salida guardada.');
+    await expectCoveredRebuild(page,'faithful rebuild');
+    assert.equal(await page.locator('#notice-text').textContent(),'Nativa: vista reconstruida con toda la salida guardada.','the rebuild notice stays once the cover leaves');
     await page.waitForFunction(()=>/uno.*dos.*cuatro.*cinco.*seis/.test(String((window as any).rebuildFixture.snapshot()?.sessions[0].lastLines.join('|'))));
     await page.waitForFunction(()=>!document.querySelector('.session-state')?.textContent?.includes('Historial incompleto'));
     // A new hole shows the notice again.
@@ -470,17 +508,21 @@ test('real browser: a session trimmed by the runner shows one line, then its ret
       };
       await page.goto(server.resolvedUrls!.local[0]);
       await expectView(lazy?'catch-up through session_events':'global replay');
+      await watchCover(page);
       await page.locator('.pane:nth-child(1) .pane-menu > summary').click();
       await page.locator('.pane:nth-child(1) [data-action="rebuild"]').click();
+      await expectCoveredRebuild(page,'rolling rebuild');
       await page.waitForFunction(()=>document.querySelector('#notice-text')?.textContent==='Rodante: vista reconstruida con la salida guardada; la más antigua se descartó para seguir guardando la nueva.');
       await page.waitForFunction(line=>String((window as any).rollingFixture.snapshot()?.sessions[0].lastLines[0]).startsWith(line),line,{timeout:5000}).catch(async()=>assert.fail(`rebuild: the line is at the top: ${await lines()}`));
       await expectView('rebuild');
       // Codex review: after an explicit purge the rebuilt view opens with the purge line, not the rolling one.
       await page.evaluate(()=>{(window as any).rollingFixture.purge();(window as any).rollingFixture.slowLive(400);});
       await page.locator('#dismiss-notice').click().catch(()=>{});
+      await watchCover(page);
       await page.locator('.pane:nth-child(1) .pane-menu > summary').click();
       await page.locator('.pane:nth-child(1) [data-action="rebuild"]').click();
       await page.waitForFunction(()=>document.querySelector('#notice-text')?.textContent?.includes('vista reconstruida con la salida que se conserva'));
+      await expectCoveredRebuild(page,'rebuild with a late ring page (slowLive)');
       // The slow poll answers after the rebuild; the next poll proves it was handled. It must not start a
       // catch-up of a gap the rebuilt view already passed («Recuperando salida guardada…» over the notice).
       await page.waitForFunction(()=>(window as any).rollingFixture.slowSettled());
