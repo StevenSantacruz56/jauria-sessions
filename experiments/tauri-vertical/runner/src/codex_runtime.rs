@@ -19,10 +19,12 @@ pub struct Control { pub stop: Arc<AtomicBool>, pub ready:Arc<AtomicBool>, pub t
     pub attention: Option<Arc<crate::agent_attention::Attention>>,
     /// PID of the provider process last spawned for this session (0: none).
     /// A label for telemetry attribution only; never signal or trust it.
-    pub pid: Arc<AtomicU32> }
+    pub pid: Arc<AtomicU32>,
+    /// Automatic retention worker: told when structured history nears its quota.
+    pub retention: Option<Arc<crate::auto_purge::Wake>> }
 pub fn channel(generation: i64) -> (Control, Receiver<Intent>) {
     let (tx, rx) = mpsc::sync_channel(32);
-    (Control { stop: Arc::new(AtomicBool::new(false)), ready:Arc::new(AtomicBool::new(false)), tx, generation, attention: None, pid: Arc::new(AtomicU32::new(0)) }, rx)
+    (Control { stop: Arc::new(AtomicBool::new(false)), ready:Arc::new(AtomicBool::new(false)), tx, generation, attention: None, pid: Arc::new(AtomicU32::new(0)), retention: None }, rx)
 }
 fn lock<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
     m.lock().map_err(|_| anyhow::anyhow!("Actor mutex poisoned"))
@@ -127,14 +129,39 @@ struct Pending { method: &'static str, deadline: Instant }
 struct Actor<'a> {
     db: &'a Mutex<Store>, control: &'a Control, sid: &'a str, thread: String,
     next: u64, pending: HashMap<u64, Pending>, retired_interrupts:HashSet<u64>, approvals: HashMap<String, Approval>, turn: Option<Turn>,
+    rows: usize, deltas_dropped: bool,
+}
+// Streaming deltas are the only unbounded per-session event source here; the
+// completed item carries the full text, so they are the part that may be dropped.
+fn is_delta(event: &Value) -> bool {
+    matches!(event["method"].as_str(), Some("item/agentMessage/delta" | "item/commandExecution/outputDelta"))
+}
+const DELTAS_DROPPED: &str = "Esta conversación llegó al límite de historial de una sesión. A partir de aquí, las respuestas y la salida de los comandos se guardan solo al terminar cada paso.";
+fn archived_rows(store: &Store, sid: &str) -> Result<usize> {
+    let n: i64 = store.0.query_row("SELECT count(*) FROM events WHERE session_id=? AND kind='provider'",[sid],|r|r.get(0))?;
+    Ok(usize::try_from(n).unwrap_or(0))
 }
 impl Actor<'_> {
-    fn event(&self, mut event: Value) -> Result<()> {
+    fn event(&mut self, mut event: Value) -> Result<()> {
+        if self.rows >= crate::terminal_stream::SESSION_ARCHIVE_ROWS && is_delta(&event) {
+            if self.deltas_dropped { return Ok(()); }
+            self.deltas_dropped = true;
+            event = json!({"method":"notice","params":{"text":DELTAS_DROPPED}});
+        }
         event["generation"] = json!(self.control.generation);
         if let Some(t) = &self.turn {
             event["turnId"] = t.identity["turnId"].clone(); event["attemptId"] = t.identity["attemptId"].clone();
         }
-        lock(self.db)?.provider_event(self.sid, &event)?; Ok(())
+        let (written, pressure) = {
+            let mut db = lock(self.db)?;
+            let written = db.provider_event(self.sid, &event);
+            let pressure = match &written { Ok(()) => db.history_pressure().unwrap_or(false),
+                Err(error) => crate::storage::Store::history_error_reason(error) == "quota" };
+            (written, pressure)
+        };
+        if pressure { if let Some(wake) = &self.control.retention { wake.pressure(); } }
+        written?;
+        self.rows += 1; Ok(())
     }
     fn advertise_ready(&mut self){
         if let Some(turn)=self.turn.as_mut(){
@@ -421,8 +448,9 @@ pub fn run(db: Arc<Mutex<Store>>, admission: Arc<Mutex<()>>, control: Control,
         { let mut store = lock(&db)?; ledger::bind_thread(&store.0,&session_id,control.generation,&thread)?;
             store.activate(&session_id,p.pid())?; }
         control.ready.store(true,Ordering::Release);
+        let rows=archived_rows(&*lock(&db)?,&session_id)?;
         let pumped=Actor { db:&db, control:&control, sid:&session_id, thread, next:4, pending:HashMap::new(),retired_interrupts:HashSet::new(),
-            approvals:HashMap::new(), turn:None }.pump(p,&rx);
+            approvals:HashMap::new(), turn:None, rows, deltas_dropped:false }.pump(p,&rx);
         control.ready.store(false,Ordering::Release);pumped
     })();
     control.ready.store(false,Ordering::Release);
@@ -547,7 +575,7 @@ mod tests {
         Actor { db,control,sid:"s",thread:"thread".into(),next:5,approvals:HashMap::new(),
             retired_interrupts:HashSet::new(),pending:HashMap::from([(5,Pending{method:"turn/start",deadline:Instant::now()+Duration::from_secs(10)})]),
             turn:Some(Turn{identity:id,command:"c".into(),native:None,terminal:false,acked:false,
-                cancelled:false,interrupt_sent:false,native_started:false,ready_notified:false}) }
+                cancelled:false,interrupt_sent:false,native_started:false,ready_notified:false}), rows:0, deltas_dropped:false }
     }
     #[test] fn completion_before_ack_is_terminal_and_ack_cannot_reopen() {
         let (db,c,id)=fixture(); let mut a=actor(&db,&c,id);
@@ -603,6 +631,26 @@ mod tests {
         assert!(a.turn.as_ref().unwrap().cancelled && !a.turn.as_ref().unwrap().interrupt_sent);
         c.stop.store(true,Ordering::Release);
         assert!(spawn(&Mutex::new(()),&c,std::path::Path::new("/"),None,None).is_err());
+    }
+    #[test] fn row_limit_drops_only_streaming_deltas_with_one_notice() {
+        let (db,c,id)=fixture(); let mut a=actor(&db,&c,id); a.bind("native").unwrap();
+        let limit=crate::terminal_stream::SESSION_ARCHIVE_ROWS;
+        a.rows=limit-1;
+        let delta=json!({"threadId":"thread","turnId":"native","itemId":"i","delta":"x"});
+        let output=json!({"threadId":"thread","turnId":"native","itemId":"cmd","delta":"line\n"});
+        a.notification("item/agentMessage/delta",&delta).unwrap();
+        for _ in 0..50 {
+            a.notification("item/agentMessage/delta",&delta).unwrap();
+            a.notification("item/commandExecution/outputDelta",&output).unwrap();
+        }
+        a.notification("item/completed",&json!({"threadId":"thread","turnId":"native","item":{"id":"i","type":"agentMessage","text":"full answer"}})).unwrap();
+        a.notification("turn/completed",&json!({"threadId":"thread","turn":{"id":"native","status":"completed"}})).unwrap();
+        let methods:Vec<String>=lock(&db).unwrap().0.prepare("SELECT data FROM events WHERE session_id='s' AND kind='provider' ORDER BY seq").unwrap()
+            .query_map([],|r|r.get::<_,String>(0)).unwrap().map(|d|serde_json::from_str::<Value>(&d.unwrap()).unwrap()["method"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(methods,["item/agentMessage/delta","notice","item/completed","turn/completed"]);
+        assert_eq!(archived_rows(&lock(&db).unwrap(),"s").unwrap(),4);
+        assert_eq!(a.rows,limit+3);
+        assert_eq!(ledger::get_turn(&lock(&db).unwrap().0,"t").unwrap()["outcome"],"success");
     }
     #[test] fn native_failed_is_failed_and_system_error_is_never_green() {
         let (db,c,id)=fixture(); let mut a=actor(&db,&c,id);

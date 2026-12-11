@@ -95,6 +95,8 @@ fn bridge_fields(op: &str) -> Option<&'static [&'static str]> {
         "set_settings" => &["maxConcurrentSessions","pulsoAutoAccess"],
         // «Avisos de Claude Code y Codex» (runner providerSignals).
         "set_provider_signals" => &["enabled"],
+        // «Borrar automáticamente la salida guardada…» (runner historyAutoPurgeVersion 1).
+        "set_history_auto_purge" => &["enabled"],
         "rename_session" => &["id","title"],
         "native_binding" => &["id"],
         "resume_native" => &["id","sourceId","rows","cols"],
@@ -109,6 +111,8 @@ fn bridge_fields(op: &str) -> Option<&'static [&'static str]> {
         "input" => &["id","data"], "resize" => &["id","rows","cols"],
         "stop" => &["id","generation"], "interrupt" => &["id"], "events" => &["after","limit"],
         "terminal_live" => &["id","after","limit"],
+        "session_events" => &["id","after","limit"],
+        "history_usage" => &[],
         "mark_seen" => &["items"],
         _ => return None,
     })
@@ -129,6 +133,9 @@ fn validate(op: &str, args: &Value) -> Result<()> {
     }
     if op == "set_provider_signals" && !obj.get("enabled").is_some_and(Value::is_boolean) {
         return Err("Los avisos de Claude Code y Codex deben ser verdadero o falso".into());
+    }
+    if op == "set_history_auto_purge" && !obj.get("enabled").is_some_and(Value::is_boolean) {
+        return Err("El borrado automático de la salida guardada debe ser verdadero o falso".into());
     }
     if op == "rename_session" {
         let title = args["title"].as_str().ok_or("Falta título de sesión")?;
@@ -157,6 +164,7 @@ fn validate(op: &str, args: &Value) -> Result<()> {
     if op=="codex_permission" && !matches!(args["decision"].as_str(),Some("accept"|"deny")){return Err("Decisión inválida".into());}
     if op == "input" && args["data"].as_str().is_none_or(|s| s.len() > 16 * 1024) { return Err("Entrada inválida o mayor de 16 KiB".into()); }
     if op == "events" && (args["after"].as_u64().is_none() || args["limit"].as_u64().is_none_or(|n| !(1..=1000).contains(&n))) { return Err("Cursor o límite inválido".into()); }
+    if op == "session_events" && (args["after"].as_u64().is_none_or(|n| n > i64::MAX as u64) || args["limit"].as_u64().is_none_or(|n| !(1..=256).contains(&n))) { return Err("Cursor o límite de historial inválido".into()); }
     if op == "terminal_live" && (args["after"].as_u64().is_none() || args["limit"].as_u64().is_none_or(|n| !(1..=64).contains(&n))) { return Err("Cursor o límite de terminal inválido".into()); }
     if op == "mark_seen" {
         // Seen state only: 1..64 items of exactly {id, epoch:u64>0, through:u64}.
@@ -404,22 +412,32 @@ async fn probe_tools() -> Result<Value> {
                 std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(name)).find(|p| p.is_absolute() && p.is_file()))
             };
             let Some(path) = path else { results.push(json!({"tool":name,"available":false})); continue; };
-            let mut command = Command::new(&path);
-            command.arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped());
-            let mut child = command.spawn().map_err(error)?;
-            let stdout = child.stdout.take().ok_or("stdout no disponible")?;
-            let output = std::thread::spawn(move || { let mut out = Vec::new(); let _ = stdout.take(4096).read_to_end(&mut out); out });
-            let deadline = Instant::now() + Duration::from_secs(3);
-            let success = loop {
-                if let Some(status) = child.try_wait().map_err(error)? { break status.success(); }
-                if Instant::now() >= deadline { let _ = child.kill(); let _ = child.wait(); break false; }
-                std::thread::sleep(Duration::from_millis(30));
-            };
-            let bytes = output.join().unwrap_or_default();
-            results.push(json!({"tool":name,"path":path,"available":success,"version":String::from_utf8_lossy(&bytes).trim()}));
+            // Right after a CLI updates itself, macOS may take several seconds to admit the new
+            // binary's first run. A slow answer is not a missing CLI: retry once with more time,
+            // and if it still does not answer, report it as unverified so the session can open.
+            let (mut outcome, mut bytes) = run_version(&path, Duration::from_secs(3))?;
+            if outcome.is_none() { (outcome, bytes) = run_version(&path, Duration::from_secs(15))?; }
+            let mut entry = json!({"tool":name,"path":path,"available":outcome == Some(true),"version":String::from_utf8_lossy(&bytes).trim()});
+            if outcome.is_none() { entry["timedOut"] = json!(true); }
+            results.push(entry);
         }
         Ok(json!(results))
     }).await.map_err(error)?
+}
+/// Runs `<cli> --version`: Some(success) when it exits, None when it does not answer in time.
+fn run_version(path: &Path, limit: Duration) -> Result<(Option<bool>, Vec<u8>)> {
+    let mut command = Command::new(path);
+    command.arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped());
+    let mut child = command.spawn().map_err(error)?;
+    let stdout = child.stdout.take().ok_or("stdout no disponible")?;
+    let output = std::thread::spawn(move || { let mut out = Vec::new(); let _ = stdout.take(4096).read_to_end(&mut out); out });
+    let deadline = Instant::now() + limit;
+    let outcome = loop {
+        if let Some(status) = child.try_wait().map_err(error)? { break Some(status.success()); }
+        if Instant::now() >= deadline { let _ = child.kill(); let _ = child.wait(); break None; }
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    Ok((outcome, output.join().unwrap_or_default()))
 }
 fn validate_stream_metrics(payload:&Value)->Result<()> {
     let Some(metrics)=payload.get("streamMetrics") else{return Ok(());};
@@ -575,6 +593,24 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
+    fn version_probe_separates_slow_from_failed_and_answered() {
+        let dir = std::env::temp_dir().join(format!("aw-probe-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let script = |name: &str, body: &str| {
+            let path = dir.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            path
+        };
+        let (ok, out) = run_version(&script("ok", "echo '9.9.9 (Tool)'"), Duration::from_secs(3)).unwrap();
+        assert_eq!((ok, String::from_utf8_lossy(&out).trim()), (Some(true), "9.9.9 (Tool)"));
+        assert_eq!(run_version(&script("fail", "exit 3"), Duration::from_secs(3)).unwrap().0, Some(false));
+        let started = Instant::now();
+        assert_eq!(run_version(&script("slow", "exec sleep 5"), Duration::from_millis(200)).unwrap().0, None, "a slow CLI is not a failed one");
+        assert!(started.elapsed() < Duration::from_secs(3), "the deadline kills the slow CLI");
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
     fn mark_seen_bridge_accepts_only_bounded_id_through_items() {
         assert!(validate("mark_seen", &json!({"items":[{"id":"session-1","epoch":7,"through":0},{"id":"b","epoch":u64::MAX,"through":u64::MAX}]})).is_ok());
         let full: Vec<_> = (0..64).map(|n| json!({"id":format!("s{n}"),"epoch":n+1,"through":n})).collect();
@@ -611,6 +647,13 @@ mod tests {
         for enabled in [true, false] { assert!(validate("set_provider_signals", &json!({"enabled":enabled})).is_ok()); }
         for bad in [json!({}), json!({"enabled":1}), json!({"enabled":"true"}), json!({"enabled":null}), json!({"enabled":true,"path":"/tmp"})] {
             assert!(validate("set_provider_signals", &bad).is_err(), "{bad}");
+        }
+    }
+    #[test]
+    fn history_auto_purge_takes_exactly_one_boolean() {
+        for enabled in [true, false] { assert!(validate("set_history_auto_purge", &json!({"enabled":enabled})).is_ok()); }
+        for bad in [json!({}), json!({"enabled":0}), json!({"enabled":"false"}), json!({"enabled":null}), json!({"enabled":true,"id":"s"})] {
+            assert!(validate("set_history_auto_purge", &bad).is_err(), "{bad}");
         }
     }
     #[test]
@@ -667,6 +710,11 @@ mod tests {
         assert!(validate("terminal_live",&json!({"id":"native","after":0,"limit":64})).is_ok());
         for args in [json!({"id":"native","after":-1,"limit":64}),json!({"id":"native","after":0,"limit":65}),json!({"id":"native","after":0,"limit":0}),json!({"id":"native","after":0,"limit":64,"path":"/tmp"})] {
             assert!(validate("terminal_live",&args).is_err());
+        }
+        assert!(validate("session_events",&json!({"id":"native","after":0,"limit":256})).is_ok());
+        for args in [json!({"id":"native","after":-1,"limit":64}),json!({"id":"native","after":0,"limit":257}),json!({"id":"native","after":0,"limit":0}),json!({"id":"native","limit":64}),
+            json!({"id":"native","after":0}),json!({"after":0,"limit":64}),json!({"id":"../x","after":0,"limit":64}),json!({"id":"native","after":0,"limit":64,"kind":"output"})] {
+            assert!(validate("session_events",&args).is_err(),"{args}");
         }
     }
 
@@ -755,7 +803,7 @@ mod rpc_contract_tests {
     #[test]
     fn bridge_never_accepts_a_key_the_runner_rejects() {
         let ops = ["status","telemetry","refresh_quotas","get_settings","set_settings","rename_session","native_binding","resume_native","purge_history","compact_history",
-            "start_codex","codex_state","codex_request","codex_resume","codex_turn","codex_command","codex_interrupt","codex_permission","start","input","resize","stop","interrupt","events","terminal_live","mark_seen"];
+            "start_codex","codex_state","codex_request","codex_resume","codex_turn","codex_command","codex_interrupt","codex_permission","start","input","resize","stop","interrupt","events","session_events","history_usage","terminal_live","mark_seen"];
         for op in ops {
             let runner = rpc_contract::allowed_args(op).unwrap_or_else(|| panic!("runner does not know {op}"));
             for key in bridge_fields(op).unwrap() { assert!(runner.contains(key), "bridge lets {op}.{key} through, the runner rejects it"); }

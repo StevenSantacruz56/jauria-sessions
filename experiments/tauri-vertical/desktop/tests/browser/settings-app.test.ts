@@ -11,6 +11,7 @@ import test from 'node:test';
 import { chromium, webkit, type Page } from 'playwright';
 import { createServer } from 'vite';
 import { installWorkbench, rect, resizeCount, workbenchReady, type WorkbenchOptions } from './workbench-fixture.ts';
+import { appVersion } from '../../src/app-version.ts';
 
 const server = await createServer({ configFile: false, logLevel: 'error', server: { host: '127.0.0.1', port: 0, hmr: false } });
 await server.listen();
@@ -131,7 +132,7 @@ try {
         await page.getByRole('button', { name: 'Reiniciar runner…' }).click(); await page.waitForTimeout(200);
         assert.deepEqual((await native(page)).filter((c: any) => typeof c === 'string' || c[0] === 'export_diagnostic'), ['connect_runner', 'preview_diagnostic', ['export_diagnostic', 'preview-1'], 'restart_runner']);
         assert.match(await about.innerText(), /Termina todas las sesiones/);
-        const same = await open({ runnerVersion: '1.4.0' });
+        const same = await open({ runnerVersion: appVersion });
         await settings(same);
         assert.doesNotMatch(await same.locator('.settings-about').innerText(), /no coinciden/);
       });

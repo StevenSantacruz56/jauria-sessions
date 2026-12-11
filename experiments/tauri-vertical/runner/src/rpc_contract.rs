@@ -15,6 +15,8 @@ pub fn allowed_args(op: &str) -> Option<&'static [&'static str]> {
         "get_settings" => &[],
         "set_settings" => &["maxConcurrentSessions", "pulsoAutoAccess"],
         "set_provider_signals" => &["enabled"],
+        // «Borrar automáticamente la salida guardada…» (historyAutoPurgeVersion 1).
+        "set_history_auto_purge" => &["enabled"],
         "rename_session" => &["id", "title"],
         "native_binding" => &["id"],
         "resume_native" => &["id", "sourceId", "rows", "cols"],
@@ -34,6 +36,8 @@ pub fn allowed_args(op: &str) -> Option<&'static [&'static str]> {
         "purge_history" | "compact_history" => &["id", "confirmed"],
         "release" => &["id", "confirmed", "generation"],
         "events" => &["after", "limit"],
+        "session_events" => &["id", "after", "limit"],
+        "history_usage" => &[],
         "terminal_live" => &["id", "after", "limit"],
         "mark_seen" => &["items"],
         _ => return None,
@@ -59,6 +63,11 @@ pub fn provider_signals_args(args: &Value) -> Result<bool, &'static str> {
     args.get("enabled").and_then(Value::as_bool).ok_or("enabled must be a boolean")
 }
 
+/// `set_history_auto_purge` value: the same single strict boolean `enabled`.
+pub fn history_auto_purge_args(args: &Value) -> Result<bool, &'static str> {
+    provider_signals_args(args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,6 +77,12 @@ mod tests {
         assert_eq!(provider_signals_args(&json!({"enabled":false})), Ok(false));
         for bad in [json!({}), json!({"enabled":1}), json!({"enabled":"true"}), json!({"enabled":null})] { assert!(provider_signals_args(&bad).is_err(), "{bad}"); }
         assert_eq!(allowed_args("set_provider_signals"), Some(&["enabled"][..]));
+    }
+    #[test]
+    fn history_auto_purge_args_are_one_strict_boolean() {
+        assert_eq!(history_auto_purge_args(&json!({"enabled":true})), Ok(true));
+        for bad in [json!({}), json!({"enabled":0}), json!({"enabled":"false"}), json!({"enabled":null})] { assert!(history_auto_purge_args(&bad).is_err(), "{bad}"); }
+        assert_eq!(allowed_args("set_history_auto_purge"), Some(&["enabled"][..]));
     }
     #[test]
     fn settings_args_are_optional_and_strict() {

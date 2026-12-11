@@ -84,6 +84,18 @@ try {
         assert.deepEqual(await page.evaluate(() => Object.keys(localStorage).filter(k => k.startsWith('jauria-new-session:recent-folders:'))), ['jauria-new-session:recent-folders:/synthetic-profile']);
       });
 
+      await t.test('a real-length Pulso project id is linked: the request id fits Pulso (1.4.1)', async () => {
+        const project = 'proyecto-0b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d';
+        const page = await open({ projectIds: [project, 'p1', 'p2'] }); await openDialog(page);
+        await page.locator('#session-project').selectOption(project); await page.locator('input[name=provider][value=terminal]').check();
+        await page.locator('#start-session').click(); await page.locator('#new-session-dialog[open]').waitFor({ state: 'detached' });
+        const started = (await lastSession(page)).id;
+        const links = await page.evaluate(() => (window as any).workbench.links);
+        assert.equal(links.length, 1);
+        assert.equal(links[0].projectId, project); assert.equal(links[0].sessionId, started);
+        assert.match(links[0].requestId, /^nl1-[0-9a-f]{64}$/, 'the historical id would have been longer than 80');
+      });
+
       await t.test('a Pulso project is linked without changing its main session; a failed link retries only the link', async () => {
         const page = await open(); await openDialog(page);
         await page.locator('#session-project').selectOption('p0'); await page.locator('input[name=provider][value=terminal]').check();

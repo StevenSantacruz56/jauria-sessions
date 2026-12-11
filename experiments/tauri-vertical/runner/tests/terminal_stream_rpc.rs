@@ -195,7 +195,7 @@ impl Live {
         }
     }
     /// Awaits the archive writer persisting everything seen so far (it batches
-    /// 64KiB/250ms, so a flush is never assumed to be immediate).
+    /// 64KiB/1s, so a flush is never assumed to be immediate).
     fn await_durable(&mut self, app: &Instance) {
         let target = self.poll(app)["lastFrame"].as_i64().unwrap();
         self.wait_page(app, "durable archive", |p| {
@@ -346,7 +346,7 @@ fn temporary_sqlite_write_lock_preserves_recording_and_fast_owned_controls() {
     let lock=app.db();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     // A geometry barrier makes the archive writer encounter the held lock now,
-    // rather than after the ordinary 250 ms archival batching interval.
+    // rather than after the ordinary 1 s archival batching interval.
     app.rpc("resize",json!({"id":"busy-a","rows":35,"cols":111}));
     thread::sleep(Duration::from_millis(120));
     let begin=Instant::now();
@@ -361,4 +361,138 @@ fn temporary_sqlite_write_lock_preserves_recording_and_fast_owned_controls() {
     assert!(a.last["history"]["reason"].is_null(),"transient lock poisoned history");
     b.wait_page(&app,"durable clean end after lock",|p|p["history"]["state"]=="complete");
     assert_eq!(app.rpc("stop",json!({"id":"busy-a"}))["status"],"stopped");
+}
+
+/// 1.4.1: the per-session quota (32 MiB / 40,000 rows) rolls like a terminal
+/// scrollback. Real fixture floods push one session past 32 MiB: its oldest
+/// rows go (to ~24 MiB), new output keeps reaching the archive, history stays
+/// `recording` with `session_rolling`, `session_events` starts with the rolling
+/// markers and then the retained frames, and the final checkpoint says
+/// `incomplete` (never `complete` from frame 1) with the same reason.
+#[test]
+fn per_session_quota_rolls_and_keeps_archiving_new_output() {
+    let mut app = Instance::new();
+    let mut live = ready(&app, "roll");
+    live.await_durable(&app);
+    let quota = 32 * 1024 * 1024i64;
+    let saved = |app: &Instance| -> i64 { app.db().query_row("SELECT COALESCE(SUM(length(CAST(data AS BLOB))),0) FROM events WHERE session_id='roll' AND kind='provider'", [], |r| r.get(0)).unwrap() };
+    let mut rolled = false;
+    for _ in 0..9 {
+        let mark = live.output.len();
+        app.input("roll", "flood\n");
+        live.wait_text(&app, mark, "FLOOD_END roll");
+        live.await_durable(&app);
+        assert!(saved(&app) <= quota, "above the per-session quota: {}", saved(&app));
+        if live.last["history"]["reason"] == "session_rolling" { rolled = true; break; }
+    }
+    assert!(rolled, "never rolled: {}", live.last["history"]);
+    let history = live.last["history"].clone();
+    assert_eq!(history["state"], "recording", "{history}");
+    assert!(history["fromFrame"].is_null(), "{history}");
+    let retained = history["retainedFromFrame"].as_i64().unwrap();
+    assert!(retained > 1);
+    // The trim left ~24 MiB; the rest of that flood was archived after it.
+    assert!(saved(&app) <= quota, "{}", saved(&app));
+    // New output after the roll is archived too.
+    live.ping(&app);
+    live.await_durable(&app);
+    assert_eq!(live.last["history"]["reason"], "session_rolling");
+    // session_events: rolling markers first, then frames from retainedFromFrame on.
+    let (mut after, mut markers, mut frames) = (0i64, 0, Vec::new());
+    loop {
+        let page = app.rpc("session_events", json!({"id":"roll","after":after,"limit":256}));
+        for e in page["events"].as_array().unwrap() {
+            let data: Value = serde_json::from_str(e["data"].as_str().unwrap()).unwrap();
+            match e["kind"].as_str().unwrap() {
+                "purged" => { assert!(frames.is_empty(), "marker after retained output"); assert_eq!(data["reason"], "session_rolling_history_trim"); markers += 1; }
+                "provider" => frames.extend(data["params"]["frames"].as_array().unwrap().iter().map(|f| f["index"].as_i64().unwrap())),
+                _ => {}
+            }
+            after = e["seq"].as_i64().unwrap();
+        }
+        if page["hasMore"] == false { break; }
+    }
+    assert!(markers >= 1);
+    assert_eq!(frames.first().copied(), Some(retained));
+    assert!(frames.windows(2).all(|w| w[1] == w[0] + 1), "retained frames are contiguous");
+    let tail = String::from_utf8_lossy(&live.output[live.output.len().saturating_sub(64)..]).into_owned();
+    assert!(tail.contains("PONG roll"), "{tail}");
+    // Stop: the final checkpoint keeps the rolling reason and is not `complete`.
+    assert_eq!(app.rpc("stop", json!({"id":"roll"}))["status"], "stopped");
+    live.wait_page(&app, "final checkpoint", |p| p["session"]["status"] == "stopped" && p["history"]["durableFrame"] == p["history"]["lastFrame"]);
+    let end = Instant::now() + WAIT;
+    loop {
+        let row: String = app.db().query_row("SELECT data FROM events WHERE session_id='roll' AND kind='state' ORDER BY seq DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        let state: Value = serde_json::from_str(&row).unwrap();
+        let history = &state["detail"]["terminalStream"]["history"];
+        if state["status"] == "stopped" && history["state"] == "incomplete" {
+            assert_eq!(history["reason"], "session_rolling", "{history}");
+            assert_eq!(history["retainedFromFrame"], retained, "{history}");
+            break;
+        }
+        assert!(Instant::now() < end, "final checkpoint never saved: {history}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(app.session("roll")["terminalStream"]["history"]["reason"], "session_rolling");
+    assert!(app.alive());
+}
+
+/// Codex review 2: the runner dies after a rolling trim and before any
+/// checkpoint records it. On reopening, the recovered session's history comes
+/// from the archive: `session_rolling`, `retainedFromFrame` = first retained
+/// frame, `durableFrame` = last archived frame.
+#[test]
+fn crash_after_a_rolling_trim_recovers_the_trim_from_the_archive() { crash_after_rolling_trim(None) }
+
+/// Codex review r2: a loss saved after the trim (here `queue_overflow`) keeps
+/// its reason on recovery; only the retained start comes from the archive.
+#[test]
+fn crash_recovery_keeps_a_saved_loss_reason() { crash_after_rolling_trim(Some("queue_overflow")) }
+
+fn crash_after_rolling_trim(saved_loss: Option<&str>) {
+    let mut app = Instance::new();
+    let mut live = ready(&app, "crash");
+    live.await_durable(&app);
+    let mut rolled = false;
+    for _ in 0..9 {
+        let mark = live.output.len();
+        app.input("crash", "flood\n");
+        live.wait_text(&app, mark, "FLOOD_END crash");
+        live.await_durable(&app);
+        if live.last["history"]["reason"] == "session_rolling" { rolled = true; break; }
+    }
+    assert!(rolled, "never rolled: {}", live.last["history"]);
+    // No lifecycle event since the trim: the saved checkpoint does not know it.
+    let saved: String = app.db().query_row("SELECT data FROM events WHERE session_id='crash' AND kind='state' ORDER BY seq DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+    assert!(serde_json::from_str::<Value>(&saved).unwrap()["detail"]["terminalStream"]["history"]["retainedFromFrame"].is_null(), "precondition: {saved}");
+    if let Some(reason) = saved_loss {
+        // As if a later loss had been checkpointed before the crash.
+        let mut state: Value = serde_json::from_str(&saved).unwrap();
+        let history = &mut state["detail"]["terminalStream"]["history"];
+        history["state"] = json!("limited"); history["reason"] = json!(reason); history["fromFrame"] = json!(1_000_000);
+        app.db().execute("INSERT INTO events(session_id,kind,data) VALUES('crash','state',?)", [state.to_string()]).unwrap();
+    }
+    let child = app.child.as_mut().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    app.launch();
+    let (mut after, mut frames) = (0i64, Vec::new());
+    loop {
+        let page = app.rpc("session_events", json!({"id":"crash","after":after,"limit":256}));
+        for e in page["events"].as_array().unwrap() {
+            if e["kind"] == "provider" {
+                let data: Value = serde_json::from_str(e["data"].as_str().unwrap()).unwrap();
+                frames.extend(data["params"]["frames"].as_array().unwrap().iter().map(|f| f["index"].as_i64().unwrap()));
+            }
+            after = e["seq"].as_i64().unwrap();
+        }
+        if page["hasMore"] == false { break; }
+    }
+    let session = app.session("crash");
+    let history = &session["detail"]["terminalStream"]["history"];
+    assert_eq!(history["state"], "unknown_tail", "{session}");
+    assert_eq!(history["reason"], saved_loss.unwrap_or("session_rolling"), "{history}");
+    assert_eq!(history["retainedFromFrame"], frames[0], "{history}");
+    assert_eq!(history["durableFrame"], *frames.last().unwrap(), "{history}");
+    assert!(history["lastFrame"].as_i64().unwrap() >= *frames.last().unwrap());
 }

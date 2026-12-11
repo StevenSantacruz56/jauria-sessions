@@ -8,6 +8,8 @@ export type AppSettings = {
   pulsoAutoAccess?: boolean;
   /** «Avisos de Claude Code y Codex» (runner with provider hooks); absent on older runners. */
   providerSignals?: boolean;
+  /** «Borrar automáticamente la salida guardada…» (runner 1.4.1, historyAutoPurgeVersion 1); absent on older runners. */
+  historyAutoPurge?: boolean;
   warning?: string | null;
 };
 export type Grouping = 'project' | 'state';
@@ -30,6 +32,8 @@ type Options = {
   resetSidebar?: () => void;
   /** Sends set_provider_signals; the answer is the runner's settings. */
   saveProviderSignals?: (enabled: boolean) => Promise<AppSettings>;
+  /** Sends set_history_auto_purge; the answer is the runner's settings. */
+  saveHistoryAutoPurge?: (enabled: boolean) => Promise<AppSettings>;
   /** Opens the Notifications pane of System Settings (fixed, bridge command). */
   openNotificationSettings?: () => Promise<void>;
   version: string;
@@ -155,6 +159,18 @@ export function mountSettings(options: Options): {
     help('Cerrar la ventana no detiene las sesiones: siguen en marcha y las encuentras al volver. Para detener una, usa Terminar sesión en el menú «…» de su panel.', 'settings-dialog-help settings-close-hint'));
   const compatibility = help('Este runner no permite cambiar el máximo (se mantiene en 2). Para cambiarlo, reinícialo desde Acerca de y diagnóstico cuando no tengas trabajo en curso.', 'settings-dialog-help settings-unavailable');
   compatibility.hidden = true; sessions.append(compatibility);
+  // Automatic retention of the local history: a runner setting, applied at once.
+  const purgeRow = node('label', '', 'settings-pulso-switch settings-history-auto-purge');
+  const purgeToggle = node('input'); purgeToggle.type = 'checkbox'; purgeToggle.id = `${prefix}-history-auto-purge`;
+  purgeRow.append(node('span', 'Borrar automáticamente la salida guardada de sesiones terminadas'), purgeToggle);
+  const purgeHelp = help('Cuando el historial local llega al 80 %, Jauría borra la salida guardada de las sesiones terminadas más antiguas hasta dejarlo por debajo del 60 %. Conserva su estado, su carpeta y sus archivos, y nunca toca sesiones abiertas ni sin confirmar. Desactivado, solo se borra lo que elijas en «Liberar espacio…».', 'settings-dialog-help');
+  purgeHelp.id = `${purgeToggle.id}-help`;
+  const purgeCompatibility = help('No disponible con este runner.', 'settings-dialog-help settings-unavailable');
+  purgeCompatibility.id = `${purgeToggle.id}-unavailable`; purgeCompatibility.hidden = true;
+  purgeToggle.setAttribute('aria-describedby', `${purgeHelp.id} ${purgeCompatibility.id}`);
+  if (options.saveHistoryAutoPurge) sessions.append(purgeRow, purgeHelp, purgeCompatibility);
+  let purgeSaving = false;
+  const hasAutoPurge = (settings: AppSettings | null | undefined) => typeof settings?.historyAutoPurge === 'boolean';
 
   // Pulso y agentes
   const pulso = section('Pulso y agentes', 'pulso');
@@ -271,6 +287,7 @@ export function mountSettings(options: Options): {
     pulsoState.textContent = hasPulso(current) ? (current!.pulsoAutoAccess ? 'Activado: las sesiones nuevas reciben acceso.' : 'Desactivado: ninguna sesión lo recibe de forma automática.') : '';
     warning.textContent = current?.warning ?? ''; warning.hidden = !current?.warning;
     if (!providerSaving) providerToggle.checked = current?.providerSignals === true;
+    if (!purgeSaving) purgeToggle.checked = current?.historyAutoPurge === true;
   }
   function sync(): void {
     const editable = options.canEdit();
@@ -283,6 +300,9 @@ export function mountSettings(options: Options): {
     pulsoCompatibility.hidden = !loaded || (editable && hasPulso(current));
     providerToggle.disabled = loading || !loaded || !editable || providerSaving || typeof current?.providerSignals !== 'boolean';
     providerCompatibility.hidden = !loaded || !editable || typeof current?.providerSignals === 'boolean';
+    purgeToggle.disabled = loading || !loaded || !editable || purgeSaving || !hasAutoPurge(current);
+    // A runner without the capability (1.4.0 or 1.3.x): the switch stays, disabled, and says why.
+    purgeCompatibility.hidden = !loaded || hasAutoPurge(current);
     closeButton.disabled = inFlight || !!permissions?.isBusy;
     closeButton.textContent = saving ? 'Guardando…' : 'Cerrar';
     retry.disabled = loading; retry.hidden = !readFailed;
@@ -393,6 +413,20 @@ export function mountSettings(options: Options): {
       showError(`No se pudo guardar. Siguen ${current?.providerSignals ? 'activados' : 'desactivados'} los avisos de Claude Code y Codex. Vuelve a elegir para reintentar.`);
       status.textContent = '';
     }).finally(() => { if (!disposed) { providerSaving = false; sync(); } });
+  });
+  purgeToggle.addEventListener('change', () => {
+    if (!options.saveHistoryAutoPurge || !hasAutoPurge(current) || purgeSaving) { paintRunner(); return; }
+    const enabled = purgeToggle.checked;
+    purgeSaving = true; showError(''); status.textContent = 'Guardando…'; sync();
+    options.saveHistoryAutoPurge(enabled).then(saved => {
+      if (disposed) return;
+      accept(checked(saved)); options.onSaved(saved);
+      status.textContent = saved.historyAutoPurge ? 'Borrado automático de la salida guardada activado.' : 'Borrado automático de la salida guardada desactivado.';
+    }).catch(() => {
+      if (disposed) return;
+      showError(`No se pudo guardar. El borrado automático sigue ${current?.historyAutoPurge ? 'activado' : 'desactivado'}. Vuelve a elegir para reintentar.`);
+      status.textContent = '';
+    }).finally(() => { if (!disposed) { purgeSaving = false; sync(); } });
   });
   form.addEventListener('submit', event => event.preventDefault());
   retry.addEventListener('click', () => { void read(); });

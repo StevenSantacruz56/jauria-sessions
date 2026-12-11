@@ -2,7 +2,10 @@
 export type TerminalHistory = {
   state: 'recording' | 'limited' | 'error' | 'complete' | 'incomplete' | 'unknown_tail';
   reason?: string;
+  /** Output is missing from this frame on (a loss). */
   fromFrame?: number;
+  /** 1.4.1 rolling trim (`reason: session_rolling`): the first frame the archive still holds. */
+  retainedFromFrame?: number;
   durableFrame: number;
   lastFrame: number;
 };
@@ -61,10 +64,17 @@ export class TerminalStreamCursor {
   readonly generation: string;
   lastFrame = 0;
   desynchronized = false;
+  /** Holes met so far; a closed gap notice reappears only for a later one. */
+  gaps = 0;
+  /** A rolling-trim marker came first: a jump to exactly this frame (`retainedFromFrame`) is that trim, already said, not a hole. */
+  private trimmed?: number;
   constructor(generation: string) {
     if (!generation) throw new Error('Missing terminal generation');
     this.generation = generation;
   }
+  /** The archive dropped this session's oldest frames (rolling trim); its retained frames start at `retainedFromFrame`.
+   * Without that frame (an older checkpoint), or when the first frame is another one, the jump stays a hole. */
+  expectTrim(retainedFromFrame?: number) { this.trimmed = integer(retainedFromFrame, 1) ? retainedFromFrame : undefined; }
   async consume(generation: string, frames: TerminalFrame[], consumer: {
     frame: (frame: TerminalFrame) => Promise<void>;
     // Must reset ANSI/parser state (terminal.reset), never inject provider input.
@@ -76,19 +86,39 @@ export class TerminalStreamCursor {
     const missingThrough = gap && gap.firstFrame <= this.lastFrame + 1 ? gap.lastFrame : 0;
     if (missingThrough > this.lastFrame) {
       await consumer.gap(terminalGapNotice);
-      this.desynchronized = true;
+      this.desynchronized = true; this.gaps++;
       this.lastFrame = missingThrough;
     }
     for (const frame of frames) {
       if (frame.index <= this.lastFrame) continue;
-      if (frame.index > this.lastFrame + 1) {
+      if (frame.index > this.lastFrame + 1 && frame.index !== this.trimmed) {
         await consumer.gap(terminalGapNotice);
-        this.desynchronized = true;
+        this.desynchronized = true; this.gaps++;
       }
+      this.trimmed = undefined;
       await consumer.frame(frame);
       this.lastFrame = frame.index;
     }
   }
+}
+
+/** Reason of the runner's rolling per-session trim (1.4.1), in `purged` markers and in the history. */
+export const rollingMarkerReason = 'session_rolling_history_trim';
+export const rollingMarkerText = '\r\n[Se descartó la salida más antigua de esta sesión para seguir guardando la nueva.]\r\n';
+export function isRollingMarker(data: string): boolean {
+  try { return (JSON.parse(data) as { reason?: unknown })?.reason === rollingMarkerReason; } catch { return false; }
+}
+/** The first frame a rolling marker says the archive kept (1.4.1 markers carry it; older ones do not). */
+export function rollingRetainedFrom(data: string): number | undefined {
+  try { const value = (JSON.parse(data) as { retainedFromFrame?: unknown })?.retainedFromFrame; return integer(value, 1) ? value : undefined; } catch { return undefined; }
+}
+/** The runner keeps archiving after dropping this session's oldest output: informational, never a warning. */
+export function isRollingHistory(history?: TerminalHistory): boolean {
+  return !!history && history.reason === 'session_rolling' && ['recording', 'incomplete', 'complete'].includes(history.state);
+}
+/** Histories that say nothing alarming in the header or the persistent notice. */
+export function isQuietHistory(history?: TerminalHistory): boolean {
+  return isLocalHistoryLimit(history) || isRollingHistory(history);
 }
 
 /** Retention is informational; transport loss and I/O remain separate warnings. */
@@ -101,6 +131,20 @@ export function historyLabel(history?: TerminalHistory): string {
   return { recording: '', limited: 'Historial local parcial', error: 'Error al guardar historial', complete: 'Historial completo', incomplete: 'Historial incompleto', unknown_tail: 'Historial sin confirmar' }[history.state];
 }
 
+/**
+ * What the terminal prints where a `purged` marker sits. Its JSON data carries
+ * the reason: the runner's automatic retention (1.4.1) or an explicit purge
+ * (also any older or unreadable marker).
+ */
+export function purgedMarkerText(data: string): string {
+  let reason: unknown;
+  try { reason = (JSON.parse(data) as { reason?: unknown })?.reason; } catch { reason = undefined; }
+  if (reason === rollingMarkerReason) return rollingMarkerText;
+  return reason === 'automatic_history_purge'
+    ? '\r\n[Salida eliminada automáticamente para liberar espacio en el historial local; este tramo ya no está disponible.]\r\n'
+    : '\r\n[Historial eliminado explícitamente; este tramo ya no está disponible.]\r\n';
+}
+
 export function historyReasonLabel(reason?: string): string {
   switch (reason) {
     case 'quota':
@@ -108,6 +152,8 @@ export function historyReasonLabel(reason?: string): string {
     case 'io': return 'Almacenamiento no disponible';
     case 'queue_overflow': return 'El guardado no siguió el ritmo de la salida';
     case 'explicit_purge': return 'Historial eliminado';
+    case 'automatic_purge': return 'Salida eliminada automáticamente para liberar espacio';
+    case 'session_rolling': return 'Se descartó la salida más antigua para seguir guardando la nueva';
     case 'reader_error': return 'Salida incompleta';
     case 'shutdown': return 'Guardado final sin confirmar';
     case 'metadata_limit': return 'Información de cierre incompleta';
@@ -116,6 +162,8 @@ export function historyReasonLabel(reason?: string): string {
 }
 
 export type HistoryRetention = { outputEncodedBytes: number; maxOutputEncodedBytes: number; eventRows: number; outputRowLimit?: number };
+/** Header label of a view that missed part of its output (the gap notice can be closed; this stays). */
+export const terminalGapLabel = 'Historial incompleto';
 export function historyUsage(retention?: HistoryRetention): number {
   if (!retention) return 0;
   const ratio = (used: number, limit?: number) => Number.isFinite(used) && limit !== undefined && Number.isFinite(limit) && limit > 0 ? used / limit : 0;
