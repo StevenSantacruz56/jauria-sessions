@@ -307,23 +307,34 @@ test('real browser: native replay is quiet, live survives archive errors, gaps r
 
 /**
  * 1.4.3: «Reconstruir vista» repaints under the opaque cover. Records, in the page, the cover coming and going
- * in the first pane, whether it covered the whole terminal, whether the visible text had already changed when it came
- * (the repaint running past, visible; the cursor blink is not text) and how many row changes happened under it, and whether the viewport was at its last line when it left.
+ * in the first pane, whether it covered the whole terminal, whether the visible rows had changed between the click
+ * that started the rebuild and the cover (the repaint running past, visible; the cursor blink is not text) and how
+ * many row changes happened under it, and whether the viewport was at its last line when it left.
+ * The reference is taken at each click, in the capture phase (before the app's own handler): xterm paints in its own
+ * animation frame, so rows still catching up with text written earlier, or refitted when the pane menu opens, may
+ * change after this watch starts and before the rebuild; on a slow runner they did (CI run 49015015111). Those are
+ * not the rebuild's repaint and are no longer counted.
  */
 type CoverRecord={ev:'added';text:string;covers:boolean;opaque:boolean;unchanged:boolean}|{ev:'removed';atBottom:boolean;rowsWhileCovered:number};
 const watchCover=(page:any)=>page.evaluate(()=>{
   const w=window as any;const log:any[]=[];w.__coverLog=log;w.__coverObserver?.disconnect();
-  const pane=document.querySelector('.pane:nth-child(1)')!;let covered=false,rows=0;const initial=pane.querySelector('.xterm-rows')?.textContent??'';
-  const observer=new MutationObserver(list=>{for(const m of list){
-    for(const n of Array.from(m.addedNodes))if((n as HTMLElement).classList?.contains('history-cover')){const el=n as HTMLElement;covered=true;rows=0;const c=el.getBoundingClientRect(),t=el.parentElement!.getBoundingClientRect();log.push({ev:'added',text:el.querySelector('.history-cover-text')?.textContent??'',covers:c.width>=t.width-1&&c.height>=t.height-1,opaque:getComputedStyle(el).backgroundColor!=='rgba(0, 0, 0, 0)',unchanged:(pane.querySelector('.xterm-rows')?.textContent??'')===initial});}
+  if(w.__coverClick)document.removeEventListener('click',w.__coverClick,true);
+  const pane=document.querySelector('.pane:nth-child(1)')!;let covered=false,rows=0,rowsBeforeCover=0;
+  const rowsText=()=>pane.querySelector('.xterm-rows')?.textContent??'';let initial=rowsText();
+  const inRows=(target:Node)=>!!pane.querySelector('.xterm-rows')?.contains(target);
+  const handle=(list:MutationRecord[])=>{for(const m of list){
+    for(const n of Array.from(m.addedNodes))if((n as HTMLElement).classList?.contains('history-cover')){const el=n as HTMLElement;covered=true;rows=0;const c=el.getBoundingClientRect(),t=el.parentElement!.getBoundingClientRect();log.push({ev:'added',text:el.querySelector('.history-cover-text')?.textContent??'',covers:c.width>=t.width-1&&c.height>=t.height-1,opaque:getComputedStyle(el).backgroundColor!=='rgba(0, 0, 0, 0)',unchanged:rowsBeforeCover===0&&rowsText()===initial});}
     for(const n of Array.from(m.removedNodes))if((n as HTMLElement).classList?.contains('history-cover')){covered=false;const v=pane.querySelector('.xterm-viewport') as HTMLElement;log.push({ev:'removed',atBottom:v.scrollTop+v.clientHeight>=v.scrollHeight-1,rowsWhileCovered:rows});}
-    const target=m.target as Node;const inRows=!!pane.querySelector('.xterm-rows')?.contains(target);
-    if(inRows&&covered)rows++;
-  }});
+    if(inRows(m.target as Node)){if(covered)rows++;else rowsBeforeCover++;}
+  }};
+  const observer=new MutationObserver(handle);
+  // The reference is the screen as the click that starts the rebuild finds it: earlier row changes (already delivered or still queued) are xterm's own.
+  w.__coverClick=()=>{handle(observer.takeRecords());if(covered)return;initial=rowsText();rowsBeforeCover=0;};
+  document.addEventListener('click',w.__coverClick,true);
   observer.observe(pane,{childList:true,subtree:true,characterData:true});w.__coverObserver=observer;
 });
 const coverLog=(page:any):Promise<CoverRecord[]>=>page.evaluate(()=>(window as any).__coverLog);
-/** The rebuild happened under the cover: it came over the whole terminal before any repaint, the rows changed only under it, and it left at the last line. */
+/** The rebuild happened under the cover: it came over the whole terminal before any repaint after the click, the rows changed only under it, and it left at the last line. */
 async function expectCoveredRebuild(page:any,what:string){
   await page.waitForFunction(()=>((window as any).__coverLog as any[]).some(r=>r.ev==='removed'),undefined,{timeout:10000});
   assert.equal(await page.locator('.pane:nth-child(1) .history-cover').count(),0,`${what}: no cover left`);
@@ -333,7 +344,7 @@ async function expectCoveredRebuild(page:any,what:string){
   assert.match(added.text,/^Reconstruyendo vista…$/,what);
   assert.equal(added.covers,true,`${what}: over the whole terminal`);
   assert.equal(added.opaque,true,`${what}: opaque`);
-  assert.equal(added.unchanged,true,`${what}: nothing was repainted before the cover came`);
+  assert.equal(added.unchanged,true,`${what}: nothing was repainted between the click and the cover`);
   assert.ok(removed.rowsWhileCovered>0,`${what}: the repaint happened under the cover`);
   assert.equal(removed.atBottom,true,`${what}: the viewport is at the last line when the cover leaves`);
 }
