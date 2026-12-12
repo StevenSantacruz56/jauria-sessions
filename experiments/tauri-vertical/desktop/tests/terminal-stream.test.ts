@@ -205,10 +205,10 @@ test('real browser: native replay is quiet, live survives archive errors, gaps r
         {index:2,kind:'output',data:btoa('archive\x07\x1b[6n')},
         {index:3,kind:'output',data:btoa('catchup\x1b[6n')}];
       const events:any[]=[{seq:1,sessionId:'native',kind:'provider',data:JSON.stringify({method:'jauria/terminalFrames',params:{generation,frames:frames.slice(0,2)}})}];
-      const inputs:any[]=[],afters:number[]=[];let evidence:any;let fail=false;let first=1;let archivedOnly=false;let pendingArchive:any[]=[];
+      const inputs:any[]=[],afters:number[]=[],geometries:string[]=[],resizes:any[]=[];let evidence:any;let fail=false;let first=1;let archivedOnly=false;let pendingArchive:any[]=[];
       const status=()=>structuredClone({pid:123,generation,terminalStreamVersion:1,normalTerminalVersion:1,sessions:[session],lastSeq:events.length});
       Object.defineProperty(document,'hasFocus',{value:()=>false});
-      w.nativeFixture={inputs,afters,snapshot:()=>evidence,
+      w.nativeFixture={inputs,afters,geometries,resizes,snapshot:()=>evidence,
         backfill(pending:boolean){
           const base=history.lastFrame;
           pendingArchive=[{index:base+1,kind:'output',data:btoa(`saved-${base}-A\x1b[6n`)},{index:base+2,kind:'output',data:btoa(`saved-${base}-B`)}];
@@ -226,7 +226,7 @@ test('real browser: native replay is quiet, live survives archive errors, gaps r
       w.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'}},async invoke(cmd:string,args:any){
         if(cmd==='connect_runner')return{dataDir:'/synthetic',socket:'/synthetic',status:status(),smoke:true};
         if(cmd==='probe_tools')return[];
-        if(cmd==='record_ui_evidence'){evidence=args.payload;return;}
+        if(cmd==='record_ui_evidence'){evidence=args.payload;const s=evidence.sessions?.[0];const g=s?`${s.cols}x${s.rows}`:'';if(g&&geometries.at(-1)!==g)geometries.push(g);return;}
         if(cmd==='plugin:window|set_badge_count')return;
         if(cmd==='runner_request'){
           const op=args.op;
@@ -238,7 +238,7 @@ test('real browser: native replay is quiet, live survives archive errors, gaps r
             return{ok:true,result:structuredClone({generation,frames:frames.filter(f=>f.index>after),gap:after+1<first?{firstFrame:after+1,lastFrame:first-1}:null,firstFrame:first,lastFrame:history.lastFrame,durableFrame:history.durableFrame,hasMore:false,session,history})};
           }
           if(op==='input'){inputs.push(args.args);return{ok:true,result:{}};}
-          if(op==='resize')return{ok:true,result:{rows:args.args.rows,cols:args.args.cols}};
+          if(op==='resize'){resizes.push({cols:args.args.cols,rows:args.args.rows,status:session.status});return{ok:true,result:{rows:args.args.rows,cols:args.args.cols}};}
           if(op==='telemetry')return{ok:true,result:{}};
           throw new Error(`Unexpected RPC ${op}`);
         }
@@ -275,6 +275,9 @@ test('real browser: native replay is quiet, live survives archive errors, gaps r
     await page.evaluate(()=>(window as any).nativeFixture.gap());
     await page.waitForFunction(()=>(window as any).nativeFixture.afters.includes(14));
     await page.waitForFunction(()=>document.querySelector('.session-state')?.textContent?.includes('Historial incompleto'));
+    // The runner's resize frame after the gap reaches xterm. While the session runs, the pane owns its size: any later
+    // fit (a layout change, a pending resize timer) takes it back to the pane, so the end of the test cannot expect 62×16.
+    await page.waitForFunction(()=>(window as any).nativeFixture.geometries.includes('62x16'));
     assert.equal(await page.locator('#connection-state').textContent(),'Conectado');
     assert.match(await page.locator('#notice-text').textContent()??'',/Vista desincronizada/);
     await page.locator('#dismiss-notice').click();
@@ -288,10 +291,20 @@ test('real browser: native replay is quiet, live survives archive errors, gaps r
     await page.waitForFunction(()=>(window as any).nativeFixture.snapshot()?.sessions[0]?.status==='exited');
     await page.waitForTimeout(1300);
     assert.equal(await page.evaluate(()=>(window as any).nativeFixture.afters.includes(15)),false,'a closed session drained through lastFrame is not read again');
+    // Closed: its geometry is frozen. A layout change no longer fits it to the pane nor sends a resize to the runner.
+    const closed=await page.evaluate(()=>{const s=(window as any).nativeFixture.snapshot().sessions[0];return `${s.cols}x${s.rows}`;});
+    const resizesBefore=await page.evaluate(()=>(window as any).nativeFixture.resizes.length);
+    for(const width of [1180,1220]){await page.setViewportSize({width,height:800});await page.waitForTimeout(400);}
+    assert.equal(await page.evaluate(()=>{const s=(window as any).nativeFixture.snapshot().sessions[0];return `${s.cols}x${s.rows}`;}),closed,'a closed session is not refitted');
+    assert.equal(await page.evaluate(()=>(window as any).nativeFixture.resizes.length),resizesBefore,'no resize reaches a closed session');
+    const geometriesBefore=await page.evaluate(()=>(window as any).nativeFixture.geometries.length);
     await page.evaluate(()=>{(window as any).nativeFixture.checkpoint();(window as any).nativeFixture.archiveDuplicate();});
     await page.waitForFunction(()=>(window as any).nativeFixture.snapshot()?.renderedSeq===5);
     const result=await page.evaluate(()=>(window as any).nativeFixture.snapshot().sessions[0]);
-    assert.equal(result.status,'exited');assert.equal(result.cols,62);assert.equal(result.rows,16);
+    // Checkpoints cannot roll back: neither the status nor the geometry (the checkpoint says 4×3).
+    assert.equal(result.status,'exited');assert.equal(`${result.cols}x${result.rows}`,closed,'a checkpoint does not resize a closed session');
+    assert.deepEqual(await page.evaluate(n=>(window as any).nativeFixture.geometries.slice(n),geometriesBefore),[],'no geometry change after the session closed');
+    assert.ok(!(await page.evaluate(()=>(window as any).nativeFixture.geometries)).includes('4x3'),'the checkpoint geometry is never applied');
     assert.match(result.lastLines.join('\n'),/after-gap/);assert.doesNotMatch(result.lastLines.join('\n'),/archive|catchup/);
     assert.deepEqual(await page.evaluate(()=>(window as any).nativeFixture.inputs),[],'gap never injects provider input');
     await page.evaluate(()=>(window as any).nativeFixture.retire());
