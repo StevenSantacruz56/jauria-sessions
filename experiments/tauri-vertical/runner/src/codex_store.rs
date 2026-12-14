@@ -117,19 +117,29 @@ pub fn validate_schema(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-// &Connection SAVEPOINT guard also rolls back on unwinding. All mutation paths
-// are synchronous; no callbacks or provider calls run while the savepoint is held.
-fn atomic<T>(db: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    struct Guard<'a>(&'a Connection, bool);
+// &Connection guard also rolls back on unwinding. All mutation paths are
+// synchronous; no callbacks or provider calls run while the transaction is held.
+// Outside a caller's transaction a mutation takes the write lock up front
+// (BEGIN IMMEDIATE): other connections of the same WAL profile (attention,
+// terminal history) also write, and a deferred transaction that already read
+// gets SQLITE_BUSY at once when it then needs the lock, without waiting for
+// the busy timeout. Inside one (init at startup) it nests as a SAVEPOINT.
+fn atomic<T>(db: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> { scoped(db, true, f) }
+/// Read-only consistent snapshot: never takes the write lock.
+fn snapshot<T>(db: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> { scoped(db, false, f) }
+fn scoped<T>(db: &Connection, write: bool, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    struct Guard<'a>(&'a Connection, bool, &'static str);
     impl Drop for Guard<'_> {
         fn drop(&mut self) {
-            if !self.1 { let _ = self.0.execute_batch("ROLLBACK TO codex_ledger; RELEASE codex_ledger;"); }
+            if !self.1 { let _ = self.0.execute_batch(self.2); }
         }
     }
-    db.execute_batch("SAVEPOINT codex_ledger;")?;
-    let mut guard = Guard(db, false);
+    let (begin, end, undo) = if write && db.is_autocommit() { ("BEGIN IMMEDIATE;", "COMMIT;", "ROLLBACK;") }
+        else { ("SAVEPOINT codex_ledger;", "RELEASE codex_ledger;", "ROLLBACK TO codex_ledger; RELEASE codex_ledger;") };
+    db.execute_batch(begin)?;
+    let mut guard = Guard(db, false, undo);
     let result = f()?;
-    db.execute_batch("RELEASE codex_ledger;")?;
+    db.execute_batch(end)?;
     guard.1 = true;
     Ok(result)
 }
@@ -537,7 +547,7 @@ pub fn close_session(db: &Connection, sid: &str, gen_: i64) -> Result<Value> {
 /// reverse insertion order. Requests are oldest first; truncation is explicit.
 pub fn summary(db: &Connection, sid: &str) -> Result<Value> {
     bounded(sid,128,false)?;
-    atomic(db, || {
+    snapshot(db, || {
         let mut out=session_inner(db,sid)?;
         let turns:i64=db.query_row("SELECT count(*) FROM model_turns WHERE session_id=?",[sid],|r|r.get(0))?;
         let has_native:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM model_turns WHERE session_id=? AND native_turn_id IS NOT NULL)",[sid],|r|r.get(0))?;
@@ -1090,6 +1100,24 @@ mod tests {
         db.execute("UPDATE provider_requests SET status='delivered'",[]).unwrap();assert!(get_request(&db,RID).is_err());
         db.execute("UPDATE provider_requests SET decision='future'",[]).unwrap();assert!(get_request(&db,RID).is_err());
         db.execute("UPDATE provider_requests SET status='pending',decision='accept'",[]).unwrap();assert!(get_request(&db,RID).is_err());
+    }
+    /// A ledger write while another connection of the same WAL profile (the
+    /// attention writer, terminal history) commits waits for it within the
+    /// busy timeout instead of failing at once: a deferred SAVEPOINT that read
+    /// first cannot wait when it then needs the write lock.
+    #[test]
+    fn ledger_writes_wait_for_another_writer_on_the_same_profile() {
+        let dir=tempfile::tempdir().unwrap(); let path=dir.path().join("ledger.sqlite");
+        let db=Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE sessions(id TEXT PRIMARY KEY,kind TEXT);INSERT INTO sessions VALUES('s','codex');").unwrap();
+        db.busy_timeout(std::time::Duration::from_secs(2)).unwrap();
+        init(&db).unwrap();attach(&db);
+        let blocker=Connection::open(&path).unwrap();blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let release=std::thread::spawn(move||{std::thread::sleep(std::time::Duration::from_millis(150));blocker.execute_batch("COMMIT").unwrap();});
+        let closed=close_session(&db,"s",1);
+        release.join().unwrap();
+        assert_eq!(closed.unwrap()["status"],"closed");
+        assert!(db.is_autocommit());
     }
     #[test]
     fn concurrent_connections_send_at_most_once() {

@@ -300,6 +300,23 @@ mod tests {
         assert_eq!(pending(&r,"cx").iter().filter(|k|*k=="ended").count(),1,"an end of its own is news");
         Ok(())
     }
+    /// CI flake of structured_terminar_then_shutdown_stays_stopped_without_ended:
+    /// the attention writer flushed (250 ms) while the worker finished (200 ms
+    /// after the stop). An end that meets another writer of the profile waits
+    /// for it and still persists its final status.
+    #[test]fn structured_finish_waits_for_another_writer_of_the_profile()->Result<()>{
+        let (tmp,r)=runner()?;
+        {let mut db=r.db.lock().unwrap();db.insert_codex(&json!({"id":"cx","title":"cx","kind":"codex","cwd":tmp.path(),"status":"running","rows":24,"cols":80}))?;ledger::bind_thread(&db.0,"cx",1,"native-thread")?;}
+        let (control,_rx)=codex_runtime::channel(1);
+        let blocker=rusqlite::Connection::open(r.data_dir.join("runner.sqlite"))?;blocker.execute_batch("BEGIN IMMEDIATE")?;
+        let release=thread::spawn(move||{thread::sleep(Duration::from_millis(150));blocker.execute_batch("COMMIT").unwrap();});
+        let ended=codex_runtime::finish(&r.db,&control,"cx",None,true,false,codex_runtime::STOP_USER);
+        release.join().unwrap();
+        assert_eq!(ended?,"stopped");
+        assert_eq!(end_of(&r,"cx")["status"],"stopped");
+        assert_eq!(ledger::get_session(&r.db.lock().unwrap().0,"cx")?["status"],"closed");
+        Ok(())
+    }
     #[test]fn structured_stop_causes_first_accepted_wins_and_close_fences_late_stops(){
         let (c,_rx)=codex_runtime::channel(1);
         c.request_stop(codex_runtime::STOP_SHUTDOWN);c.request_stop(codex_runtime::STOP_USER);
