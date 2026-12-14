@@ -59,7 +59,7 @@ export function loadAllColumn(row: string): number {
   return row.startsWith('[Salida anterior omitida:') ? row.indexOf(`${loadAllLabel}]`) : -1;
 }
 
-/** «Cargando historial… N %»: progress by the archive's global sequence, never 100 before the read ends. */
+/** «Cargando historial… N %»: saved bytes read of the session (or, without session_tail_start, the archive's global sequence), never 100 before the read ends. */
 export function historyProgress(start: number, current: number, end: number): number {
   if (!(end > start)) return 0;
   return Math.max(0, Math.min(99, Math.floor((current - start) / (end - start) * 100)));

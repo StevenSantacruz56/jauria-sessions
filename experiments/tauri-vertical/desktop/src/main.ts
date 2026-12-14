@@ -1314,7 +1314,11 @@ type SessionArchive = { state: 'idle' | 'loading' | 'done'; seq: number; missed:
 const archives = new Map<string, SessionArchive>();
 const deferredOpen = new Map<string, () => void>();
 let terminalsOpened = 0;
-type ArchiveBatch = { writes: Promise<void>[]; historical: Set<View> };
+/**
+ * Writes queued to xterm and not yet acknowledged. `deferNative` (a closed session's history, 1.4.3): the
+ * frames of one stored row join the page's queue instead of waiting for the parser row by row.
+ */
+type ArchiveBatch = { writes: Promise<void>[]; historical: Set<View>; deferNative?: boolean };
 /** Live output that has no terminal ring of this runner: it comes only from the archive. */
 function needsArchive(session: Session, generation = runner?.generation) {
   return session.transport === 'app-server' || session.terminalStream?.generation !== generation;
@@ -1348,9 +1352,9 @@ async function applyArchiveEvent(event: Event, batch: ArchiveBatch, historical: 
   if(event.kind==='provider'){
     const payload = terminalFramesPayload(event.data, views.get(event.sessionId)?.session.transport);
     if (payload) {
-      await flushArchive(batch);
+      if (!batch.deferNative) await flushArchive(batch);
       const view = views.get(event.sessionId) ?? ensure({ id:event.sessionId, title:event.sessionId, kind:'unknown', cwd:null, status:'recuperando', rows:24, cols:80 });
-      await consumeNative(view, payload.generation, payload.frames, true);
+      await consumeNative(view, payload.generation, payload.frames, true, null, batch.deferNative ? batch : undefined);
     } else { const view = views.get(event.sessionId); if (view) view.outputSeen = true; view?.chat?.applyEvent(event); }
   } else if (event.kind === 'output') {
     const view = views.get(event.sessionId) ?? ensure({ id: event.sessionId, title: event.sessionId, kind: 'unknown', cwd: null, status: 'recuperando', rows: 24, cols: 80 });
@@ -1504,12 +1508,16 @@ function loadSessionHistory(id: string): Promise<void> {
     }
   };
   let finished = false;
+  /** Saved bytes this read will go through (from session_tail_start; 0: unknown) and those read so far: the cover's progress. */
+  let readTotal = 0, readBytes = 0;
   const run = async () => {
     try {
       // Runner sessionTailVersion 1: a closed PTY session replays only its last 4 MiB; one line says what was left out.
       if (closed && archive.seq === 0 && !fullHistory.has(id) && (runner?.sessionTailVersion ?? 0) >= 1) {
         const tail = await request<unknown>('session_tail_start', { id, maxBytes: historyTailBytes }).then(parseTailStart, () => null);
         if (stale()) return;
+        // The session's own size: the runner's last seq counts every session, so «N %» stopped far below 100.
+        if (tail) readTotal = tail.totalBytes - (tailOmits(tail) ? tail.skippedBytes : 0);
         if (tailOmits(tail) && view === views.get(id)) {
           archive.seq = tail.after; view.tailPending = true; view.tailOmitted = tail.skippedBytes;
           await new Promise<void>(resolve => view.term.write(omittedLine(tail.skippedBytes), resolve));
@@ -1529,7 +1537,8 @@ function loadSessionHistory(id: string): Promise<void> {
         if (previous) await previous.catch(() => undefined);
         if (version !== loopVersion) return;
         const applying = (async () => {
-          const batch: ArchiveBatch = { writes: [], historical: new Set() };
+          // A closed session's rows are queued for the whole page (one parser wait per page, not per row).
+          const batch: ArchiveBatch = { writes: [], historical: new Set(), deferNative: closed };
           let seq = archive.seq;
           try {
             for (const event of events) {
@@ -1544,7 +1553,8 @@ function loadSessionHistory(id: string): Promise<void> {
         nativeApplying.set(id, applying);
         try { await applying; } finally { if (nativeApplying.get(id) === applying) nativeApplying.delete(id); }
         if (version !== loopVersion) return;
-        if (closed && view) coverProgress(view, `Cargando historial… ${historyProgress(startSeq, archive.seq, Math.max(renderedSeq, runner?.lastSeq ?? 0))} %`);
+        for (const event of events) if (event.kind === 'output' || event.kind === 'provider') readBytes += event.data.length;
+        if (closed && view) coverProgress(view, `Cargando historial… ${readTotal > 0 ? historyProgress(0, readBytes, readTotal) : historyProgress(startSeq, archive.seq, Math.max(renderedSeq, runner?.lastSeq ?? 0))} %`);
         if (!page.hasMore && !archive.missed) { archive.state = 'done'; break; }
       }
       finished = true;
@@ -1574,11 +1584,11 @@ type TerminalLive = { archivedOnly?: false; generation: string; frames: Terminal
  * shares one cursor that skips frames by index only after xterm acknowledges them: calls for one view run
  * one after another, or two of them paint the same frame (duplicated, misplaced text).
  */
-async function consumeNative(view: View, generation: string, frames: TerminalFrame[], historical: boolean, gap: TerminalGap | null = null) {
+async function consumeNative(view: View, generation: string, frames: TerminalFrame[], historical: boolean, gap: TerminalGap | null = null, batch?: ArchiveBatch) {
   const rebuilding = rebuilds.get(view.session.id);
   if (rebuilding) await rebuilding;
   const previous = nativeConsuming.get(view.session.id);
-  const consuming = previous ? previous.then(() => consumeNativeNow(view, generation, frames, historical, gap)) : consumeNativeNow(view, generation, frames, historical, gap);
+  const consuming = previous ? previous.then(() => consumeNativeNow(view, generation, frames, historical, gap, false, batch)) : consumeNativeNow(view, generation, frames, historical, gap, false, batch);
   const tracked = consuming.catch(() => {});
   nativeConsuming.set(view.session.id, tracked);
   try { await consuming; } finally { if (nativeConsuming.get(view.session.id) === tracked) nativeConsuming.delete(view.session.id); }
@@ -1651,7 +1661,7 @@ async function rebuildView(view: View) {
     if (!disposed) refresh();
   }
 }
-async function consumeNativeNow(view: View, generation: string, frames: TerminalFrame[], historical: boolean, gap: TerminalGap | null = null, keepOnGap = false) {
+async function consumeNativeNow(view: View, generation: string, frames: TerminalFrame[], historical: boolean, gap: TerminalGap | null = null, keepOnGap = false, batch?: ArchiveBatch) {
   const metadata = streamMetadata(view.session);
   if (metadata && metadata.generation !== generation) throw new Error('Terminal generation changed');
   view.stream ??= new TerminalStreamCursor(generation);
@@ -1666,9 +1676,18 @@ async function consumeNativeNow(view: View, generation: string, frames: Terminal
   // and calls for one view are serialized (consumeNative), so no other caller sees unparsed frames.
   // The queue is bounded: xterm discards writes (and throws) past 50 MB pending, which a rebuild of up
   // to 64 MiB could reach, so wait for the parser every few MiB queued.
+  // With a `batch` (a closed session's history, 1.4.3) the call does not wait at its end either: its last
+  // write joins the page's queue, which the page awaits once (flushArchive) while it still holds this
+  // view (nativeApplying). One wait per stored row cost a clamped timer turn each (5–9 ms): a 4 MiB tail
+  // of 1,000–3,500 rows took 5–17 s in Chrome and 8–30 s in WebKit. A page is at most 256 rows and 256 KiB,
+  // far below xterm's limit. Every barrier below (geometry, state, a gap) also waits for the rows queued before it.
   let written: Promise<void> | undefined;
   let queued = 0;
-  const drain = async () => { const last = written; written = undefined; queued = 0; if (last) await last; };
+  const drain = async () => {
+    const last = written; written = undefined; queued = 0;
+    const earlier = batch ? batch.writes.splice(0) : [];
+    await Promise.all(last ? [...earlier, last] : earlier);
+  };
   try {
     await view.stream.consume(generation, frames, {
       gap: async () => {
@@ -1701,7 +1720,11 @@ async function consumeNativeNow(view: View, generation: string, frames: Terminal
         }
       },
     }, gap);
-  } finally { await drain(); view.streamReplay = false; }
+  } finally {
+    // Deferred: replay stays on until flushArchive has seen every queued write parsed.
+    if (batch) { if (written) batch.writes.push(written); written = undefined; if (historical) batch.historical.add(view); }
+    else { await drain(); view.streamReplay = false; }
+  }
   if (view.catchup && view.stream.lastFrame >= view.catchupThrough!) {
     view.catchup = false; view.catchupThrough = undefined;
     refresh();
