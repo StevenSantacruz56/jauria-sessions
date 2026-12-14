@@ -20,6 +20,7 @@ La versión 1.4.3 aclara cómo terminó cada sesión, lleva a Interrumpidas las 
 - **Solo la cola.** Con un runner que ofrece `session_tail_start`, una sesión cerrada reproduce sus últimos 4 MiB con la línea «[Salida anterior omitida: N MiB · Cargar todo]»; «Cargar todo» pinta el resto.
 - **Retención del runner.** El borrado automático vuelve a comprobar las sesiones abiertas con el bloqueo tomado (B1) y el fin de un turno de Codex ya no aplaza hasta 5 minutos el borrado de una sesión grande (B2).
 - **Lectura del historial más robusta.** Una página vacía que dice que hay más es un error, no un bucle. Solo se reintentan los fallos pasajeros del puente; `Unknown session` falla a la primera.
+- **Codex y la base local.** Terminar o apagar una sesión de Codex, o enviarle un mensaje, ya no falla con «database is locked» cuando coincide con el guardado de avisos o de historial: la escritura espera su turno en lugar de rendirse.
 - **«Abrir sesión» no pierde el clic.** Un repintado mientras se pulsaba el botón (o el nombre de una herramienta) reescribía su texto y WebKit descartaba el clic; ahora esos textos solo se escriben al cambiar. Lo mismo vale para los contadores de los filtros, la barra de estado, «Activar avisos de macOS…», «Actualizar» en Uso y recursos y «Cancelar turno» de Codex.
 
 ## Compatibilidad y actualización
@@ -33,7 +34,7 @@ Sigue [la guía de instalación](INSTALLATION.md#actualizar-una-instalación-exi
 
 ## Verificación de la entrega
 
-Pendiente: resultados de `python3 scripts/build-macos.py` completo sobre el commit integrado de `feat/1.4.3`, DMG, `SHA256SUMS` y recibo, y lo comprobado en la app instalada (apagado del runner con una sesión viva → Interrumpidas con «Continuar conversación»; versión y commit en Configuración; historial de una sesión larga que abre en lo último).
+Los resultados del build completo, el DMG, `SHA256SUMS` y el recibo van en la página de la release `v1.4.3`. Pendiente de comprobar en la app instalada (apagado del runner con una sesión viva → Interrumpidas con «Continuar conversación»; versión y commit en Configuración; historial de una sesión larga que abre en lo último).
 
 ## Límites conocidos
 
@@ -41,4 +42,5 @@ Pendiente: resultados de `python3 scripts/build-macos.py` completo sobre el comm
 - **Reproducir solo la cola** puede empezar a mitad de una secuencia de pantalla: los colores o la posición de las primeras líneas pueden verse mal hasta que el programa vuelva a dibujar. «Cargar todo» pinta desde el principio.
 - **La capa de carga no acelera la reproducción completa:** con un runner sin `session_tail_start`, una sesión de 26 MiB tarda lo mismo que en 1.4.2, solo que tapada.
 - **El porcentaje** se calcula sobre la secuencia global del historial, así que avanza a saltos cuando la sesión está intercalada con otras.
+- **Tamaño del terminal tras un reajuste que no pidió la ventana:** si el runner aplica un tamaño de otro origen a una sesión viva, la ventana puede quedar con su ancho y el proceso con el otro hasta el siguiente cambio de tamaño. Viene de 1.4.2 y con una sola ventana es raro.
 - Los demás límites de [1.4.2](RELEASE_1.4.2.md#límites-conocidos) siguen vigentes. Solo macOS Apple Silicon. DMG sin firma Developer ID ni notarización.

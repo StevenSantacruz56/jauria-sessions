@@ -35,6 +35,10 @@ Estados de sesión que dicen la causa, sesiones cortadas al apagar el runner en 
 - El borrado automático vuelve a comprobar que no hay sesiones abiertas con el bloqueo de escritura tomado, antes de borrar una sesión terminada grande; ya no puede coincidir con una sesión de Codex que arranque justo en ese intervalo (residual B1 de 1.4.2).
 - El fin de un turno de Codex se marca antes de avisar a la retención, así que una sesión grande ya no se aplaza hasta 5 minutos por contarlo como abierto (residual B2).
 
+### Codex
+
+- **Terminar o apagar una sesión de Codex ya no choca con la base local.** Las escrituras del registro de Codex leían antes de pedir el bloqueo de escritura; si en ese instante otra parte del runner guardaba avisos o historial en el mismo archivo, SQLite rechazaba la escritura al momento («database is locked») sin esperar. La sesión quedaba en «Necesita atención» en lugar de Terminada o Interrumpida, sin «Continuar conversación», y enviar un mensaje podía fallar igual. Ahora esas escrituras piden el bloqueo al empezar y esperan su turno.
+
 ### Nueva sesión
 
 - **«Abrir sesión» ya no pierde el clic.** Cada repintado (estado del runner, foco de la ventana) reescribía el texto del botón y de las herramientas aunque no cambiara; WebKit, el motor de la app, descarta un clic cuyo botón se pulsa sobre un texto y se suelta sobre otro. Ahora esos textos solo se escriben al cambiar, también en otros controles que se repintan solos: los contadores de los filtros (Abiertas, Historial, avisos), «Necesita atención» de la barra de estado, el resumen de recursos, «Activar avisos de macOS…», «Actualizar» en Uso y recursos y «Cancelar turno» de Codex. Era la causa de la prueba intermitente del vínculo de Pulso en WebKit.
