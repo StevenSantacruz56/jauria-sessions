@@ -2030,8 +2030,10 @@ mod session_admission_tests {
     fn durable_insert_failure_prevents_pty_and_codex_worker_start() -> Result<()> {
         let (tmp,r)=fixture()?;
         r.db.lock().unwrap().0.execute_batch("CREATE TRIGGER reject_fixture_session BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT,'fixture admission failed'); END;")?;
-        assert!(request(&r,"start",json!({"id":"pty","title":"Title","kind":"shell","rows":24,"cols":80})).unwrap_err().to_string().contains("fixture admission failed"));
-        assert!(request(&r,"start_codex",json!({"id":"codex","title":"Title","kind":"codex","cwd":fs::canonicalize(tmp.path())?,"rows":24,"cols":80})).unwrap_err().to_string().contains("fixture admission failed"));
+        let pty=format!("{:#}",request(&r,"start",json!({"id":"pty","title":"Title","kind":"shell","rows":24,"cols":80})).unwrap_err());
+        assert!(pty.contains("fixture admission failed"),"start: {pty}");
+        let codex=format!("{:#}",request(&r,"start_codex",json!({"id":"codex","title":"Title","kind":"codex","cwd":fs::canonicalize(tmp.path())?,"rows":24,"cols":80})).unwrap_err());
+        assert!(codex.contains("fixture admission failed"),"start_codex: {codex}");
         assert!(r.db.lock().unwrap().sessions()?.is_empty());assert_eq!(r.db.lock().unwrap().last_seq()?,0);
         assert!(r.owned.lock().unwrap().is_empty());assert!(r.codex_jobs.lock().unwrap().is_empty());Ok(())
     }
