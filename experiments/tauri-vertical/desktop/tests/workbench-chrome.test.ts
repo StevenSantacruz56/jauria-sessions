@@ -75,6 +75,9 @@ test('top-bar tabs: open sessions in runner order, plus closed ones still shown 
   const more = [...sessions, session('e', 'Caída', 'interrupted'), session('f', 'Custodia', 'needs_attention'), session('g', 'Vieja', 'stopped')];
   assert.deepEqual(m.sessionTabs(more, ['a', null], 'a', () => undefined).map((t: any) => t.id), ['a', 'd', 'f']);
   assert.deepEqual(m.sessionTabs(more, ['a', 'e'], 'a', () => undefined).map((t: any) => t.id), ['a', 'd', 'e', 'f'], 'what is on screen keeps its tab');
+  // 1.4.3: a hidden tab is left out (the session is still listed by the runner), unless it is on screen.
+  assert.deepEqual(m.sessionTabs(more, ['a', null], 'a', () => undefined, new Set(['d', 'f'])).map((t: any) => t.id), ['a']);
+  assert.deepEqual(m.sessionTabs(more, ['a', 'd'], 'a', () => undefined, new Set(['a', 'd'])).map((t: any) => t.id), ['a', 'd', 'f'], 'on screen wins over hidden');
 });
 
 test('alerts keep the sidebar priority and unseen first; status bar counts halo and working shapes', () => {

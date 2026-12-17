@@ -39,7 +39,7 @@ Cada sesión usa un permiso privado revocable; no publiques su archivo, ruta de 
 | Atención (1.4 E): fuente runner/ventana, regla de «atendida», avisos nativos | `experiments/tauri-vertical/desktop/src/attention-source.ts`, `src/attention.ts`, `src/native-attention.ts`, `src/main.ts` (`isAttended`, `terminalCovered`) |
 | Atención en el runner: lector de señales del PTY, registro, vistos y retención | `experiments/tauri-vertical/runner/src/agent_signals.rs`, `src/agent_attention.rs` |
 | Contrato RPC cliente ↔ bridge ↔ runner | `experiments/tauri-vertical/runner/src/rpc_contract.rs`, `desktop/src-tauri/src/main.rs` (`bridge_fields`, `validate`), `desktop/tests/fixtures/rpc-contract.json`, `desktop/tests/rpc-contract.test.ts` |
-| Barra lateral y barra superior | `experiments/tauri-vertical/desktop/src/agent-list.ts`, `src/sidebar-projects.ts`, `src/top-bar.ts`, `src/alerts-popover.ts` |
+| Barra lateral y barra superior | `experiments/tauri-vertical/desktop/src/agent-list.ts`, `src/sidebar-projects.ts`, `src/top-bar.ts`, `src/hidden-tabs.ts` (pestañas ocultas con «×»), `src/alerts-popover.ts` |
 | Paneles, selector de sesión, paleta y atajos | `experiments/tauri-vertical/desktop/src/pane-header.ts`, `src/session-picker.ts`, `src/command-palette.ts`, `src/shortcuts.ts`, `src/app-commands.ts` |
 | Perfiles con tareas Git antiguas y custodia de procesos | `experiments/tauri-vertical/runner/src/legacy_tasks.rs`, `src/process_custody.rs` |
 | Suites de navegador y build | `scripts/browser-tests.py`, `scripts/build-macos.py`, `.github/workflows/macos.yml`, `experiments/tauri-vertical/desktop/tests/browser/` |
