@@ -20,7 +20,8 @@ const url = server.resolvedUrls!.local[0];
 /** `extra` (1.4.1): closed sessions without saved output (one over the local limit) and one whose ring this runner already dropped. */
 /** `rolled` (1.4.1): a closed session whose oldest output the runner's rolling trim dropped. */
 /** `tail` (1.4.3): the runner announces sessionTailVersion 1 and answers session_tail_start for `bulk` and `framed`. */
-type Options = { lazy: boolean; bulk: number; holdLegacy?: boolean; extra?: boolean; codex?: boolean; fails?: Record<string, number>; purgeRuns?: boolean; rolled?: boolean; tail?: boolean };
+/** `rows` (1.4.3): a closed framed session of that many stored rows, several frames each (a Claude Code tail of 4 MiB has 1,000–3,500), with other sessions' rows after it. */
+type Options = { lazy: boolean; bulk: number; holdLegacy?: boolean; extra?: boolean; codex?: boolean; fails?: Record<string, number>; purgeRuns?: boolean; rolled?: boolean; tail?: boolean; rows?: number };
 
 async function install(page: Page, options: Options) {
   await page.addInitScript(options => {
@@ -62,6 +63,21 @@ async function install(page: Page, options: Options) {
       push('framed', 'provider', frames('g0', [3, 4].map(index => ({ index, kind: 'output', data: b64(`FRAMED-${index}\r\n`) }))));
       push('framed', 'provider', frames('g0', [{ index: 5, kind: 'output', data: b64('FRAMED-5\r\n') }]));
     }
+    if (options.rows) {
+      // Six output frames per row; a resize at the middle row and a terminal query (DSR) in it.
+      let index = 1;
+      push('rows', 'provider', frames('g0', [{ index: index++, kind: 'resize', data: { rows: 24, cols: 80 } }]));
+      const pad = '·'.repeat(150);
+      for (let r = 0; r < options.rows; r++) {
+        const list: any[] = [];
+        if (r === options.rows >> 1) list.push({ index: index++, kind: 'resize', data: { rows: 24, cols: 100 } }, { index: index++, kind: 'output', data: b64('\x1b[6n') });
+        for (let f = 0; f < 6; f++) list.push({ index: index++, kind: 'output', data: b64(`ROW-${r}-${f} ${pad}\r\n`) });
+        push('rows', 'provider', frames('g0', list));
+      }
+      push('rows', 'state', JSON.stringify({ id: 'rows', status: 'exited', rows: 24, cols: 100 }));
+      // Newer rows of other sessions: the runner's lastSeq is far past this session's last row.
+      for (let i = 0; i < options.rows; i++) push('bulk', 'output', b64(`AFTER-${i}\r\n`));
+    }
     if (options.extra) {
       push('empty', 'state', JSON.stringify({ id: 'empty', status: 'exited' }));
       push('evicted', 'provider', frames(generation, [{ index: 1, kind: 'resize', data: { rows: 24, cols: 80 } }, ...[1, 2, 3].map(i => ({ index: i + 1, kind: 'output', data: b64(`EVICTED-${i}\r\n`) }))]));
@@ -80,6 +96,7 @@ async function install(page: Page, options: Options) {
       { ...base, id: 'old-frames', title: 'Marcos guardados', status: 'exited', detail: { terminalStream: { generation: 'g0', history: { state: 'complete', durableFrame: 5, lastFrame: 5 } } } },
       { ...base, id: 'bulk', title: 'Grande', status: 'exited' },
       ...(options.purgeRuns ? [{ ...base, id: 'runs', title: 'Purgada a tramos', status: 'exited' }] : []),
+      ...(options.rows ? [{ ...base, id: 'rows', title: 'Muchas filas', status: 'exited', cols: 100, terminalStream: { generation: 'g0', history: { state: 'complete', durableFrame: 6 * options.rows + 3, lastFrame: 6 * options.rows + 3 } } }] : []),
       ...(options.tail ? [{ ...base, id: 'framed', title: 'Con cola', status: 'exited', terminalStream: { generation: 'g0', history: { state: 'complete', durableFrame: 5, lastFrame: 5 } } }] : []),
       ...(options.rolled ? [{ ...base, id: 'rolled', title: 'Rodante', status: 'exited', cols: 120, terminalStream: { generation: 'g0', history: { state: 'incomplete', reason: 'session_rolling', retainedFromFrame: 50, durableFrame: 52, lastFrame: 52 } } }] : []),
       ...(options.extra ? [
@@ -91,7 +108,7 @@ async function install(page: Page, options: Options) {
       // A live structured Codex conversation: its history comes only from the archive.
       ...(options.codex ? [{ ...base, id: 'chat', title: 'Conversación', kind: 'codex', transport: 'app-server', status: 'running', codex: { generation: 1, status: 'idle', nativeThreadId: 'synthetic' } }] : []),
     ];
-    const status = () => structuredClone({ pid: 5, generation, terminalStreamVersion: 1, normalTerminalVersion: 1, ...(options.lazy ? { sessionEventsVersion: 1 } : {}), ...(options.tail ? { sessionTailVersion: 1 } : {}), sessions: sessions(), lastSeq: events.length });
+    const status = () => structuredClone({ pid: 5, generation, terminalStreamVersion: 1, normalTerminalVersion: 1, ...(options.lazy ? { sessionEventsVersion: 1 } : {}), ...(options.tail || options.rows ? { sessionTailVersion: 1 } : {}), sessions: sessions(), lastSeq: events.length });
     const calls: any[] = []; const inputs: any[] = [];
     let firstLive: number | null = null; let tick = 0; let release: (() => void) | null = null;
     const page = (list: any[], after: number, limit: number) => {
@@ -130,11 +147,17 @@ async function install(page: Page, options: Options) {
         // A broken runner (B3a): an empty page that says there is more.
         if (w.archiveFixture.emptyMore === args.id) return { ok: true, result: { events: [], lastSeq: 0, hasMore: true } };
         if (args.id === 'bulk' && w.archiveFixture.holdBulk && args.after > 0) await new Promise<void>(resolve => { release = resolve; });
+        if (args.id === 'rows' && w.archiveFixture.holdRows && args.after > 0) await new Promise<void>(resolve => { release = resolve; });
         if (args.id === 'empty' && w.archiveFixture.holdEmpty) await new Promise<void>(resolve => { release = resolve; });
         if (args.id === 'empty' && w.archiveFixture.failEmpty) return { ok: false, error: 'Fallo sintético de lectura' };
         if (args.id === 'legacy-live' && options.holdLegacy && (w.archiveFixture.legacyFails || await new Promise<boolean>(resolve => { legacyGate = resolve; }))) return { ok: false, error: 'Fallo sintético de lectura' };
         if ((w.archiveFixture.fails[args.id] ?? 0) > 0) { w.archiveFixture.fails[args.id]--; throw new Error('Runner no respondió a tiempo'); }
         return { ok: true, result: page(events.filter(e => e.sessionId === args.id), args.after, Math.min(args.limit, 256)) };
+      }
+      if (a.op === 'session_tail_start' && args.id === 'rows') {
+        // Everything fits in the tail: nothing left out, and the session's own size.
+        const own = events.filter(e => e.sessionId === 'rows' && (e.kind === 'output' || e.kind === 'provider'));
+        return { ok: true, result: { after: 0, skippedFrames: 0, skippedBytes: 0, totalBytes: own.reduce((n, e) => n + e.data.length, 0) } };
       }
       if (a.op === 'session_tail_start') {
         if (!options.tail) return { ok: false, error: 'Unexpected synthetic RPC session_tail_start' };
@@ -326,6 +349,30 @@ try {
         const notice = await page.locator('#notice').isVisible() ? await page.locator('#notice-text').textContent() : '';
         assert.doesNotMatch(notice ?? '', /desincronizada|incompleto/, notice ?? '');
         assert.doesNotMatch(await page.locator('#history-state').textContent() ?? '', /incompleto/);
+      });
+
+      await t.test('1.4.3: a closed session of thousands of stored rows waits for the parser once per page, not once per row; «N %» is its own', async () => {
+        const rows = 2000;
+        const page = await open({ lazy: true, bulk: 30, rows });
+        // Each wait for xterm is a timer turn (clamped to about 4 ms, far more in a hidden window): count them.
+        await page.evaluate(() => { const w = window as any; const original = w.setTimeout; w.zeroTimers = 0; w.setTimeout = (fn: any, ms?: number, ...rest: any[]) => { if (!ms) w.zeroTimers++; return original(fn, ms, ...rest); }; w.archiveFixture.holdRows = true; });
+        await openHistory(page, 'rows');
+        await page.waitForFunction(() => (window as any).archiveFixture.calls.some((c: any) => c.op === 'session_events' && c.args.id === 'rows' && c.args.after > 0));
+        // The first page is painted: progress over this session's own bytes, not over every session's rows.
+        const expected = await page.evaluate(() => { const own = (window as any).archiveFixture.events.filter((e: any) => e.sessionId === 'rows' && e.kind !== 'state'); const size = (list: any[]) => list.reduce((n: number, e: any) => n + e.data.length, 0); return Math.floor(size(own.slice(0, 256)) / size(own) * 100); });
+        await page.waitForFunction(value => document.querySelector('#history-terminal .history-cover')?.textContent?.includes(`Cargando historial… ${value} %`), expected, { timeout: 10000 });
+        await page.evaluate(() => { const h = (window as any).archiveFixture; h.zeroTimers = 0; (window as any).zeroTimers = 0; h.holdRows = false; h.release(); });
+        await page.waitForFunction(() => !document.querySelector('#history-terminal .history-cover'), undefined, { timeout: 60000 });
+        const turns = await page.evaluate(() => (window as any).zeroTimers);
+        assert.ok(turns < rows / 5, `timer turns for ${rows} stored rows: ${turns}`);
+        assert.match(await historyText(page), /ROW-1999-5/);
+        const search = async (needle: string) => { await page.locator('#history-search').fill(needle); await page.keyboard.press('Enter'); return page.locator('#history-search-count').textContent(); };
+        assert.match(await search('ROW-1990-3 ') ?? '', /^1 de 1/, 'painted once, in order');
+        assert.doesNotMatch(await historyText(page), /Falta aquí un tramo/);
+        const notice = await page.locator('#notice').isVisible() ? await page.locator('#notice-text').textContent() : '';
+        assert.doesNotMatch(notice ?? '', /desincronizada|historial/i, notice ?? '');
+        assert.deepEqual(await page.evaluate(() => (window as any).archiveFixture.inputs), [], 'the saved terminal query is not answered');
+        t.diagnostic(`timer turns for ${rows} stored rows: ${turns}`);
       });
 
       await t.test('1.4.3 (B3a): an empty page that says there is more is an error at once, not a loop', async () => {
