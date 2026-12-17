@@ -24,6 +24,7 @@ export function sessionTabs(sessions: readonly TabSession[], shownIds: readonly 
   });
 }
 
+const nextTab = (node: Element) => { let next = node.nextElementSibling; while (next && !next.classList.contains('session-tab')) next = next.nextElementSibling; return next as HTMLElement | null; };
 export const hideTabTooltip = 'Ocultar pestaña (la sesión sigue abierta)';
 /**
  * Keyed: each tab is a container with two sibling buttons (select and «×»,
@@ -37,6 +38,9 @@ export function renderSessionTabs(host: HTMLElement, tabs: readonly SessionTab[]
   if (host.dataset.order !== order) {
     host.dataset.order = order;
     for (const [id, node] of existing) if (!tabs.some(tab => tab.id === id)) { node.remove(); existing.delete(id); }
+    // Reconcile in place: only new or out-of-place tabs are inserted; a tab already in its
+    // place is never moved, so it keeps keyboard focus and a press in progress.
+    let cursor = host.querySelector<HTMLElement>(':scope > .session-tab');
     for (const tab of tabs) {
       let node = existing.get(tab.id);
       if (!node) {
@@ -52,7 +56,8 @@ export function renderSessionTabs(host: HTMLElement, tabs: readonly SessionTab[]
         close.addEventListener('click', event => { event.stopPropagation(); onHide?.(id); });
         existing.set(tab.id, node);
       }
-      host.append(node);
+      if (node === cursor) { cursor = nextTab(cursor); continue; }
+      host.insertBefore(node, cursor);
     }
   }
   for (const tab of tabs) {

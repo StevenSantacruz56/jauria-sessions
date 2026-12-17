@@ -8,7 +8,8 @@ import type { ActivityKind } from './session-activity';
  * person chooses its session (sidebar, alerts, palette, Pulso, pane picker),
  * when it is on screen in a pane, or when the session starts asking for the
  * person («Necesitan tu acción») after it was hidden. Ids of sessions the
- * runner no longer lists are dropped.
+ * connection does not know (runner list at connect plus sessions created
+ * since) are dropped.
  */
 export const hiddenTabsLimit = 512;
 export type HiddenTabs = ReadonlySet<string>;

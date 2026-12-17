@@ -2188,13 +2188,16 @@ function rememberHiddenTabs(next: HiddenTabs) {
 }
 /**
  * Before the tabs are drawn: a hidden session on screen gets its tab back, so
- * does one that started asking for the person, and ids the runner no longer
- * lists are forgotten (only with a full, connected session list).
+ * does one that started asking for the person, and ids of sessions this
+ * connection does not know are forgotten. `views` is rebuilt from the runner's
+ * full list at each connection and keeps every session created since (a new
+ * session or a continuation is in `views` before any status lists it), so a
+ * status older than a session never drops its hidden tab.
  */
 function syncHiddenTabs(shownIds: readonly (string | null)[], kindOf: (id: string) => ActivityKind | undefined) {
   if (!hiddenTabs.size) { hiddenTabKinds.clear(); return; }
   let next = withoutHiddenTabs(hiddenTabs, shownIds.filter((id): id is string => !!id));
-  if (connected && !connecting && runner) next = pruneHiddenTabs(next, runner.sessions.map(s => s.id));
+  if (connected && !connecting && runner) next = pruneHiddenTabs(next, [...views.keys(), ...runner.sessions.map(s => s.id)]);
   next = withoutHiddenTabs(next, attentionReveals(next, hiddenTabKinds, kindOf));
   rememberHiddenTabs(next);
 }
@@ -2224,12 +2227,20 @@ function hideSessionTab(id: string) {
     const tabs = Array.from(strip.querySelectorAll<HTMLElement>('.session-tab'));
     const next = neighborTab(order, id, order.filter(tab => !tabs.some(node => node.dataset.sessionId === tab)));
     const target = next ? tabs.find(node => node.dataset.sessionId === next)?.querySelector<HTMLButtonElement>('.session-tab-select') : null;
-    (target ?? $<HTMLButtonElement>('#tab-new-session')).focus({ preventScroll: true });
+    // Nueva sesión is disabled with every slot taken (or offline, busy, replaying): then the palette button.
+    focusFirst([target ?? null, $<HTMLButtonElement>('#tab-new-session'), $<HTMLButtonElement>('#open-command-palette')]);
   } else if (stageView === 'terminal' && (document.activeElement === document.body || !document.activeElement)) {
     // The terminal that had focus left with its pane: focus the one that came in, else the empty state's action.
     const view = activeView(); if (view) { focusView(view); return; }
-    const welcome = $<HTMLButtonElement>('#welcome-create');
-    (!$('#welcome').hidden && !welcome.disabled ? welcome : $<HTMLButtonElement>('#open-command-palette')).focus({ preventScroll: true });
+    focusFirst([$('#welcome').hidden ? null : $<HTMLButtonElement>('#welcome-create'), $<HTMLButtonElement>('#open-command-palette')]);
+  }
+}
+/** Focus the first control that takes it (not disabled, not hidden); never leaves focus on body when one does. */
+function focusFirst(candidates: readonly (HTMLButtonElement | null)[]) {
+  for (const candidate of candidates) {
+    if (!candidate || candidate.disabled || candidate.closest('[hidden]')) continue;
+    candidate.focus({ preventScroll: true });
+    if (document.activeElement === candidate) return;
   }
 }
 /** Where focus was before it entered the notice (Tab or a click on its button). */

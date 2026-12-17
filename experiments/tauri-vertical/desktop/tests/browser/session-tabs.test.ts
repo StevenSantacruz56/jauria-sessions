@@ -22,6 +22,14 @@ const current = (page: Page) => page.evaluate(() => (document.querySelector('#se
 const close = (id: string) => `#session-tabs .session-tab[data-session-id="${id}"] .session-tab-close`;
 const stored = (page: Page) => page.evaluate(key => localStorage.getItem(key), KEY);
 const stops = (page: Page) => page.evaluate(() => (window as any).workbench.native.filter((c: any) => c[0] === 'stop').length as number);
+/** Every Tauri command from now on, with its runner op and session id (the boundary is read at call time). */
+const recordBoundary = (page: Page) => page.evaluate(() => {
+  const w = window as any; const original = w.__TAURI_INTERNALS__.invoke; w.boundary = [];
+  w.__TAURI_INTERNALS__.invoke = (cmd: string, a: any) => { w.boundary.push([cmd, a?.op ?? null, a?.args?.id ?? a?.id ?? null]); return original(cmd, a); };
+});
+/** What would act on the hidden session: Terminar, input, Liberar plaza, interrupt. */
+const actedOn = (page: Page, id: string) => page.evaluate(id => (window as any).boundary.filter(([cmd, op, target]: [string, string | null, string | null]) =>
+  target === id && (['stop', 'input', 'interrupt'].includes(op ?? '') || cmd === 'release_session')), id);
 
 try {
   for (const engine of [chromium, webkit]) {
@@ -37,6 +45,7 @@ try {
         const page = await open();
         assert.deepEqual(await tabs(page), ['open-0', 'open-1', 'open-2']);
         assert.equal(await current(page), 'open-0');
+        await recordBoundary(page);
         const button = page.locator(close('open-1'));
         assert.equal(await button.getAttribute('aria-label'), 'Ocultar pestaña de Sesión abierta 2');
         assert.equal(await button.getAttribute('title'), 'Ocultar pestaña (la sesión sigue abierta)');
@@ -49,14 +58,15 @@ try {
         assert.deepEqual(await tabs(page), ['open-0', 'open-2']);
         assert.equal(await paneSession(page), 'open-0', 'the pane keeps its session');
         assert.equal(await current(page), 'open-0', 'the hidden tab was not selected');
-        assert.equal(await stops(page), 0, 'nothing reached the runner');
+        assert.equal(await stops(page), 0, 'no Terminar at all');
+        assert.deepEqual(await actedOn(page, 'open-1'), [], 'no stop, input, interrupt or release for the hidden session');
         assert.equal(await page.locator('#session-list [data-session-id="open-1"]').count(), 1, 'the session stays in the sidebar');
         assert.deepEqual(JSON.parse((await stored(page))!), { schemaVersion: 1, ids: ['open-1'] });
         assert.deepEqual(await page.evaluate(() => (window as any).workbench.inputs), []);
       });
 
       await t.test('hiding the tab on screen moves the pane to the neighbour, then to the empty state', async () => {
-        const page = await open(2);
+        const page = await open(2); await recordBoundary(page);
         await page.locator(close('open-0')).click();
         await page.waitForFunction(() => (document.querySelector('#session-0') as HTMLElement).dataset.sessionId === 'open-1');
         assert.deepEqual(await tabs(page), ['open-1']);
@@ -66,6 +76,8 @@ try {
         assert.deepEqual(await tabs(page), []);
         assert.equal(await paneSession(page), '');
         assert.equal(await stops(page), 0);
+        // The neighbour that came in is an ordinary selection (resize/mark_seen are fine); the hidden ones are left alone.
+        assert.deepEqual([...await actedOn(page, 'open-0'), ...await actedOn(page, 'open-1')], [], 'no stop, input, interrupt or release for a hidden session');
         assert.notEqual(await page.evaluate(() => document.activeElement?.tagName), 'BODY', 'focus never falls to body');
       });
 
@@ -119,6 +131,67 @@ try {
         await page.keyboard.press('Enter');
         await page.waitForFunction(() => !document.querySelector('#session-tabs [data-session-id="open-1"]'));
         assert.equal(await page.evaluate(() => (document.activeElement?.closest('.session-tab') as HTMLElement | null)?.dataset.sessionId), 'open-2');
+        assert.equal(await paneSession(page), 'open-0');
+      });
+
+      await t.test('a session created after the last status keeps its tab hidden (the old listing does not drop it)', async () => {
+        const page = await open(2);
+        await page.locator('#tab-new-session').click();
+        await page.locator('#new-session-dialog[open]').waitFor();
+        await page.waitForFunction(() => (document.querySelector('#session-folder') as HTMLSelectElement)?.value === '/synthetic-home');
+        await page.locator('#start-session').click();
+        await page.locator('#new-session-dialog[open]').waitFor({ state: 'detached' });
+        const id = await page.evaluate(() => (window as any).workbench.sessions.at(-1).id as string);
+        await page.waitForFunction(id => !!document.querySelector(`#session-tabs [data-session-id="${id}"]`), id);
+        // The runner's listing does not have it yet (a status taken before the start): only this window knows it.
+        await page.evaluate(id => (window as any).workbench.remove(id), id);
+        await page.locator(close(id)).click();
+        await page.waitForTimeout(3500); // one full status poll (STATUS_MS) with the old listing
+        assert.equal(await page.locator(`#session-tabs [data-session-id="${id}"]`).count(), 0, 'still hidden');
+        assert.deepEqual(JSON.parse((await stored(page))!).ids, [id], 'the preference is kept');
+        // A new connection rebuilds the list from the runner: now it is gone and forgotten.
+        await page.reload();
+        await page.waitForFunction(() => document.querySelector('#connection-state')?.textContent === 'Conectado');
+        await page.waitForTimeout(500);
+        assert.equal(await stored(page), null);
+      });
+
+      await t.test('keyboard: hiding the last tab with every slot taken leaves focus on the palette button, never body', async () => {
+        const page = await browser.newPage({ viewport: { width: 1220, height: 800 } }); t.after(() => page.close());
+        await installWorkbench(page, { open: 2, closed: 1, projects: 1, limit: 2 }); await workbenchReady(page, url);
+        assert.equal(await page.locator('#tab-new-session').isDisabled(), true, 'both slots are taken');
+        for (const id of ['open-0', 'open-1']) {
+          await page.locator(close(id)).focus(); await page.keyboard.press('Enter');
+          await page.waitForFunction(id => !document.querySelector(`#session-tabs [data-session-id="${id}"]`), id);
+        }
+        assert.deepEqual(await tabs(page), []);
+        assert.equal(await page.evaluate(() => document.activeElement?.id), 'open-command-palette');
+      });
+
+      await t.test('a tab that comes back before the focused one does not take its focus', async () => {
+        const page = await open();
+        await page.locator(close('open-0')).click();
+        await page.waitForFunction(() => !document.querySelector('#session-tabs [data-session-id="open-0"]'));
+        await page.locator(close('open-2')).focus();
+        await page.evaluate(() => (window as any).workbench.out('open-0', '\u001b]7501;state=blocked\u0007'));
+        await page.waitForFunction(() => !!document.querySelector('#session-tabs [data-session-id="open-0"]'), null, { timeout: 10000 });
+        assert.deepEqual(await tabs(page), ['open-0', 'open-1', 'open-2']);
+        assert.equal(await page.evaluate(() => (document.activeElement?.closest('.session-tab') as HTMLElement | null)?.dataset.sessionId), 'open-2', 'focus stays on the «×» of open-2');
+        assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('session-tab-close')), true);
+      });
+
+      await t.test('a tab that appears while «×» is held does not swallow the click', async () => {
+        const page = await open();
+        await page.locator(close('open-2')).click();
+        await page.waitForFunction(() => !document.querySelector('#session-tabs [data-session-id="open-2"]'));
+        const box = (await page.locator(close('open-1')).boundingBox())!;
+        await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2); await page.mouse.down();
+        // open-2 asks for the person: its tab comes back after open-1 (open-1's «×» does not move).
+        await page.evaluate(() => (window as any).workbench.out('open-2', '\u001b]7501;state=blocked\u0007'));
+        await page.waitForFunction(() => !!document.querySelector('#session-tabs [data-session-id="open-2"]'), null, { timeout: 10000 });
+        await page.mouse.up();
+        await page.waitForFunction(() => !document.querySelector('#session-tabs [data-session-id="open-1"]'), null, { timeout: 5000 });
+        assert.deepEqual(await tabs(page), ['open-0', 'open-2']);
         assert.equal(await paneSession(page), 'open-0');
       });
 
