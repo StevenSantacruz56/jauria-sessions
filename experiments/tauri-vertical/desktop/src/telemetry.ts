@@ -446,7 +446,9 @@ export function mountTelemetry(options: Options): { open: (from?: HTMLElement | 
     if (!isOpen()) return;
     const refreshing = awaitingRefresh || snapshot?.quotasRefreshing === true;
     refresh.disabled = !connected || refreshQueued || refreshing;
-    refresh.textContent = refreshing ? 'Consultando…' : 'Actualizar';
+    // Only on change: WebKit drops a click whose text node a repaint replaced between press and release.
+    const refreshLabel = refreshing ? 'Consultando…' : 'Actualizar';
+    if (refresh.textContent !== refreshLabel) refresh.textContent = refreshLabel;
     const message = !connected ? 'Sin conexión con el runner.' : refreshError || (pollError ? 'No se pudo leer el uso; se reintenta.' : refreshing ? 'Consultando la cuota de Codex…' : '');
     if (status.textContent !== message) status.textContent = message;
     quotas.replaceChildren(renderQuota('Claude Code', 'claude', snapshot?.quotas?.claude, stale), renderQuota('Codex', 'codex', snapshot?.quotas?.codex, stale));

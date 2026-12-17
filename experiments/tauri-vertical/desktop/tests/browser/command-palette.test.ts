@@ -8,6 +8,9 @@ import test from 'node:test';
 import { mkdir } from 'node:fs/promises';
 import { chromium, webkit, type Page } from 'playwright';
 import { createServer } from 'vite';
+import { POLL_MS, STATUS_MS } from '../../src/interactive-poll.ts';
+/** One `status` cycle at the slowest idle cadence (1.4.3): status every STATUS_MS, checked after the loop's hidden sleep. */
+const STATUS_CYCLE_MS = STATUS_MS + Math.max(...POLL_MS.hidden);
 
 const server = await createServer({ configFile: false, logLevel: 'error', server: { host: '127.0.0.1', port: 0, hmr: false } });
 await server.listen();
@@ -253,13 +256,13 @@ try {
             new MutationObserver(r => { w.paletteMutations.list += r.length; }).observe(document.querySelector('.command-palette-list')!, { childList: true, attributes: true, characterData: true, subtree: true });
             w.statusBefore = w.paletteFixture.calls.filter((c: string) => c === 'status').length;
           });
-          await page.waitForFunction(() => { const w = window as any; return w.paletteFixture.calls.filter((c: string) => c === 'status').length >= w.statusBefore + 3; }, undefined, { timeout: 8000 });
+          await page.waitForFunction(() => { const w = window as any; return w.paletteFixture.calls.filter((c: string) => c === 'status').length >= w.statusBefore + 3; }, undefined, { timeout: 4000 + 3 * STATUS_CYCLE_MS });
           assert.deepEqual(await page.evaluate(() => (window as any).paletteMutations), { status: 0, list: 0 }, 'three unchanged status cycles: no mutation');
           // A disabled entry's reason is not overwritten by the next refresh.
           await page.keyboard.type('nueva sesion'); await page.keyboard.press('Enter');
           const reason = await page.locator('.command-palette [role="status"]').textContent();
           assert.match(reason ?? '', /no disponible/);
-          await page.waitForFunction(() => { const w = window as any; return w.paletteFixture.calls.filter((c: string) => c === 'status').length >= w.statusBefore + 5; }, undefined, { timeout: 8000 });
+          await page.waitForFunction(() => { const w = window as any; return w.paletteFixture.calls.filter((c: string) => c === 'status').length >= w.statusBefore + 5; }, undefined, { timeout: 4000 + 2 * STATUS_CYCLE_MS });
           assert.equal(await page.locator('.command-palette [role="status"]').textContent(), reason);
           await page.keyboard.press('Escape'); await page.waitForFunction(() => !document.querySelector('dialog.command-palette[open]'));
         });

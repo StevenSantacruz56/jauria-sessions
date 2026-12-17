@@ -54,7 +54,7 @@ try {
         await page.locator('#session-list [data-session-id="open-0"]').click();
         // 1.4.0: a Terminada chosen from Historial opens the Historial view, never a pane.
         await page.locator('#history-view').waitFor();
-        assert.match(await page.locator('#history-state').innerText(), /Terminada · solo lectura/);
+        assert.match(await page.locator('#history-state').innerText(), /^Terminada · Se detuvo desde Jauría \(Terminar o apagado del runner\) · solo lectura/, '1.4.3: the header says how it ended');
         assert.equal(await paneSession(page), 'open-2', 'the pane keeps its working session');
         assert.deepEqual(await page.evaluate(() => (window as any).workbench.inputs), []);
       });

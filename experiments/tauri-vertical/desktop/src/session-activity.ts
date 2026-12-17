@@ -28,7 +28,8 @@ export type ActivityKind ='needs' | 'notice' | 'finished' | 'working' | 'idle' |
 export const activitySections: readonly { kind: ActivityKind; label: string }[] = [
   { kind: 'needs', label: 'Necesitan tu acción' },
   { kind: 'notice', label: 'Avisos' },
-  { kind: 'finished', label: 'Terminaron' },
+  // «Turno terminado» (1.4.3), not «Terminaron»: an agent that finished its turn is still open.
+  { kind: 'finished', label: 'Turno terminado' },
   { kind: 'working', label: 'En curso' },
   { kind: 'idle', label: 'En espera' },
   { kind: 'unreported', label: 'Sin estado del agente' },
@@ -93,6 +94,6 @@ export function agentActivity(session: WorkspaceSession, alert: Attention | unde
   if (pending.finished) return { kind: 'finished', label: 'Turno terminado', detail: state === 'working' ? `Trabaja de nuevo · ${working().toLowerCase()}` : alert?.reason ?? '' };
   if (state === 'working') return { kind: 'working', label: 'Trabajando', detail: working() };
   if (state === 'idle' || state === 'done') return { kind: 'idle', label: 'En espera',
-    detail: agent?.lastTurnMs != null ? `Último turno: ${turnDuration(agent.lastTurnMs)}` : agent?.turnInterrupted ? 'Último turno interrumpido' : 'Sin trabajo declarado' };
+    detail: agent?.lastTurnMs != null ? `Último turno: ${turnDuration(agent.lastTurnMs)}` : agent?.turnInterrupted ? 'Último turno cortado por un reinicio del runner' : 'Sin trabajo declarado' };
   return { kind: 'unreported', label: statusLabel(session.status), detail: 'Progreso no informado' };
 }

@@ -29,14 +29,14 @@ test('picker options (1.4.0): Abiertas with Sin confirmar, continuable Interrump
     session('e', 'Custodia', 'needs_attention'), session('f', 'Caída', 'interrupted'), session('g', 'Sin identidad', 'interrupted', 'codex'), session('h', 'Descartada', 'interrupted'), session('i', 'Liberada', 'released')];
   const rules = { retired: (id: string) => id === 'h', canContinue: (s: any) => s.kind === 'claude' };
   const options = m.sessionPickerOptions(sessions, 0, ['a', 'b'], true, rules);
-  assert.deepEqual(options.map((o: any) => [o.id, o.group]), [['', 'none'], ['e', 'open'], ['c', 'open'], ['b', 'open'], ['a', 'open'], ['i', 'interrupted'], ['f', 'interrupted'], [m.NEW_SESSION_OPTION, 'new']]);
+  assert.deepEqual(options.map((o: any) => [o.id, o.group]), [['', 'none'], ['e', 'open'], ['c', 'open'], ['b', 'open'], ['a', 'open'], ['f', 'interrupted'], [m.NEW_SESSION_OPTION, 'new']]);
   assert.equal(m.pickerGroupLabels.interrupted, 'Interrumpidas · se pueden continuar');
   assert.match(options.find((o: any) => o.id === 'e').detail, /^Sin confirmar — ocupa plaza/);
   assert.equal(options.find((o: any) => o.id === 'a').label, 'Plan · Claude Code · uno');
   assert.equal(options.find((o: any) => o.id === 'c').label, 'Codex', 'a title equal to the provider is not repeated');
   assert.equal(options.find((o: any) => o.id === 'a').selected, true);
   assert.equal(options.find((o: any) => o.id === 'b').disabled, true, 'visible in the other pane');
-  assert.equal(options.some((o: any) => o.id === 'd' || o.id === 'h' || o.id === 'g'), false, 'Terminadas and non-continuable Interrumpidas are not offered');
+  assert.equal(options.some((o: any) => o.id === 'd' || o.id === 'h' || o.id === 'g' || o.id === 'i'), false, 'Terminadas (1.4.3: a freed slot too) and non-continuable Interrumpidas are not offered');
   // Without split, only pane 1 blocks a choice from pane 2.
   assert.equal(m.sessionPickerOptions(sessions, 0, ['a', 'b'], false).find((o: any) => o.id === 'b').disabled, false);
   assert.equal(m.sessionPickerOptions(sessions, 1, ['a', 'b'], false).find((o: any) => o.id === 'a').disabled, true);

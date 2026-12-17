@@ -78,8 +78,15 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
   }
   const active = (s: State): boolean => !disposed && current === s;
   function stopTimer(): void { if (timer !== undefined) clearTimeout(timer); timer = undefined; }
+  // A hidden window does not poll the conversation; becoming visible reads it at once.
+  let pausedHidden = false;
+  const doc = document;
+  const hiddenWindow = () => typeof doc.visibilityState === 'string' && doc.visibilityState !== 'visible';
+  const onVisible = () => { if (!hiddenWindow() && pausedHidden) { pausedHidden = false; void refresh(); } };
+  if (typeof doc.addEventListener === 'function') doc.addEventListener('visibilitychange', onVisible);
   function schedule(): void {
     stopTimer(); if (disposed || !current || reading) return;
+    if (hiddenWindow()) { pausedHidden = true; return; }
     timer = setTimeout(() => { timer = undefined; void refresh(); }, 3000);
   }
   function accept(s: State): void {
@@ -143,7 +150,9 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
     const live = v?.turns.find(t => t.generation === v.generation && ['running', 'cancel_requested'].includes(t.status));
     stopButton.hidden=!live;
     stopButton.disabled = !s.online || s.busy || !live || live.status === 'cancel_requested' || s.stopIntent === live.turnId;
-    stopButton.textContent = live && (live.status === 'cancel_requested' || s.stopIntent === live.turnId) ? 'Cancelación solicitada' : 'Cancelar turno';
+    // Only on change: WebKit drops a click whose text node a repaint replaced between press and release.
+    const stopLabel = live && (live.status === 'cancel_requested' || s.stopIntent === live.turnId) ? 'Cancelación solicitada' : 'Cancelar turno';
+    if (stopButton.textContent !== stopLabel) stopButton.textContent = stopLabel;
     resumeButton.hidden = !v || !['closed', 'interrupted'].includes(v.status);
     resumeButton.disabled = !s.online || s.busy || !!s.pending || s.resumeIntent || !v?.hasNativeTurns || v.connectionStatus==='needs_attention';
     sendButton.disabled = !s.online || s.busy || !!s.pending || v?.status !== 'idle' || v?.acceptingTurns===false || !v?.nativeThreadId || (v?.connectionStatus!==undefined && v.connectionStatus!=='running') || !s.draft.trim();
@@ -283,6 +292,6 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
       }
       if (active(s)) paint();
     },
-    dispose() { if (disposed) return; disposed = true; epoch++; stopTimer(); current = null; cache.clear(); entryNodes.clear(); root.remove(); }
+    dispose() { if (disposed) return; disposed = true; epoch++; stopTimer(); if (typeof doc.removeEventListener === 'function') doc.removeEventListener('visibilitychange', onVisible); current = null; cache.clear(); entryNodes.clear(); root.remove(); }
   };
 }

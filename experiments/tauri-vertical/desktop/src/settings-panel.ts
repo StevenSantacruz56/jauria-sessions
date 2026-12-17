@@ -20,6 +20,8 @@ type Options = {
   notificationControls?: HTMLElement;
   /** Moved into «Acerca de y diagnóstico», keeping IDs and listeners (versions, restart, CLI check, diagnostic). */
   aboutControls?: HTMLElement;
+  /** 1.4.3: app and runner versions and commits, at the top of Configuración (the parent keeps its text). */
+  versionBlock?: HTMLElement;
   read: () => Promise<AppSettings>;
   save: (limit: number, pulsoAutoAccess?: boolean) => Promise<AppSettings>;
   getTheme: () => string;
@@ -245,6 +247,7 @@ export function mountSettings(options: Options): {
   messages.append(error, retry, status);
   footer.append(messages, closeButton);
   sessions.append(warning);
+  if (options.versionBlock) { options.versionBlock.hidden = false; content.append(options.versionBlock); }
   content.append(appearance); if (sidebar) content.append(sidebar);
   content.append(sessions, pulso, notices, about);
   form.append(heading, content, footer);

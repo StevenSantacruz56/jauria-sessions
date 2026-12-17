@@ -205,10 +205,10 @@ test('real browser: native replay is quiet, live survives archive errors, gaps r
         {index:2,kind:'output',data:btoa('archive\x07\x1b[6n')},
         {index:3,kind:'output',data:btoa('catchup\x1b[6n')}];
       const events:any[]=[{seq:1,sessionId:'native',kind:'provider',data:JSON.stringify({method:'jauria/terminalFrames',params:{generation,frames:frames.slice(0,2)}})}];
-      const inputs:any[]=[],afters:number[]=[];let evidence:any;let fail=false;let first=1;let archivedOnly=false;let pendingArchive:any[]=[];
+      const inputs:any[]=[],afters:number[]=[],geometries:string[]=[],resizes:any[]=[];let evidence:any;let fail=false;let first=1;let archivedOnly=false;let pendingArchive:any[]=[];
       const status=()=>structuredClone({pid:123,generation,terminalStreamVersion:1,normalTerminalVersion:1,sessions:[session],lastSeq:events.length});
       Object.defineProperty(document,'hasFocus',{value:()=>false});
-      w.nativeFixture={inputs,afters,snapshot:()=>evidence,
+      w.nativeFixture={inputs,afters,geometries,resizes,snapshot:()=>evidence,
         backfill(pending:boolean){
           const base=history.lastFrame;
           pendingArchive=[{index:base+1,kind:'output',data:btoa(`saved-${base}-A\x1b[6n`)},{index:base+2,kind:'output',data:btoa(`saved-${base}-B`)}];
@@ -226,7 +226,7 @@ test('real browser: native replay is quiet, live survives archive errors, gaps r
       w.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'}},async invoke(cmd:string,args:any){
         if(cmd==='connect_runner')return{dataDir:'/synthetic',socket:'/synthetic',status:status(),smoke:true};
         if(cmd==='probe_tools')return[];
-        if(cmd==='record_ui_evidence'){evidence=args.payload;return;}
+        if(cmd==='record_ui_evidence'){evidence=args.payload;const s=evidence.sessions?.[0];const g=s?`${s.cols}x${s.rows}`:'';if(g&&geometries.at(-1)!==g)geometries.push(g);return;}
         if(cmd==='plugin:window|set_badge_count')return;
         if(cmd==='runner_request'){
           const op=args.op;
@@ -238,7 +238,7 @@ test('real browser: native replay is quiet, live survives archive errors, gaps r
             return{ok:true,result:structuredClone({generation,frames:frames.filter(f=>f.index>after),gap:after+1<first?{firstFrame:after+1,lastFrame:first-1}:null,firstFrame:first,lastFrame:history.lastFrame,durableFrame:history.durableFrame,hasMore:false,session,history})};
           }
           if(op==='input'){inputs.push(args.args);return{ok:true,result:{}};}
-          if(op==='resize')return{ok:true,result:{rows:args.args.rows,cols:args.args.cols}};
+          if(op==='resize'){resizes.push({cols:args.args.cols,rows:args.args.rows,status:session.status});return{ok:true,result:{rows:args.args.rows,cols:args.args.cols}};}
           if(op==='telemetry')return{ok:true,result:{}};
           throw new Error(`Unexpected RPC ${op}`);
         }
@@ -275,6 +275,9 @@ test('real browser: native replay is quiet, live survives archive errors, gaps r
     await page.evaluate(()=>(window as any).nativeFixture.gap());
     await page.waitForFunction(()=>(window as any).nativeFixture.afters.includes(14));
     await page.waitForFunction(()=>document.querySelector('.session-state')?.textContent?.includes('Historial incompleto'));
+    // The runner's resize frame after the gap reaches xterm. While the session runs, the pane owns its size: any later
+    // fit (a layout change, a pending resize timer) takes it back to the pane, so the end of the test cannot expect 62×16.
+    await page.waitForFunction(()=>(window as any).nativeFixture.geometries.includes('62x16'));
     assert.equal(await page.locator('#connection-state').textContent(),'Conectado');
     assert.match(await page.locator('#notice-text').textContent()??'',/Vista desincronizada/);
     await page.locator('#dismiss-notice').click();
@@ -283,11 +286,25 @@ test('real browser: native replay is quiet, live survives archive errors, gaps r
     for(const until=Date.now()+1500;Date.now()<until;await page.waitForTimeout(100)) assert.doesNotMatch(await page.locator('#notice').isVisible() ? await page.locator('#notice-text').textContent()??'' : '',/desincronizada/,'a closed gap notice does not come back');
     assert.match(await page.locator('.session-state').first().textContent()??'',/Historial incompleto/);
     await page.evaluate(()=>(window as any).nativeFixture.finish());
-    await page.waitForFunction(()=>(window as any).nativeFixture.afters.includes(15));
+    // 1.4.3: the page after 14 brings the final state frame with the session closed, hasMore
+    // false and lastFrame 15 (durableFrame still behind): applied, the session leaves the poll.
+    await page.waitForFunction(()=>(window as any).nativeFixture.snapshot()?.sessions[0]?.status==='exited');
+    await page.waitForTimeout(1300);
+    assert.equal(await page.evaluate(()=>(window as any).nativeFixture.afters.includes(15)),false,'a closed session drained through lastFrame is not read again');
+    // Closed: its geometry is frozen. A layout change no longer fits it to the pane nor sends a resize to the runner.
+    const closed=await page.evaluate(()=>{const s=(window as any).nativeFixture.snapshot().sessions[0];return `${s.cols}x${s.rows}`;});
+    const resizesBefore=await page.evaluate(()=>(window as any).nativeFixture.resizes.length);
+    for(const width of [1180,1220]){await page.setViewportSize({width,height:800});await page.waitForTimeout(400);}
+    assert.equal(await page.evaluate(()=>{const s=(window as any).nativeFixture.snapshot().sessions[0];return `${s.cols}x${s.rows}`;}),closed,'a closed session is not refitted');
+    assert.equal(await page.evaluate(()=>(window as any).nativeFixture.resizes.length),resizesBefore,'no resize reaches a closed session');
+    const geometriesBefore=await page.evaluate(()=>(window as any).nativeFixture.geometries.length);
     await page.evaluate(()=>{(window as any).nativeFixture.checkpoint();(window as any).nativeFixture.archiveDuplicate();});
     await page.waitForFunction(()=>(window as any).nativeFixture.snapshot()?.renderedSeq===5);
     const result=await page.evaluate(()=>(window as any).nativeFixture.snapshot().sessions[0]);
-    assert.equal(result.status,'exited');assert.equal(result.cols,62);assert.equal(result.rows,16);
+    // Checkpoints cannot roll back: neither the status nor the geometry (the checkpoint says 4×3).
+    assert.equal(result.status,'exited');assert.equal(`${result.cols}x${result.rows}`,closed,'a checkpoint does not resize a closed session');
+    assert.deepEqual(await page.evaluate(n=>(window as any).nativeFixture.geometries.slice(n),geometriesBefore),[],'no geometry change after the session closed');
+    assert.ok(!(await page.evaluate(()=>(window as any).nativeFixture.geometries)).includes('4x3'),'the checkpoint geometry is never applied');
     assert.match(result.lastLines.join('\n'),/after-gap/);assert.doesNotMatch(result.lastLines.join('\n'),/archive|catchup/);
     assert.deepEqual(await page.evaluate(()=>(window as any).nativeFixture.inputs),[],'gap never injects provider input');
     await page.evaluate(()=>(window as any).nativeFixture.retire());
@@ -300,6 +317,50 @@ test('real browser: native replay is quiet, live survives archive errors, gaps r
   } finally {await browser.close();await server.close();}
 });
 
+
+/**
+ * 1.4.3: «Reconstruir vista» repaints under the opaque cover. Records, in the page, the cover coming and going
+ * in the first pane, whether it covered the whole terminal, whether the visible rows had changed between the click
+ * that started the rebuild and the cover (the repaint running past, visible; the cursor blink is not text) and how
+ * many row changes happened under it, and whether the viewport was at its last line when it left.
+ * The reference is taken at each click, in the capture phase (before the app's own handler): xterm paints in its own
+ * animation frame, so rows still catching up with text written earlier, or refitted when the pane menu opens, may
+ * change after this watch starts and before the rebuild; on a slow runner they did (CI run 49015015111). Those are
+ * not the rebuild's repaint and are no longer counted.
+ */
+type CoverRecord={ev:'added';text:string;covers:boolean;opaque:boolean;unchanged:boolean}|{ev:'removed';atBottom:boolean;rowsWhileCovered:number};
+const watchCover=(page:any)=>page.evaluate(()=>{
+  const w=window as any;const log:any[]=[];w.__coverLog=log;w.__coverObserver?.disconnect();
+  if(w.__coverClick)document.removeEventListener('click',w.__coverClick,true);
+  const pane=document.querySelector('.pane:nth-child(1)')!;let covered=false,rows=0,rowsBeforeCover=0;
+  const rowsText=()=>pane.querySelector('.xterm-rows')?.textContent??'';let initial=rowsText();
+  const inRows=(target:Node)=>!!pane.querySelector('.xterm-rows')?.contains(target);
+  const handle=(list:MutationRecord[])=>{for(const m of list){
+    for(const n of Array.from(m.addedNodes))if((n as HTMLElement).classList?.contains('history-cover')){const el=n as HTMLElement;covered=true;rows=0;const c=el.getBoundingClientRect(),t=el.parentElement!.getBoundingClientRect();log.push({ev:'added',text:el.querySelector('.history-cover-text')?.textContent??'',covers:c.width>=t.width-1&&c.height>=t.height-1,opaque:getComputedStyle(el).backgroundColor!=='rgba(0, 0, 0, 0)',unchanged:rowsBeforeCover===0&&rowsText()===initial});}
+    for(const n of Array.from(m.removedNodes))if((n as HTMLElement).classList?.contains('history-cover')){covered=false;const v=pane.querySelector('.xterm-viewport') as HTMLElement;log.push({ev:'removed',atBottom:v.scrollTop+v.clientHeight>=v.scrollHeight-1,rowsWhileCovered:rows});}
+    if(inRows(m.target as Node)){if(covered)rows++;else rowsBeforeCover++;}
+  }};
+  const observer=new MutationObserver(handle);
+  // The reference is the screen as the click that starts the rebuild finds it: earlier row changes (already delivered or still queued) are xterm's own.
+  w.__coverClick=()=>{handle(observer.takeRecords());if(covered)return;initial=rowsText();rowsBeforeCover=0;};
+  document.addEventListener('click',w.__coverClick,true);
+  observer.observe(pane,{childList:true,subtree:true,characterData:true});w.__coverObserver=observer;
+});
+const coverLog=(page:any):Promise<CoverRecord[]>=>page.evaluate(()=>(window as any).__coverLog);
+/** The rebuild happened under the cover: it came over the whole terminal before any repaint after the click, the rows changed only under it, and it left at the last line. */
+async function expectCoveredRebuild(page:any,what:string){
+  await page.waitForFunction(()=>((window as any).__coverLog as any[]).some(r=>r.ev==='removed'),undefined,{timeout:10000});
+  assert.equal(await page.locator('.pane:nth-child(1) .history-cover').count(),0,`${what}: no cover left`);
+  const log=await coverLog(page);
+  assert.deepEqual(log.map(r=>r.ev),['added','removed'],`${what}: one cover: ${JSON.stringify(log)}`);
+  const added=log[0] as Extract<CoverRecord,{ev:'added'}>,removed=log[1] as Extract<CoverRecord,{ev:'removed'}>;
+  assert.match(added.text,/^Reconstruyendo vista…$/,what);
+  assert.equal(added.covers,true,`${what}: over the whole terminal`);
+  assert.equal(added.opaque,true,`${what}: opaque`);
+  assert.equal(added.unchanged,true,`${what}: nothing was repainted between the click and the cover`);
+  assert.ok(removed.rowsWhileCovered>0,`${what}: the repaint happened under the cover`);
+  assert.equal(removed.atBottom,true,`${what}: the viewport is at the last line when the cover leaves`);
+}
 
 test('real browser: the gap notice closes for good, says the cause and «Reconstruir vista» repaints without sending input', {timeout:60000,skip:process.env.TERMINAL_STREAM_BROWSER !== '1'}, async()=>{
   const {chromium,webkit}=await import('playwright');
@@ -365,16 +426,21 @@ test('real browser: the gap notice closes for good, says the cause and «Reconst
     await page.waitForFunction(()=>String((window as any).rebuildFixture.snapshot()?.sessions[0].lastLines).includes('seis'));
     assert.doesNotMatch(await lines(),/uno|dos/,'the gap reset the parser');
     // Partial: the archive keeps 1–3, the ring 6; 4–5 are gone.
+    await watchCover(page);
     await rebuild();
     await page.waitForFunction(()=>document.querySelector('#notice-text')?.textContent?.includes('vista reconstruida con la salida que se conserva'));
+    await expectCoveredRebuild(page,'partial rebuild');
     await page.waitForFunction(()=>/uno.*dos.*seis/.test(String((window as any).rebuildFixture.snapshot()?.sessions[0].lastLines.join('|'))));
     assert.doesNotMatch(await lines(),/cuatro/);
     assert.match(await page.locator('.session-state').first().textContent()??'',/Historial incompleto/,'still partial');
     // Faithful: the archive now holds every frame.
     await page.evaluate(()=>(window as any).rebuildFixture.archiveRest());
     await page.waitForFunction(()=>(window as any).rebuildFixture.snapshot()?.renderedSeq===2);
+    await watchCover(page);
     await rebuild();
     await page.waitForFunction(()=>document.querySelector('#notice-text')?.textContent==='Nativa: vista reconstruida con toda la salida guardada.');
+    await expectCoveredRebuild(page,'faithful rebuild');
+    assert.equal(await page.locator('#notice-text').textContent(),'Nativa: vista reconstruida con toda la salida guardada.','the rebuild notice stays once the cover leaves');
     await page.waitForFunction(()=>/uno.*dos.*cuatro.*cinco.*seis/.test(String((window as any).rebuildFixture.snapshot()?.sessions[0].lastLines.join('|'))));
     await page.waitForFunction(()=>!document.querySelector('.session-state')?.textContent?.includes('Historial incompleto'));
     // A new hole shows the notice again.
@@ -466,17 +532,21 @@ test('real browser: a session trimmed by the runner shows one line, then its ret
       };
       await page.goto(server.resolvedUrls!.local[0]);
       await expectView(lazy?'catch-up through session_events':'global replay');
+      await watchCover(page);
       await page.locator('.pane:nth-child(1) .pane-menu > summary').click();
       await page.locator('.pane:nth-child(1) [data-action="rebuild"]').click();
+      await expectCoveredRebuild(page,'rolling rebuild');
       await page.waitForFunction(()=>document.querySelector('#notice-text')?.textContent==='Rodante: vista reconstruida con la salida guardada; la más antigua se descartó para seguir guardando la nueva.');
       await page.waitForFunction(line=>String((window as any).rollingFixture.snapshot()?.sessions[0].lastLines[0]).startsWith(line),line,{timeout:5000}).catch(async()=>assert.fail(`rebuild: the line is at the top: ${await lines()}`));
       await expectView('rebuild');
       // Codex review: after an explicit purge the rebuilt view opens with the purge line, not the rolling one.
       await page.evaluate(()=>{(window as any).rollingFixture.purge();(window as any).rollingFixture.slowLive(400);});
       await page.locator('#dismiss-notice').click().catch(()=>{});
+      await watchCover(page);
       await page.locator('.pane:nth-child(1) .pane-menu > summary').click();
       await page.locator('.pane:nth-child(1) [data-action="rebuild"]').click();
       await page.waitForFunction(()=>document.querySelector('#notice-text')?.textContent?.includes('vista reconstruida con la salida que se conserva'));
+      await expectCoveredRebuild(page,'rebuild with a late ring page (slowLive)');
       // The slow poll answers after the rebuild; the next poll proves it was handled. It must not start a
       // catch-up of a gap the rebuilt view already passed («Recuperando salida guardada…» over the notice).
       await page.waitForFunction(()=>(window as any).rollingFixture.slowSettled());

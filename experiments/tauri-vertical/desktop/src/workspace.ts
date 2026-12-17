@@ -10,6 +10,8 @@ export type WorkspaceSession = {
   pid?: number;
   rows: number;
   cols: number;
+  /** The runner's last state detail (exit code, cause); optional. */
+  detail?: { [key: string]: unknown } | null;
 };
 
 export type SessionFilter = 'all' | 'open' | 'activity' | 'attention' | 'closed';
@@ -49,7 +51,7 @@ export function matchesSession(session: WorkspaceSession, filter: SessionFilter,
   const allowed = filter === 'all' ? true
     : filter === 'open' ? value === 'open' || value === 'unconfirmed'
     : filter === 'activity' ? value !== 'ended'
-    : filter === 'attention' ? lifecycleIncident(session.status) && value !== 'ended'
+    : filter === 'attention' ? lifecycleIncident(session.status, session.detail) && value !== 'ended'
     : value === 'ended';
   if (!allowed) return false;
   const needle = normalize(query.trim());

@@ -118,8 +118,11 @@ try {
       assert.equal((await page.locator('.xterm-rows').textContent())?.split('b').length,2,'stale response cannot duplicate output');
       assert.equal(await page.locator('.pane-heading .session-state').first().textContent(),'Terminada','late snapshot cannot reopen a closed session');
       await choose(page,0,'foreground');
+      // 1.4.3: a closed session read through its final terminal_live page (closed in it,
+      // hasMore false, cursor at lastFrame) leaves the poll; it is not read again.
       await page.evaluate(()=>(window as any).priorityFixture.hold());
-      await page.waitForFunction(()=>(window as any).priorityFixture.waiting);
+      await page.waitForTimeout(2500);
+      assert.equal(await page.evaluate(()=>(window as any).priorityFixture.waiting),false,'a drained closed session is not polled again');
       await page.locator('#connect').click();
       await page.waitForFunction(()=>(window as any).priorityFixture.connectCount===2 && document.querySelector('#connection-state')?.textContent==='Conectado');
       await page.evaluate(()=>(window as any).priorityFixture.release());

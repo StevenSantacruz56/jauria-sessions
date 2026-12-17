@@ -79,6 +79,7 @@ export const shell = `
               <details id="history-menu" class="pane-menu history-menu"><summary aria-label="Más acciones del historial" title="Más acciones del historial">${icon('more')}</summary><div class="pane-menu-content"><button id="history-purge" type="button">Borrar salida guardada…</button><button id="history-compact" type="button">Compactar eventos…</button></div></details>
             </div>
             <p id="history-trimmed" class="history-trimmed" role="note" hidden></p>
+            <p id="history-omitted" class="history-trimmed history-omitted" role="note" hidden><span id="history-omitted-text"></span> <button id="history-load-all" type="button" class="quiet" title="Vuelve a pintar toda la salida guardada de esta sesión">Cargar todo</button></p>
             <p id="history-empty" class="history-empty" role="note" hidden></p>
             <div id="history-terminal" class="history-terminal" aria-label="Salida guardada, solo lectura"></div>
           </section>
@@ -95,12 +96,14 @@ export const shell = `
         <span class="status-spacer"></span>
         <span class="status-item status-connection"><span id="connection-dot" class="state-dot"></span><span id="connection-state" role="status">Conectando…</span><button id="connect" class="icon-button" aria-label="Reconectar" title="Reconectar">${icon('refresh')}</button></span>
         <span id="terminal-size" class="status-item terminal-size" title="Columnas × filas del terminal del panel enfocado">—</span>
+        <span id="status-version" class="status-item status-version"></span>
         <button id="telemetry-summary" type="button" class="status-item" aria-haspopup="dialog" title="Total de Jauría: sesiones abiertas, runner e interfaz. La CPU es el porcentaje de todo el equipo; entre paréntesis, la parte de las sesiones. Pulsa para ver el detalle en Uso y recursos.">Jauría · CPU — · RAM —</button>
       </footer>
     </main>
   </div>
   <div id="settings-templates" hidden>
     <div id="settings-notifications" class="settings-notifications"><div class="settings-dialog-row"><div class="settings-row-copy"><span class="settings-row-label">Avisos de macOS</span><p id="native-notification-status" class="settings-row-help settings-wrap" role="status">Desactivados. Se piden cada vez que abres Jauría.</p></div><button id="enable-native-notifications" type="button" class="secondary">Activar avisos de macOS…</button></div><p class="settings-dialog-help">Solo mientras Jauría está abierta y sin sonido. El aviso no incluye nombres, rutas ni texto del terminal. Un clic en él abre esa sesión, o la lista de avisos si son varias. macOS no le dice a Jauría si los muestra: si no los ves, revisa Ajustes del Sistema → Notificaciones → Jauría.</p></div>
+    <div id="settings-version" class="settings-version" role="group" aria-label="Versión de Jauría y del runner"><p id="version-app" class="settings-version-line">Jauría ${appVersion}</p><p id="version-runner" class="settings-version-line">Runner: sin consultar</p><p id="version-mismatch" class="settings-dialog-warning" hidden></p></div>
     <div id="settings-about-controls" class="settings-about-controls">
       <p id="runner-state" class="settings-dialog-help">Servicio de sesiones (runner): sin consultar</p>
       <p id="runner-upgrade" class="settings-dialog-warning" hidden></p>

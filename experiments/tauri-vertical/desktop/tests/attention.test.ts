@@ -30,7 +30,7 @@ try {
     const first = a.list(sessions);
     assert.deepEqual(first.map((item: { id: string }) => item.id), ['crash', 'boot', 'custody'], 'a dismissed one is never an alert');
     assert.equal(first.every((item: { unseen: boolean }) => !item.unseen), true);
-    assert.match(first.find((item: { id: string }) => item.id === 'boot').reason, /Interrumpida · No llegó a iniciarse/);
+    assert.match(first.find((item: { id: string }) => item.id === 'boot').reason, /Interrumpida · No se inició/);
     // Opening one acknowledges only that one.
     a.see(first.filter((item: { id: string }) => item.id === 'crash'));
     assert.deepEqual(a.list(sessions).map((item: { id: string }) => item.id), ['boot', 'custody']);

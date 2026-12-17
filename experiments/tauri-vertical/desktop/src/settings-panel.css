@@ -108,3 +108,7 @@
 .settings-diagnostic-actions { display: flex; align-items: center; gap: 12px; margin-top: 8px; }
 .settings-diagnostic-actions .settings-dialog-help { margin-top: 0; }
 #runner-state { color: var(--text); }
+/* 1.4.3: versions first in Configuración (app and runner, with their commits). */
+.settings-version { display: flex; flex-direction: column; gap: 2px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+.settings-version-line { margin: 0; font-size: 12px; font-variant-numeric: tabular-nums; }
+.settings-version .settings-dialog-warning { margin: 6px 0 0; }

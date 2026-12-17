@@ -118,6 +118,22 @@ try {
         assert.deepEqual(await page.evaluate(() => (window as any).workbench.links.map((l: any) => l.projectId)), ['p0', 'p1']);
       });
 
+      await t.test('a refresh between press and release does not swallow «Abrir sesión» (WebKit drops a click whose text was rewritten)', async () => {
+        const page = await open(); await openDialog(page);
+        // Any repaint (a status poll, window focus or blur) while the pointer is held, as under load.
+        async function heldClick(selector: string) {
+          const box = (await page.locator(selector).boundingBox())!;
+          await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2); await page.mouse.down();
+          await page.evaluate(() => window.dispatchEvent(new Event('blur'))); await page.mouse.up();
+        }
+        assert.equal(await page.locator('input[name=provider][value=claude]').isChecked(), true);
+        await heldClick('#new-terminal-status');
+        assert.equal(await page.locator('input[name=provider][value=terminal]').isChecked(), true, 'the tool label keeps its click too');
+        await heldClick('#start-session');
+        await page.locator('#new-session-dialog[open]').waitFor({ state: 'detached', timeout: 5000 });
+        assert.equal(await startCalls(page), 1);
+      });
+
       await t.test('no slots: the exact reason sits beside the disabled button; Claude in the same folder is a warning', async () => {
         const page = await open({ limit: 3 }); await openDialog(page);
         await wb(page, "w.nextDirectory='/synthetic/open-0'"); await page.getByRole('button', { name: 'Elegir otra carpeta…', exact: true }).click();

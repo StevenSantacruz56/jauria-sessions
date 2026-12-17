@@ -280,6 +280,9 @@ kbd { font-family: inherit; font-size: 11px; font-weight: 400; color: var(--dim)
 .agent-indicator[data-tone="working"] { color: var(--state-working); }
 .agent-indicator[data-tone="attention"] { color: var(--state-attention); }
 .agent-indicator[data-tone="ready"] { color: var(--state-ready); }
+/* 1.4.3: an Interrumpida keeps its empty ring in amber; a freed slot (Liberar plaza, Terminada) is a half-filled grey ring. Shape stays the activity's. */
+.session-item[data-status="interrupted"] .agent-indicator[data-shape="ring"] { color: var(--state-attention); }
+.session-item[data-status="released"] .agent-indicator[data-shape="ring"] { background: linear-gradient(90deg, currentColor 50%, transparent 50%); }
 /* Five shapes in one 12px box: the state never depends on colour alone. */
 .agent-indicator[data-shape="spinner"] { width: 11px; height: 11px; border: 1.6px solid var(--selected); border-top-color: currentColor; border-right-color: currentColor; }
 .agent-indicator[data-shape="halo"] { background: radial-gradient(circle, currentColor 0 2.6px, transparent 3.1px); box-shadow: inset 0 0 0 1.5px color-mix(in srgb, currentColor 45%, transparent); }
@@ -298,6 +301,9 @@ kbd { font-family: inherit; font-size: 11px; font-weight: 400; color: var(--dim)
 .state-dot[data-state="attention"], .state-dot[data-state="waiting"], .state-dot[data-state="needs_attention"], .state-dot[data-state="starting"] { background: var(--state-attention); }
 .state-dot[data-state="error"], .state-dot[data-state="failed"], .state-dot[data-state="offline"] { background: var(--error); }
 .state-dot[data-state="closed"], .state-dot[data-state="stopped"], .state-dot[data-state="exited"] { background: transparent; box-shadow: inset 0 0 0 1.5px var(--state-paused); }
+/* 1.4.3: an Interrumpida (ended without being asked) is an amber ring, not the filled amber of custody in doubt; a freed slot is a half-filled grey (the person's own action). */
+.state-dot[data-state="interrupted"] { background: transparent; box-shadow: inset 0 0 0 1.5px var(--state-attention); }
+.state-dot[data-state="released"] { background: linear-gradient(90deg, var(--state-paused) 50%, transparent 50%); box-shadow: inset 0 0 0 1.5px var(--state-paused); }
 
 /* Footer: two fixed rows that open dialogs (Uso y recursos, Configuración); it never changes height. */
 .sidebar-footer { display: flex; flex-direction: column; gap: 1px; flex: 0 0 auto; padding: 6px 8px 8px; border-top: 1px solid var(--border); }
@@ -405,6 +411,7 @@ h1 { font-size: 16px; line-height: 1.4; letter-spacing: -.02em; font-weight: 600
 .session-state[data-state="running"], .session-state[data-state="working"] { color: var(--terminal-working); }
 .session-state[data-state="blocked"], .session-state[data-state="error"], .session-state[data-state="failed"] { color: var(--terminal-error); }
 .session-state[data-state="done"] { color: var(--terminal-ready); }
+.session-state[data-state="interrupted"] { color: var(--terminal-attention); }
 .session-state[data-state="starting"], .session-state[data-state="waiting"], .session-state[data-state="attention"], .pane-status[data-activity="needs"] .session-state, .pane-status[data-activity="notice"] .session-state { color: var(--terminal-attention); }
 .pane-heading .icon-button, .pane-menu summary { width: 24px; min-height: 24px; height: 24px; padding: 4px; color: var(--terminal-muted); }
 .pane-heading .icon-button:hover:not(:disabled), .pane-menu summary:hover { background: var(--terminal-hover); color: var(--terminal-text); }
@@ -697,3 +704,16 @@ html[data-theme="dark"] .brand-dark { display: block; }
 .history-empty { margin: 16px 24px 0; color: var(--muted); font-size: 13px; max-width: 64ch; }
 .history-empty[hidden] { display: none; }
 @media (max-width: 760px) { .history-trimmed, .history-empty { margin-inline: 16px; } }
+
+/* 1.4.3: opaque cover over a terminal while its saved history is replayed underneath (never display:none,
+   so geometry and fit stay); it leaves in one paint with the viewport at the last line. */
+.history-cover { position: absolute; inset: 0; z-index: 20; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; background: var(--terminal); color: var(--terminal-muted); font-size: 12px; }
+.history-cover-text { margin: 0; }
+.history-cover-show[hidden] { display: none; }
+.history-omitted button { margin-left: 4px; }
+/* The cover stays inside its terminal: the recovery card of an Interrumpida (z-index 8 in the pane) remains above it. */
+.terminal-view { isolation: isolate; }
+/* 1.4.3: the app version in the status bar, discreet; an amber dot when the runner differs. Hidden where the bar is tight. */
+.status-version { color: var(--dim); }
+.status-version[data-mismatch="true"]::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--state-attention); }
+@media (max-width: 1199px) { .status-version { display: none; } }

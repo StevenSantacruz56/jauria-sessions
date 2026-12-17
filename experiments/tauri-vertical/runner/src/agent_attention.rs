@@ -435,26 +435,33 @@ impl Attention {
         }
     }
 
-    /// The person asked to stop this PTY session (Terminar, `stop` RPC). Its
-    /// `stopped` end then raises no `ended`: they caused it and the client
-    /// already confirms it. Runner shutdown does not call this, so an orderly
-    /// restart still leaves `ended` for every session it stopped.
+    /// The person asked to stop this session (Terminar, `stop` RPC). Structured
+    /// Codex reads it at its end; a PTY end no longer needs it: its published
+    /// status already carries the cause (see `process_ended`).
     pub fn stop_requested(&self, id: &str) {
         lock(&self.inner).stop_requested.insert(id.to_owned());
     }
 
-    /// A PTY child's wait result was published. Only confirmed final statuses
-    /// raise `ended`; needs_attention keeps its own session status cause.
+    /// A PTY child's wait result was published. Confirmed ends close the turn
+    /// and retire «needs»; needs_attention keeps its own session status cause.
+    /// The published status says who ended it (runner.rs `StopCause`, decided
+    /// under the child's lifecycle mutex), so the alert follows from it rather
+    /// than from the earlier `stop_requested` record:
+    /// - `exited`/`failed`: the process ended on its own: `ended`.
+    /// - `stopped`: only Terminar produces it: not news.
+    /// - `interrupted`: cut by the runner's shutdown: not news either; the
+    ///   window lists it under Interrumpidas.
     pub fn process_ended(&self, id: &str, status: &str) {
         let now = (self.clock)();
         let mut m = lock(&self.inner);
         // Sealed first: a reader still draining after finish cannot reopen it.
         // A reader that already closed cannot emit again: nothing to seal.
         if !m.drained.remove(id) { m.sealed.insert(id.to_owned()); }
-        let requested = m.stop_requested.remove(id);
-        let confirmed = matches!(status, "exited" | "stopped" | "failed");
-        // A stop the person asked for is not news; earlier unseen alerts stay.
-        let alert = confirmed && !(requested && status == "stopped");
+        // Consumed either way, so a stale request never outlives its session.
+        m.stop_requested.remove(id);
+        let confirmed = matches!(status, "exited" | "stopped" | "failed" | "interrupted");
+        // Earlier unseen alerts stay in every case.
+        let alert = matches!(status, "exited" | "failed");
         if !alert && !m.records.contains_key(id) { return; }
         let record = self.entry(&mut m, id);
         record.close_turn(now, true);
@@ -483,14 +490,16 @@ impl Attention {
         self.touch(&mut m, id);
     }
 
-    /// Structured Codex: the connection's final state was stored. Same rules
-    /// as a PTY end (`stop_requested` included), without the PTY seal.
+    /// Structured Codex: the connection's final state was stored. A stop the
+    /// person asked for (`stop_requested`) is not news; `interrupted` (the
+    /// runner's shutdown, decided by `Control::resolve_stop`) closes it without
+    /// `ended` and retires «needs», as a PTY end. No PTY seal.
     pub fn structured_ended(&self, id: &str, status: &str) {
         let now = (self.clock)();
         let mut m = lock(&self.inner);
         let requested = m.stop_requested.remove(id);
-        let confirmed = matches!(status, "exited" | "stopped" | "failed");
-        let alert = confirmed && !(requested && status == "stopped");
+        let confirmed = matches!(status, "exited" | "stopped" | "failed" | "interrupted");
+        let alert = matches!(status, "exited" | "failed") || (status == "stopped" && !requested);
         if !alert && !m.records.contains_key(id) { return; }
         let record = self.entry(&mut m, id);
         if confirmed { record.finished_process = true; record.supersede(Kind::Needs); }
@@ -862,7 +871,8 @@ mod tests {
         assert_eq!((v["turnInterrupted"].as_bool(), v["lastTurnMs"].as_u64(), v["turnOpen"].as_bool()), (Some(true), Some(4200), Some(false)));
         assert!(v["state"].is_null());
         assert_eq!(v["pending"]["ended"], json!({"seq":1}));
-        for status in ["stopped", "failed"] { a.process_ended(status, status); assert!(agent(&a, status)["pending"]["ended"].is_object()); }
+        a.process_ended("failed", "failed");
+        assert!(agent(&a, "failed")["pending"]["ended"].is_object());
         // Uncertain custody: no ended alert, and no record invented for it.
         a.process_ended("u", "needs_attention");
         assert!(a.snapshot("u").is_none());
@@ -887,17 +897,45 @@ mod tests {
         a.process_ended("f", "stopped");
         let v = agent(&a, "f");
         assert_eq!(v["pending"].as_object().unwrap().keys().collect::<Vec<_>>(), ["finished"]);
-        // The request is consumed: a later stop by shutdown (no request) is news again.
-        a.pty("f", &[(Bell, Some(3))]);
-        a.process_ended("f", "stopped");
-        assert!(agent(&a, "f")["pending"]["ended"].is_object());
         // A requested stop that ends otherwise (the process exited first, or failed) still alerts.
         a.stop_requested("x");
         a.process_ended("x", "failed");
         assert!(agent(&a, "x")["pending"]["ended"].is_object());
-        // Runner shutdown never calls stop_requested: its stopped sessions keep `ended`.
+        a.stop_requested("e");
+        a.process_ended("e", "exited");
+        assert!(agent(&a, "e")["pending"]["ended"].is_object());
+        // The published status is the cause: only Terminar ends a PTY `stopped`,
+        // even when its record was not there (or was consumed) in time.
         a.process_ended("s", "stopped");
-        assert!(agent(&a, "s")["pending"]["ended"].is_object());
+        assert!(a.snapshot("s").is_none());
+    }
+
+    #[test]
+    fn a_session_cut_by_the_runner_shutdown_is_a_confirmed_end_without_ended() {
+        let fake = Fake::new();
+        let a = memory(&fake);
+        // Working and waiting for the person when the runner shut down.
+        a.pty("i", &[(State(Working), Some(1)), (State(Blocked), Some(2))]);
+        assert_eq!(agent(&a, "i")["pending"]["needs"]["seq"], 1);
+        fake.advance(1000);
+        a.process_ended("i", "interrupted");
+        let v = agent(&a, "i");
+        assert!(v["pending"].get("ended").is_none(), "no «terminó» for a shutdown: {v}");
+        assert!(v["pending"].get("needs").is_none(), "a dead process cannot be waiting for the person: {v}");
+        assert_eq!((v["turnOpen"].as_bool(), v["turnInterrupted"].as_bool()), (Some(false), Some(true)));
+        assert!(v["state"].is_null());
+        // An earlier unseen finish stays.
+        a.pty("d", &[(State(Working), Some(1)), (State(Done), Some(2))]);
+        a.process_ended("d", "interrupted");
+        assert_eq!(agent(&a, "d")["pending"].as_object().unwrap().keys().collect::<Vec<_>>(), ["finished"]);
+        // A quiet session cut by the shutdown leaves no record.
+        a.process_ended("q", "interrupted");
+        assert!(a.snapshot("q").is_none());
+        // Uncertain custody after a shutdown stop (survivors, wait error, reader
+        // still draining) is needs_attention: «needs» stays.
+        a.pty("u", &[(State(Blocked), Some(1))]);
+        a.process_ended("u", "needs_attention");
+        assert_eq!(agent(&a, "u")["pending"]["needs"]["seq"], 1);
     }
 
     #[test]
@@ -914,6 +952,15 @@ mod tests {
         assert!(a.snapshot("c3").is_none());
         a.structured_ended("c4", "stopped");
         assert!(agent(&a, "c4")["pending"]["ended"].is_object());
+        // Runner shutdown: interrupted, no ended, «needs» retired, earlier alerts kept.
+        a.permission("c7", "00000000-0000-4000-8000-00000000000a", 2);
+        a.pty("c7", &[(State(Blocked), Some(1))]);
+        a.structured_ended("c7", "interrupted");
+        let v = agent(&a, "c7");
+        assert!(v["pending"].get("ended").is_none() && v["pending"].get("needs").is_none(), "{v}");
+        assert!(v["pending"]["permission"].is_object());
+        a.structured_ended("c8", "interrupted");
+        assert!(a.snapshot("c8").is_none());
         // Custody in doubt is not a confirmed end.
         a.structured_ended("c5", "needs_attention");
         assert!(a.snapshot("c5").is_none());

@@ -87,7 +87,7 @@ test('state grouping reuses the activity sections in their priority order', () =
   const kinds: Record<string, ActivityKind> = { a: 'idle', b: 'working', c: 'needs', d: 'unreported', e: 'notice', f: 'finished' };
   const groups = groupAgents(Object.keys(kinds).map(id => session(id)), 'state', id => kinds[id]);
   assert.deepEqual(groups.map(g => [g.kind, g.name]), [
-    ['needs', 'Necesitan tu acción'], ['notice', 'Avisos'], ['finished', 'Terminaron'], ['working', 'En curso'], ['idle', 'En espera'], ['unreported', 'Sin estado del agente'],
+    ['needs', 'Necesitan tu acción'], ['notice', 'Avisos'], ['finished', 'Turno terminado'], ['working', 'En curso'], ['idle', 'En espera'], ['unreported', 'Sin estado del agente'],
   ]);
 });
 

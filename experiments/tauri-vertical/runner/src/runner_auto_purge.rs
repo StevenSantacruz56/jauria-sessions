@@ -84,7 +84,7 @@ impl Runner {
             // long (many interleaved ranges) waits: the archive writer of live
             // sessions gives up a busy write after 2 s. It is tried again when a
             // session ends (or at the backup check); younger victims go meanwhile.
-            if deadline.is_none() && self.has_live_sessions() && self.db.lock().unwrap().purge_ranges(&id)? > LIVE_MAX_RANGES {
+            if deadline.is_none() && self.has_live_sessions() && self.too_many_ranges(&id)? {
                 self.retention.mark_failed(&id); continue;
             }
             #[cfg(test)]
@@ -93,6 +93,11 @@ impl Runner {
             // Rechecked under the gate: set_history_auto_purge(false) holds it while
             // it answers, so once it answered no victim can be purged.
             if self.quitting.load(Ordering::Acquire) || !self.settings.history_auto_purge() { return Ok(pass); }
+            // Rechecked under the gate too: start, resume_native and start_codex take
+            // it, so a session admitted after the unlocked check is live by now.
+            if deadline.is_none() && self.has_live_sessions() && self.too_many_ranges(&id)? {
+                self.retention.mark_failed(&id); continue;
+            }
             // A batch or checkpoint in flight: never wait here, try the next one.
             // Its final checkpoint signals the worker again.
             if self.terminal_streams.ensure_purgeable(&id).is_err() { draining = true; continue; }
@@ -126,10 +131,16 @@ impl Runner {
         Ok(pass)
     }
 
-    /// A native session of this generation not yet final, or a running Codex worker.
+    /// A native session of this generation not yet final, or a Codex worker
+    /// that has not finished its work (`CodexJob::live`).
     fn has_live_sessions(&self) -> bool {
         self.terminal_streams.sessions().iter().any(|s| !s["status"].as_str().is_some_and(crate::storage::final_status))
-            || self.codex_jobs.lock().unwrap().values().any(|job| !job.worker.is_finished())
+            || self.codex_jobs.lock().unwrap().values().any(CodexJob::live)
+    }
+
+    /// A victim whose purge would hold the store too long while sessions are live.
+    fn too_many_ranges(&self, id: &str) -> Result<bool> {
+        Ok(self.db.lock().unwrap().purge_ranges(id)? > LIVE_MAX_RANGES)
     }
 
     /// `retention.automaticPurge` is the effective setting (Store does not know
@@ -359,6 +370,86 @@ mod tests {
             assert!(r.auto_purge_pass()?.sessions >= 1);
         }
         assert_eq!(saved(&r, "victim"), 0);
+        Ok(())
+    }
+
+    /// A victim with LIVE_MAX_RANGES + 5 purged ranges: its output interleaved
+    /// row by row with a session that is running in the store but not live
+    /// here (no stream, no worker), so it is never a candidate itself.
+    fn costly_victim(r: &Runner) -> Result<()> {
+        let mut db = r.db.lock().unwrap();
+        db.insert(&json!({"id":"noise","title":"noise","kind":"fixture","status":"running","rows":24,"cols":80}))?;
+        db.insert(&json!({"id":"victim","title":"victim","kind":"fixture","status":"running","rows":24,"cols":80}))?;
+        for _ in 0..(LIVE_MAX_RANGES + 5) { db.output("victim", "QUJD")?; db.output("noise", "QUJD")?; }
+        db.state("victim", "exited", json!({}))?;
+        assert_eq!(db.purge_ranges("victim")?, LIVE_MAX_RANGES + 5);
+        Ok(())
+    }
+
+    /// R2-B1: a session admitted between the unlocked live check and the gate
+    /// (start/resume_native/start_codex hold `mutations`) is seen under the gate.
+    #[test]
+    fn a_session_admitted_before_the_gate_still_holds_back_a_costly_victim() -> Result<()> {
+        let (_tmp, r) = fixture()?;
+        costly_victim(&r)?;
+        pressure(&r)?;
+        assert!(!r.has_live_sessions());
+        let weak = Arc::downgrade(&r);
+        let once = AtomicBool::new(false);
+        *r.test_hooks.before_victim_gate.lock().unwrap() = Some(Box::new(move || {
+            if once.swap(true, Ordering::AcqRel) { return; }
+            let r = weak.upgrade().unwrap();
+            let live = json!({"id":"late","title":"late","kind":"fixture","status":"running","rows":24,"cols":80});
+            r.db.lock().unwrap().insert_native(&live).unwrap();
+            r.terminal_streams.register(live).unwrap();
+        }));
+        let pass = r.auto_purge_pass()?;
+        assert_eq!(pass.sessions, 0, "the costly victim waits once a session is live");
+        assert_eq!(saved(&r, "victim"), LIVE_MAX_RANGES + 5);
+        assert!(r.retention.failed("victim"), "retried when a session ends");
+        *r.test_hooks.before_victim_gate.lock().unwrap() = None;
+        r.terminal_streams.finish("late", "exited", json!({"exitCode":0}));
+        let until = Instant::now() + Duration::from_secs(5);
+        while r.db.lock().unwrap().session("late")?.unwrap()["status"] != "exited" {
+            assert!(Instant::now() < until, "final checkpoint not persisted");
+            thread::sleep(Duration::from_millis(20));
+        }
+        r.retention.finished();
+        pressure(&r)?;
+        r.auto_purge_pass()?;
+        assert_eq!(saved(&r, "victim"), 0);
+        Ok(())
+    }
+
+    /// R2-B2: a Codex worker that finished its work signals retention before its
+    /// thread returns; the pass it wakes must not count it as live.
+    #[test]
+    fn a_codex_worker_done_but_not_yet_returned_is_not_live() -> Result<()> {
+        let (_tmp, r) = fixture()?;
+        costly_victim(&r)?;
+        pressure(&r)?;
+        let (control, _rx) = crate::codex_runtime::channel(1);
+        let done = Arc::new(AtomicBool::new(false));
+        let (release, hold) = mpsc::channel::<()>();
+        let (started, running) = mpsc::channel::<()>();
+        let flag = done.clone();
+        let worker = thread::spawn(move || { let _ = started.send(()); let _ = hold.recv(); flag.store(true, Ordering::Release); let _ = hold.recv(); });
+        r.codex_jobs.lock().unwrap().insert("cx".into(), CodexJob { control, worker, done });
+        running.recv_timeout(Duration::from_secs(5)).expect("worker started");
+        assert!(r.has_live_sessions(), "a working worker is live");
+        assert_eq!(r.auto_purge_pass()?.sessions, 0);
+        assert!(r.retention.failed("victim"));
+        // Done, and still inside its closure.
+        release.send(())?;
+        let until = Instant::now() + Duration::from_secs(5);
+        while !r.codex_jobs.lock().unwrap()["cx"].done.load(Ordering::Acquire) { assert!(Instant::now() < until); thread::sleep(Duration::from_millis(5)); }
+        assert!(!r.codex_jobs.lock().unwrap()["cx"].worker.is_finished());
+        assert!(!r.has_live_sessions(), "done means not live, before is_finished()");
+        r.retention.finished();
+        assert_eq!(r.auto_purge_pass()?.sessions, 1);
+        assert_eq!(saved(&r, "victim"), 0);
+        drop(release);
+        r.codex_jobs.lock().unwrap().remove("cx").unwrap().worker.join().unwrap();
         Ok(())
     }
 

@@ -131,6 +131,31 @@ try {
         assert.equal(await page.locator('#session-list .session-item[data-session-id="crash-claude"]').count(), 1, 'continued: Terminada');
       });
 
+      await t.test('1.4.3: cut by the runner shutdown → Interrumpidas with its cause, Continuar and no bell; a freed slot is Terminada', async () => {
+        const page = await open({ open: 1, closed: 0, nativeResume: true, bindings: ['shut-claude'], sessions: [
+          { id: 'shut-claude', title: 'Claude apagada', kind: 'claude', cwd: '/synthetic/shut', status: 'interrupted', pid: 51, detail: { exitCode: 1, signaled: true, wait: 'Killed: 9', cause: 'shutdown' } },
+          { id: 'freed', title: 'Plaza liberada', kind: 'claude', cwd: '/synthetic/freed', status: 'released', pid: 52 },
+          { id: 'never', title: 'No arrancó', kind: 'terminal', cwd: '/synthetic/never', status: 'failed', detail: { reason: 'spawn' } },
+        ] });
+        assert.deepEqual(await listIds(page, '.session-group-interrupted .session-item'), ['never', 'shut-claude']);
+        assert.equal(await page.locator('.session-group-interrupted .session-item[data-session-id="shut-claude"]').getAttribute('data-status'), 'interrupted');
+        const bell = await page.evaluate(() => (document.querySelector('#session-list .session-item[data-session-id="shut-claude"]') as HTMLElement).dataset.attention);
+        assert.equal(bell, 'false', 'a shutdown is not an alert');
+        assert.equal(await page.evaluate(() => (document.querySelector('#session-list .session-item[data-session-id="never"]') as HTMLElement).dataset.attention), 'true', 'a failure still is');
+        await page.locator('#session-list .session-item[data-session-id="shut-claude"]').click();
+        const recovery = page.locator('.pane:nth-child(1) .pane-recovery');
+        await recovery.waitFor();
+        assert.match(await recovery.innerText(), /Interrumpida por apagado del runner/);
+        assert.equal(await recovery.locator('[data-recovery="primary"]').innerText(), 'Continuar conversación');
+        await page.locator('#session-list .session-item[data-session-id="never"]').click();
+        await page.waitForFunction(() => /No se inició/.test(document.querySelector('.pane:nth-child(1) .pane-recovery')?.textContent ?? ''));
+        await page.locator('button[data-filter="closed"]').click();
+        assert.deepEqual(await listIds(page, '#session-list .session-item'), ['freed']);
+        await page.locator('#session-list .session-item[data-session-id="freed"]').click();
+        await page.locator('#history-view').waitFor();
+        assert.match(await page.locator('#history-state').innerText(), /^Terminada · Se liberó la plaza · solo lectura/);
+      });
+
       await t.test('no free slot: Continuar conversación says why and starts nothing', async () => {
         const page = await open({ ...lifecycle, limit: 2 });
         await page.locator('#session-list .session-item[data-session-id="crash-claude"]').click();
@@ -305,7 +330,7 @@ try {
         await page.locator('#history-view').waitFor();
         assert.equal(await page.locator('#panes').isVisible(), false);
         assert.equal(await page.locator('#history-title').innerText(), 'Historial 1');
-        assert.match(await page.locator('#history-state').innerText(), /^Terminada · solo lectura/);
+        assert.match(await page.locator('#history-state').innerText(), /^Terminada · Terminó por su cuenta · solo lectura/, '1.4.3: the header says how it ended');
         assert.equal(await page.locator('#history-terminal .terminal-view').count(), 1);
         assert.deepEqual([await paneSession(page, 1), await paneSession(page, 2)], ids, 'never placed in a pane');
         assert.equal(await focusIn(page), 'history-back');

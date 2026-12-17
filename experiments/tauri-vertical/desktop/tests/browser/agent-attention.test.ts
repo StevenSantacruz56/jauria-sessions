@@ -123,7 +123,7 @@ async function install(page: Page, options: Options) {
           if (w.agentFixture.holdListener) await new Promise<void>(resolve => { w.agentFixture.releaseListener = resolve; });
           if (request.event === 'actionPerformed') w.agentFixture.clickChannel = request.handler; return;
         }
-        if (cmd === 'plugin:window|unminimize' || cmd === 'plugin:window|set_focus') { calls.push(cmd); return; }
+        if (cmd === 'plugin:window|show' || cmd === 'plugin:window|unminimize' || cmd === 'plugin:window|set_focus') { calls.push(cmd); return; }
         if (cmd === 'pulso_request' && options.pulso) {
           const { op } = request;
           const empty = { items: [], totalCount: 0, hasMore: false, nextCursor: 0 };
@@ -511,7 +511,9 @@ try {
           assert.doesNotMatch(JSON.stringify(sent), /background|foreground|synthetic/, 'no session data in the notice');
           await fx(page, `f.focus(true); f.clickNotice(0);`);
           await page.waitForFunction(() => document.querySelector('.pane-heading')?.textContent?.includes('Claude background'));
-          assert.ok((await page.evaluate(() => (window as any).agentFixture.calls)).includes('plugin:window|set_focus'));
+          // A closed window is only hidden: show, then unminimize, then focus, before the session opens.
+          const raise = (await page.evaluate(() => (window as any).agentFixture.calls as string[])).filter(c => c.startsWith('plugin:window|'));
+          assert.deepEqual(raise, ['plugin:window|show', 'plugin:window|unminimize', 'plugin:window|set_focus']);
           // Two sessions in one batch: the click opens the alerts list.
           await fx(page, `f.focus(false); window.dispatchEvent(new Event('blur')); f.raise('foreground','notify',null); f.raise('background','notify',null);`);
           await page.waitForFunction(() => (window as any).agentFixture.notices.length === 2, undefined, { timeout: 5000 });

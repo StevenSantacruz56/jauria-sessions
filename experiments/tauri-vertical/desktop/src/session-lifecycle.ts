@@ -1,13 +1,15 @@
 /**
- * Session lifecycle (1.4.0): four categories over the runner states. Pure.
+ * Session lifecycle (1.4.0, 1.4.3): four categories over the runner states. Pure.
  *
  * - Abierta: `starting`, `running`. The agent is alive and takes input.
  * - Sin confirmar: `needs_attention` and any unknown state. Jauría cannot
  *   assert the process ended; it keeps its slot until the person frees it.
- * - Interrumpida: `interrupted`, `failed`, `released`. It ended without being
- *   asked to; it can be continued or started again.
- * - Terminada: `exited`, `stopped`, and the interrupted ones the person
- *   dismissed or continued (a view mark kept per profile, never a runner state).
+ * - Interrumpida: `interrupted`, `failed`. It ended without being asked to
+ *   (the runner shut down or crashed, or the process failed); it can be
+ *   continued or started again.
+ * - Terminada: `exited`, `stopped`, `released` (1.4.3: freeing the slot is the
+ *   person's own action, not an interruption), and the interrupted ones the
+ *   person dismissed or continued (a view mark kept per profile, never a runner state).
  *
  * The runner gives no session dates: «most recent first» reverses creation
  * order (`status` lists sessions oldest first).
@@ -16,7 +18,7 @@ export type LifecycleCategory = 'open' | 'unconfirmed' | 'interrupted' | 'ended'
 
 /** Runner states without a process or slot. The only list of them in the client. */
 export const CLOSED: readonly string[] = Object.freeze(['exited', 'stopped', 'failed', 'interrupted', 'released']);
-const INTERRUPTED: readonly string[] = ['interrupted', 'failed', 'released'];
+const INTERRUPTED: readonly string[] = ['interrupted', 'failed'];
 
 export function isClosed(status: string): boolean { return CLOSED.includes(status); }
 export function isLiveStatus(status: string): boolean { return status === 'starting' || status === 'running'; }
@@ -24,7 +26,7 @@ export function isLiveStatus(status: string): boolean { return status === 'start
 /** `retired`: an interrupted session the person dismissed or continued (it is Terminada). */
 export function category(status: string, retired = false): LifecycleCategory {
   if (isLiveStatus(status)) return 'open';
-  if (status === 'exited' || status === 'stopped') return 'ended';
+  if (status === 'exited' || status === 'stopped' || status === 'released') return 'ended';
   if (INTERRUPTED.includes(status)) return retired ? 'ended' : 'interrupted';
   return 'unconfirmed';
 }
@@ -52,13 +54,45 @@ export function ranBeforeFailing(detail: EndDetail): boolean {
   return !!detail && (typeof detail.exitCode === 'number' || detail.outputNotRetained === true);
 }
 
+/** The runner's own cause of an `interrupted` (runner 1.4.3 writes `shutdown`); anything else is the generic one. */
+export function interruptionCause(detail?: EndDetail): 'shutdown' | 'crash' | null {
+  const cause = detail?.cause;
+  return cause === 'shutdown' || cause === 'crash' ? cause : null;
+}
+
 /** Why an Interrumpida ended, in the person's words. Empty for the other categories. */
 export function interruptionDetail(status: string, detail?: EndDetail): string {
   switch (status) {
-    case 'interrupted': return 'El runner se reinició y el proceso ya no existe';
-    case 'failed': return !ranBeforeFailing(detail) ? 'No llegó a iniciarse'
+    case 'interrupted': {
+      const cause = interruptionCause(detail);
+      return cause === 'shutdown' ? 'Interrumpida por apagado del runner (al reiniciar o actualizar Jauría)'
+        : cause === 'crash' ? 'El runner se cerró inesperadamente y el proceso ya no existe'
+        : 'El runner se reinició y el proceso ya no existe';
+    }
+    case 'failed': return !ranBeforeFailing(detail) ? 'No se inició'
       : detail!.outputNotRetained === true ? 'Se detuvo y su último tramo de salida no quedó guardado' : 'Terminó con un error';
-    case 'released': return 'Se liberó su plaza sin confirmar el cierre';
+    default: return '';
+  }
+}
+
+/**
+ * How a closed session ended, for the Historial header (1.4.3): the exit code or signal, Terminar,
+ * the runner's shutdown, a crash or earlier generation, Liberar plaza. Empty for open states.
+ * `stopped` before runner 1.4.3 was also what a runner shutdown wrote, so it does not claim Terminar.
+ */
+export function endCause(status: string, detail?: EndDetail): string {
+  const wait = (detail?.waitResult ?? {}) as { exitCode?: unknown; signaled?: unknown };
+  const raw = detail && 'exitCode' in detail ? detail.exitCode : wait.exitCode;
+  const code = Number.isSafeInteger(raw) ? raw as number : null;
+  const signaled = detail?.signaled === true || wait.signaled === true;
+  const how = typeof detail?.wait === 'string' && detail.wait.length <= 40 && !/\p{Cc}/u.test(detail.wait) ? detail.wait : '';
+  switch (status) {
+    case 'exited':
+      if (signaled) return how ? `Terminó por una señal (${how})` : 'Terminó por una señal';
+      return code === null ? 'Terminó por su cuenta' : code === 0 ? 'Terminó por su cuenta (código 0)' : `Terminó con error (código ${code})`;
+    case 'stopped': return 'Se detuvo desde Jauría (Terminar o apagado del runner)';
+    case 'released': return 'Se liberó la plaza';
+    case 'interrupted': case 'failed': return interruptionDetail(status, detail);
     default: return '';
   }
 }
@@ -66,10 +100,13 @@ export function interruptionDetail(status: string, detail?: EndDetail): string {
 /**
  * Runner states that are an incident for the alerts (local lifecycle causes):
  * custody in doubt, an end nobody asked for, and anything unknown. `released`
- * follows the person's own Liberar plaza, so it is not an alert.
+ * follows the person's own Liberar plaza, so it is not an alert; neither is an
+ * `interrupted` the runner's own shutdown caused (1.4.3: restarting or updating
+ * Jauría; it waits in Interrumpidas without a bell).
  */
-export function lifecycleIncident(status: string): boolean {
-  return status === 'needs_attention' || status === 'failed' || status === 'interrupted' || (!isLiveStatus(status) && !isClosed(status));
+export function lifecycleIncident(status: string, detail?: EndDetail): boolean {
+  if (status === 'interrupted') return interruptionCause(detail) !== 'shutdown';
+  return status === 'needs_attention' || status === 'failed' || (!isLiveStatus(status) && !isClosed(status));
 }
 
 export type ContinuationSession = {

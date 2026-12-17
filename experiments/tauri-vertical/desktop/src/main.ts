@@ -1,5 +1,7 @@
 import { listen } from '@tauri-apps/api/event';
 import { appVersion } from './app-version';
+import { buildCommit, commitLabel, commitsDiffer } from './build-info';
+import { historyCoverPatienceMs, historyPageLimit, historyProgress, historyTailBytes, loadAllColumn, loadAllLabel, mebibytes, omittedLine, parseTailStart, tailOmits, transientHistoryError, validArchivePage } from './history-replay';
 import { mountSettings, settingsArgs, type AppSettings } from './settings-panel';
 import { isPermissionGranted, onAction, requestPermission, sendNotification } from '@tauri-apps/plugin-notification';
 import { NativeAttention, clickedNotice, nativeNoticeContent } from './native-attention';
@@ -23,7 +25,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import './style.css';
 import { OrderedInput } from './input';
-import { InteractivePoll } from './interactive-poll';
+import { InteractivePoll, STATUS_MS, closedDrainThrough, drainedClosed } from './interactive-poll';
 import { attachTerminalKeyboard } from './terminal-keyboard';
 import { preserveTerminalViewport, syncTerminalViewport } from './terminal-viewport';
 import { terminalTheme, terminalTypography } from './terminal-theme';
@@ -46,12 +48,12 @@ import { claimFloating, release as releaseFloating } from './floating';
 import { clampShare, clampWidth, defaultSidebarLayout, effectiveSidebarWidth, maxSidebarWidth, projectsMaxHeight, projectsShare, readSidebarLayout, sameLayout, saveSidebarLayout, separatorKey, sidebarOverlayBelow, sidebarWidth, type SidebarLayout } from './sidebar-layout';
 import { readTerminalFont, saveTerminalFont, terminalFontSize } from './terminal-font';
 import { linkRequestId } from './pulso-link-id';
-import { category, categoryLabel, continuation, interruptionDetail, isClosed, isLiveStatus, orderRecent, readDismissed, saveDismissed, withDismissed, readSeenIncidents, saveSeenIncidents, type DismissedSessions } from './session-lifecycle';
+import { category, categoryLabel, continuation, endCause, interruptionDetail, isClosed, isLiveStatus, orderRecent, readDismissed, saveDismissed, withDismissed, readSeenIncidents, saveSeenIncidents, type DismissedSessions } from './session-lifecycle';
 
 type Session = { agent?: unknown; programState?:ProgramState|null; programFinishedUnseen?:boolean; terminalStream?: TerminalStream; detail?: {terminalStream?: TerminalStream; [key:string]:unknown}; transport?:string; codex?:{generation:number;status:string;nativeThreadId:string|null}; id: string; title: string; kind: string; cwd: string | null; workspace?: string | null; status: string; pid?: number; rows: number; cols: number };
-type RunnerStatus = { agentAttentionVersion?: number; agentAttention?: object; settings?: AppSettings; settingsVersion?: number; pulsoVersion?:number; pulsoBoardVersion?:number; pulsoAvailable?:boolean; pulsoRevision?: number; pulsoRevisionVersion?: number; pulsoSummaryVersion?: number; pulsoBoardCardsVersion?: number; nativeResumeVersion?:number; sessionRenameVersion?: number; terminalStreamVersion?: number; sessionEventsVersion?: number; historyUsageVersion?: number; historyAutoPurgeVersion?: number; nativePermissionsVersion?: number; runnerVersion?: string; claudeNativeConfigVersion?: number; normalTerminalVersion?: number; pid: number; generation: string; statusVersion?:number; sessions: Session[]; lastSeq: number; retention?: HistoryRetention };
+type RunnerStatus = { /** 1.4.3: `session_tail_start` (runner). */ sessionTailVersion?: number; /** 1.4.3: short commit of the runner build; absent before. */ runnerCommit?: string; agentAttentionVersion?: number; agentAttention?: object; settings?: AppSettings; settingsVersion?: number; pulsoVersion?:number; pulsoBoardVersion?:number; pulsoAvailable?:boolean; pulsoRevision?: number; pulsoRevisionVersion?: number; pulsoSummaryVersion?: number; pulsoBoardCardsVersion?: number; nativeResumeVersion?:number; sessionRenameVersion?: number; terminalStreamVersion?: number; sessionEventsVersion?: number; historyUsageVersion?: number; historyAutoPurgeVersion?: number; nativePermissionsVersion?: number; runnerVersion?: string; claudeNativeConfigVersion?: number; normalTerminalVersion?: number; pid: number; generation: string; statusVersion?:number; sessions: Session[]; lastSeq: number; retention?: HistoryRetention };
 type Event = { seq: number; sessionId: string; kind: string; data: string };
-type View = { outputSeen?: boolean; purgedSeen?: boolean; /** A rolling-trim marker arrived before this view had a cursor: the retained start it expects (0: unknown). */ trimPending?: number; /** Last purge marker printed with no output since. */ purgedText?: string; rebuilding?: boolean; gapDismissed?: number; catchup?: boolean; catchupThrough?: number; archivedOnly?: boolean; stream?: TerminalStreamCursor; streamReplay?: boolean; liveReplayThrough?: number; liveReady?: boolean; session: Session; term: Terminal; fit: FitAddon; host: HTMLDivElement; sentSize: string; lastAttemptSize: string; resizeBusy: boolean; resizeAgain: boolean; input: OrderedInput; disposal: () => void; chat?:ReturnType<typeof mountCodexConversation> };
+type View = { /** Closed session whose ring was read through this frame by a final terminal_live page; no more polling. */ drainedThrough?: number; /** 1.4.3: the opaque cover while its saved history is read («Cargando historial… N %»). */ cover?: HistoryCover; /** The next frame starts the saved tail (session_tail_start). */ tailPending?: boolean; /** Bytes the tail replay left out («Cargar todo» brings them). */ tailOmitted?: number; tailLink?: { dispose(): void }; outputSeen?: boolean; purgedSeen?: boolean; /** A rolling-trim marker arrived before this view had a cursor: the retained start it expects (0: unknown). */ trimPending?: number; /** Last purge marker printed with no output since. */ purgedText?: string; rebuilding?: boolean; gapDismissed?: number; catchup?: boolean; catchupThrough?: number; archivedOnly?: boolean; stream?: TerminalStreamCursor; streamReplay?: boolean; liveReplayThrough?: number; liveReady?: boolean; session: Session; term: Terminal; fit: FitAddon; host: HTMLDivElement; sentSize: string; lastAttemptSize: string; resizeBusy: boolean; resizeAgain: boolean; input: OrderedInput; disposal: () => void; chat?:ReturnType<typeof mountCodexConversation> };
 type Pane = { root: HTMLElement; host: HTMLElement; trigger: HTMLButtonElement; picker: SessionPicker; id: string | null };
 
 // Resolve the supplied mono font before xterm measures its cell geometry.
@@ -214,11 +216,17 @@ const nativeAttention = new NativeAttention({
   send: (kind, id) => sendNotification({ ...nativeNoticeContent(kind), id }),
 }, id => connected && !replaying && !isAttended(id), value => {
   text('#native-notification-status', value);
-  text('#enable-native-notifications', nativeAttention.enabled ? 'Desactivar avisos de macOS' : 'Activar avisos de macOS…');
+  controlText('#enable-native-notifications', nativeAttention.enabled ? 'Desactivar avisos de macOS' : 'Activar avisos de macOS…');
 });
 function activeView() { return panes[focusedPane]?.id ? views.get(panes[focusedPane].id!) : undefined; }
 // Null-safe: the Configuración controls are moved into its dialog, which is removed on unload.
 function text(selector: string, value: string) { const node = document.querySelector(selector); if (node) node.textContent = value; }
+/**
+ * Text inside something clickable that refresh repaints: write only on change. Setting the same
+ * text still replaces the node, and WebKit (the app's WKWebView) drops a click whose press and
+ * release land on different text nodes: a repaint while «Abrir sesión» is held swallowed the click.
+ */
+function controlText(selector: string, value: string) { const node = document.querySelector(selector); if (node && node.textContent !== value) node.textContent = value; }
 function closeSidebar() { $('.workspace-shell').classList.remove('sidebar-open'); $('#sidebar-scrim').hidden = true; $('#toggle-sidebar').setAttribute('aria-expanded', 'false'); }
 /**
  * `preset` (Empezar de nuevo aquí, Nueva sesión en esta carpeta): folder, provider and name
@@ -295,13 +303,13 @@ function syncNewSessionDialog(occupied: number, sessions: Session[]) {
   $<HTMLSelectElement>('#session-project').disabled = working; $<HTMLInputElement>('#session-title').disabled = working;
   const terminalSupported = runner?.normalTerminalVersion === 1;
   $<HTMLInputElement>('input[name=provider][value=terminal]').disabled = !terminalSupported || working;
-  text('#new-terminal-status', connecting ? 'Conectando…' : !connected ? 'Sin conexión' : terminalSupported ? 'Shell zsh' : 'Requiere reiniciar runner');
+  controlText('#new-terminal-status', connecting ? 'Conectando…' : !connected ? 'Sin conexión' : terminalSupported ? 'Shell zsh' : 'Requiere reiniciar runner');
   const toolLabel: Record<ToolState, string> = { available: 'CLI disponible', missing: 'CLI no instalada', unknown: 'CLI sin verificar', checking: 'Comprobando…' };
   for (const kind of ['codex', 'claude'] as const) {
     const input = $<HTMLInputElement>(`input[name=provider][value=${kind}]`);
     // A missing CLI cannot be chosen; a preset that names it stays selected so the reason is shown.
     input.disabled = (toolState[kind] === 'missing' && !input.checked) || working;
-    text(`#new-${kind}-status`, toolLabel[toolState[kind]]);
+    controlText(`#new-${kind}-status`, toolLabel[toolState[kind]]);
   }
   const missing = (['codex', 'claude'] as const).filter(kind => toolState[kind] === 'missing');
   $('#provider-help').hidden = !missing.length;
@@ -314,7 +322,7 @@ function syncNewSessionDialog(occupied: number, sessions: Session[]) {
   $('#start-blocked').hidden = !reason; text('#start-blocked-text', reason?.text ?? ''); $('#reconnect-from-dialog').hidden = !reason?.reconnect;
   const startButton = $<HTMLButtonElement>('#start-session');
   startButton.hidden = !!pendingLink; startButton.disabled = !!reason || working;
-  startButton.textContent = openingSession ? 'Abriendo sesión…' : 'Abrir sesión';
+  controlText('#start-session', openingSession ? 'Abriendo sesión…' : 'Abrir sesión');
   startButton.setAttribute('aria-describedby', reason ? 'start-blocked-text' : 'session-capacity');
   $('#session-conflict').hidden = !claudeFolderConflict(sessions, provider, selectedDirectory);
   for (const id of ['cancel-session', 'cancel-session-x']) $<HTMLButtonElement>(`#${id}`).disabled = working;
@@ -408,12 +416,13 @@ for (let i = 0; i < 2; i++) {
   const closeMenu = () => { const inside = menu.contains(document.activeElement); menu.open = false; if (inside) menuSummary.focus({ preventScroll: true }); };
   root.querySelectorAll<HTMLButtonElement>('[data-action]').forEach(button => {
     const local = button.dataset.action!;
-    if (['close-pane', 'copy-cwd', 'copy-id', 'new-in-folder', 'purge', 'compact', 'rebuild'].includes(local)) {
+    if (['close-pane', 'copy-cwd', 'copy-id', 'new-in-folder', 'purge', 'compact', 'rebuild', 'load-all'].includes(local)) {
       button.addEventListener('click', () => {
         closeMenu();
         const view = pane.id ? views.get(pane.id) : undefined; if (!view) return;
         if (local === 'close-pane') { leavePane(pane, view.session.id); return; }
         if (local === 'rebuild') { void rebuildView(view); return; }
+        if (local === 'load-all') { void loadFullHistory(view.session.id); return; }
         if (local === 'new-in-folder') { openNew(view.session.cwd); return; }
         if (local === 'copy-cwd' || local === 'copy-id') {
           const value = local === 'copy-cwd' ? view.session.cwd : view.session.id; if (!value) return;
@@ -795,6 +804,31 @@ function renderProjectList(planning: boolean) {
   else if (disabled) { const hint = document.createElement('p'); hint.className = 'sidebar-hint'; hint.textContent = connected ? 'Pulso necesita el runner actualizado.' : 'Pulso sin conexión.'; list.append(hint); }
   if (focusKey !== null) (focusKey === 'more' ? list.querySelector<HTMLElement>('[data-more]') : Array.from(list.querySelectorAll<HTMLElement>('[data-board]')).find(n => n.dataset.board === focusKey))?.focus({ preventScroll: true });
 }
+/** Short commit of the open app (bridge, 1.4.3; «unknown» when it was built without Git or the bridge is older). */
+let appCommit = 'unknown';
+/**
+ * Versión (1.4.3): app and runner with their commits at the top of Configuración, a tooltip on the logo and
+ * a discreet suffix in the status bar. App and runner differ when their versions do, or both commits are known and do.
+ */
+function syncVersion() {
+  const commit = commitLabel;
+  const runnerCommit = runner ? buildCommit(runner.runnerCommit) : 'unknown';
+  text('#version-app', `Jauría ${appVersion} · ${commit(appCommit)}`);
+  text('#version-runner', !runner ? 'Runner: sin conexión'
+    : `Runner ${runner.runnerVersion ?? 'anterior a 1.1, sin número'} · ${runner.runnerCommit === undefined ? 'commit no informado (runner anterior a 1.4.3)' : commit(runnerCommit)}${connected ? '' : ' · sin conexión'}`);
+  const mismatch = !!runner && (runner.runnerVersion !== appVersion || commitsDiffer(appCommit, runnerCommit));
+  // Configuración may not be mounted (or was disposed): every node is optional here.
+  const warning = document.querySelector<HTMLElement>('#version-mismatch'); if (warning && warning.hidden !== !mismatch) warning.hidden = !mismatch;
+  if (mismatch) text('#version-mismatch', runner!.runnerVersion !== appVersion
+    ? `La app y el runner no coinciden (${appVersion} y ${runner!.runnerVersion ?? 'anterior'}). Reinicia el runner desde Acerca de y diagnóstico cuando no tengas trabajo en curso.`
+    : `La app y el runner son de compilaciones distintas (${appCommit} y ${runnerCommit}). Reinicia el runner desde Acerca de y diagnóstico cuando no tengas trabajo en curso.`);
+  const label = `Jauría ${appVersion} · ${commit(appCommit)}${runner ? ` · runner ${runner.runnerVersion ?? 'anterior'}${runnerCommit !== 'unknown' ? ` (${runnerCommit})` : ''}` : ''}${mismatch ? ' · no coinciden' : ''}`;
+  const brand = document.querySelector<HTMLElement>('.brand-lockup'); if (brand && brand.title !== label) brand.title = label;
+  const suffix = document.querySelector<HTMLElement>('#status-version'); if (!suffix) return;
+  text('#status-version', `v${appVersion}`);
+  if (suffix.title !== label) suffix.title = label;
+  if (suffix.dataset.mismatch !== String(mismatch)) suffix.dataset.mismatch = String(mismatch);
+}
 function refresh() {
   const planning = stageView === 'pulso';
   $('#pulso-panel-host').hidden = !planning;
@@ -804,8 +838,8 @@ function refresh() {
   if (planning !== pulsoShown) { pulsoShown = planning; if (planning) pulsoPanel?.show(); else { pulsoPanel?.hide(); loadSidebarProjects(); } }
   renderProjectList(planning);
 
-  if (!connected) text('#telemetry-summary','Recursos sin conexión');
-  else if ($('#telemetry-summary').textContent === 'Recursos sin conexión') text('#telemetry-summary','Jauría · CPU — · RAM —');
+  if (!connected) controlText('#telemetry-summary','Recursos sin conexión');
+  else if ($('#telemetry-summary').textContent === 'Recursos sin conexión') controlText('#telemetry-summary','Jauría · CPU — · RAM —');
   text('#connection-state', connecting ? 'Conectando…' : connected ? 'Conectado' : 'Sin conexión');
   $('#connection-dot').dataset.state = connected ? 'running' : 'failed';
   // Acerca de y diagnóstico (Configuración): the runner version next to the app's, and what to do when they differ.
@@ -818,6 +852,7 @@ function refresh() {
     ? `Las versiones no coinciden: la app es ${appVersion} y el servicio de sesiones es ${runner?.runnerVersion ?? 'anterior'}. Tus sesiones siguen funcionando, pero las funciones nuevas necesitan reiniciarlo: termina el trabajo en curso y pulsa Reiniciar runner….`
     : 'El servicio de sesiones es de una versión anterior. Para activar las funciones nuevas, reinícialo cuando puedas detener todo el trabajo del perfil.');
   const restart = document.querySelector<HTMLButtonElement>('#restart-runner'); if (restart) restart.disabled = !connected || busyAction;
+  syncVersion();
   if ($('#workbench').dataset.renderedSeq !== String(renderedSeq)) $('#workbench').dataset.renderedSeq = String(renderedSeq);
   syncHistorySpace();
   $<HTMLButtonElement>('#connect').disabled = connecting || busyAction;
@@ -848,7 +883,7 @@ function refresh() {
   alertButton.dataset.total = String(total); alertButton.dataset.unread = String(unseen);
   const alertLabel = `Avisos: ${total} sesiones requieren atención; ${unseen} nuevas`;
   alertButton.setAttribute('aria-label', alertLabel);
-  text('#session-alerts-count', String(unseen)); $('#session-alerts-count').hidden = unseen === 0;
+  controlText('#session-alerts-count', String(unseen)); $('#session-alerts-count').hidden = unseen === 0;
   $('#session-alerts').title = `${alertLabel}. ${total - unseen} ya vistas o atendidas.\n` + alerts.map(a => `${views.get(a.id)?.session.title}: ${a.reason}`).join('\n') + (hidden ? `\ny ${hidden} más sin listar` : '');
   // Same priority as the sidebar: action, notices, unseen finish, working, waiting, no report.
   const rows = alertRows(alerts, id => views.get(id)?.session.title, id => activityById.get(id));
@@ -873,7 +908,7 @@ function refresh() {
   if (announcement) text('#attention-announcer', announcement);
   // Status bar: fixed 28 px, one line. Counters keep their slot when they change.
   const counts = statusCounts(sessions.map(s => activityById.get(s.id)?.kind ?? 'unreported'));
-  $('#status-needs').hidden = counts.needs === 0; text('#status-needs-text', needsLabel(counts.needs));
+  $('#status-needs').hidden = counts.needs === 0; controlText('#status-needs-text', needsLabel(counts.needs));
   // The button opens the session that needs you most: the priority alert when it is one, else the first such session.
   const needsKind = (id: string) => ['needs', 'notice'].includes(activityById.get(id)?.kind ?? '');
   const needsTarget = firstAlert && needsKind(firstAlert.id) ? sessions.find(s => s.id === firstAlert.id) : sessions.find(s => needsKind(s.id));
@@ -891,8 +926,8 @@ function refresh() {
   if (filter === 'attention' && count('attention') === 0) filter = openFilter();
   text('#capacity', `${occupied} de ${sessionLimit()} plazas`);
   $('#capacity').title = `${occupied} de ${sessionLimit()} plazas ocupadas`;
-  text('#open-count', String(open + sessions.filter(interruptedNow).length)); text('#closed-count', String(count('closed')));
-  text('#attention-count', `${total} ${total === 1 ? 'aviso' : 'avisos'}`);
+  controlText('#open-count', String(open + sessions.filter(interruptedNow).length)); controlText('#closed-count', String(count('closed')));
+  controlText('#attention-count', `${total} ${total === 1 ? 'aviso' : 'avisos'}`);
   $('#attention-filter').hidden = count('attention') === 0;
   const tab = filter === 'activity' ? 'open' : filter;
   document.querySelectorAll<HTMLButtonElement>('[data-filter]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.filter === tab)));
@@ -951,6 +986,7 @@ function refresh() {
       if (kind === 'copy-cwd') { button.disabled = !view?.session.cwd; return; }
       if (kind === 'copy-id') { button.disabled = !view; return; }
       if (kind === 'new-in-folder') { button.disabled = !view?.session.cwd || !connected || busyAction || occupied >= sessionLimit() || replaying; return; }
+      if (kind === 'load-all') { button.hidden = view?.tailOmitted === undefined; button.disabled = !connected || connecting || replaying || archives.get(view?.session.id ?? '')?.state === 'loading'; return; }
       if (kind === 'rebuild') { button.hidden = !view?.stream || view.session.transport === 'app-server'; button.disabled = !connected || connecting || replaying || !!view?.catchup || !!view?.rebuilding; return; }
       if (kind === 'purge' || kind === 'compact') { button.hidden = !view || !finalStatus(view.session.status); button.disabled = !connected || busyAction || replaying; return; }
       button.disabled = !connected || connecting || busyAction || replaying || (kind === 'shell' && occupied >= sessionLimit()) || (kind !== 'shell' && (!view || !isLive(view.session) || stopping.has(view.session.id))) || (kind === 'stop' && !!view && stopFlights.has(view.session.id)) || (['ping', 'size', 'flood'].includes(kind) && view?.session.kind !== 'fixture');
@@ -1035,6 +1071,8 @@ function refresh() {
     button.setAttribute('aria-current', String(selected));
     button.dataset.attention = String(!!alert); button.dataset.unseen = String(!!alert?.unseen);
     button.dataset.activity = activity.kind;
+    // Interrumpida and a freed slot get their own colour on the indicator (1.4.3, style.css).
+    if (button.dataset.status !== s.status) button.dataset.status = s.status;
     const badge = button.querySelector<HTMLElement>('.provider-badge')!;
     const provider = providerBadge(s.kind);
     if (badge.dataset.provider !== provider.provider) { badge.dataset.provider = provider.provider; badge.textContent = provider.letter; }
@@ -1276,8 +1314,11 @@ type SessionArchive = { state: 'idle' | 'loading' | 'done'; seq: number; missed:
 const archives = new Map<string, SessionArchive>();
 const deferredOpen = new Map<string, () => void>();
 let terminalsOpened = 0;
-type ArchivePage = { events: Event[]; lastSeq: number; hasMore: boolean };
-type ArchiveBatch = { writes: Promise<void>[]; historical: Set<View> };
+/**
+ * Writes queued to xterm and not yet acknowledged. `deferNative` (a closed session's history, 1.4.3): the
+ * frames of one stored row join the page's queue instead of waiting for the parser row by row.
+ */
+type ArchiveBatch = { writes: Promise<void>[]; historical: Set<View>; deferNative?: boolean };
 /** Live output that has no terminal ring of this runner: it comes only from the archive. */
 function needsArchive(session: Session, generation = runner?.generation) {
   return session.transport === 'app-server' || session.terminalStream?.generation !== generation;
@@ -1311,9 +1352,9 @@ async function applyArchiveEvent(event: Event, batch: ArchiveBatch, historical: 
   if(event.kind==='provider'){
     const payload = terminalFramesPayload(event.data, views.get(event.sessionId)?.session.transport);
     if (payload) {
-      await flushArchive(batch);
+      if (!batch.deferNative) await flushArchive(batch);
       const view = views.get(event.sessionId) ?? ensure({ id:event.sessionId, title:event.sessionId, kind:'unknown', cwd:null, status:'recuperando', rows:24, cols:80 });
-      await consumeNative(view, payload.generation, payload.frames, true);
+      await consumeNative(view, payload.generation, payload.frames, true, null, batch.deferNative ? batch : undefined);
     } else { const view = views.get(event.sessionId); if (view) view.outputSeen = true; view?.chat?.applyEvent(event); }
   } else if (event.kind === 'output') {
     const view = views.get(event.sessionId) ?? ensure({ id: event.sessionId, title: event.sessionId, kind: 'unknown', cwd: null, status: 'recuperando', rows: 24, cols: 80 });
@@ -1383,9 +1424,63 @@ async function applyArchiveEvent(event: Event, batch: ArchiveBatch, historical: 
  * Waits before each retry of a failed `session_events` request: three retries,
  * 0,5 s, 1,5 s and 3 s. A busy store (automatic retention purging a large
  * interleaved session holds it about 3,6 s) makes the bridge give up after 3 s;
- * the next attempt finds it free. An invalid answer is never retried.
+ * the next attempt finds it free. Only the bridge's own passing failures are
+ * retried (1.4.3): an answer of the runner (`Unknown session`) or an invalid page fails at once.
  */
 const archiveRetryDelays = [500, 1500, 3000];
+/** Sessions whose whole saved history the person asked for («Cargar todo»): no tail replay for them. */
+const fullHistory = new Set<string>();
+type HistoryCover = { node: HTMLElement; timer?: ReturnType<typeof setTimeout> };
+/**
+ * 1.4.3: an opaque layer over a terminal while its saved history is replayed underneath, so the person
+ * sees the last screen at once instead of the history running past. It covers the terminal without
+ * hiding it (no display:none): geometry, fit and the parser work as before. «Mostrar ahora» after 3 s.
+ */
+function coverView(view: View, label: string) {
+  if (view.cover || view.session.transport === 'app-server') return;
+  const node = document.createElement('div'); node.className = 'history-cover';
+  node.innerHTML = '<p class="history-cover-text" role="status"></p><button type="button" class="secondary history-cover-show" hidden>Mostrar ahora</button>';
+  node.querySelector('.history-cover-text')!.textContent = label;
+  const cover: HistoryCover = { node };
+  node.querySelector('button')!.addEventListener('click', () => uncoverView(view, false));
+  cover.timer = setTimeout(() => { cover.timer = undefined; node.querySelector<HTMLElement>('.history-cover-show')!.hidden = false; }, historyCoverPatienceMs);
+  view.cover = cover; view.host.append(node);
+}
+function coverProgress(view: View, label: string) {
+  const node = view.cover?.node.querySelector('.history-cover-text'); if (node && node.textContent !== label) node.textContent = label;
+}
+/** Removes the cover. `atEnd`: the read finished: the viewport goes to the last line first, and the cover leaves in the same paint. */
+function uncoverView(view: View, atEnd: boolean) {
+  const cover = view.cover; if (!cover) return;
+  view.cover = undefined; if (cover.timer !== undefined) clearTimeout(cover.timer);
+  if (!atEnd) { cover.node.remove(); return; }
+  view.term.scrollToBottom();
+  // xterm repaints in its own animation frame, requested by scrollToBottom: this one runs after it, before the paint.
+  requestAnimationFrame(() => cover.node.remove());
+}
+/** «[Salida anterior omitida: N MiB · Cargar todo]»: a link in that terminal row (the pane menu and Historial offer it as a button too). */
+function linkLoadAll(view: View) {
+  view.tailLink?.dispose();
+  const id = view.session.id;
+  view.tailLink = view.term.registerLinkProvider({ provideLinks(y, callback) {
+    const row = view.term.buffer.active.getLine(y - 1)?.translateToString(true) ?? '';
+    const at = loadAllColumn(row);
+    callback(at < 0 ? undefined : [{ range: { start: { x: at + 1, y }, end: { x: at + loadAllLabel.length, y } }, text: loadAllLabel, activate: () => { void loadFullHistory(id); } }]);
+  } });
+}
+/** «Cargar todo»: paint the session again from its first saved row (the full read of 1.4.2, under the cover). */
+async function loadFullHistory(id: string) {
+  const view = views.get(id); const archive = archives.get(id);
+  if (!view || !archive || archive.state === 'loading' || view.tailOmitted === undefined || view.rebuilding || !connected) return;
+  fullHistory.add(id);
+  await nativeConsuming.get(id);
+  if (views.get(id) !== view || (archive.state as SessionArchive['state']) === 'loading') return;
+  view.tailLink?.dispose(); view.tailLink = undefined; view.tailOmitted = undefined; view.tailPending = false;
+  view.term.reset(); view.stream = undefined; view.purgedText = undefined; view.trimPending = undefined;
+  archive.state = 'idle'; archive.seq = 0; archive.missed = false;
+  refresh();
+  await loadSessionHistory(id);
+}
 function loadSessionHistory(id: string): Promise<void> {
   const archive = archives.get(id);
   if (!lazyHistory || !archive || archive.state === 'done') return Promise.resolve();
@@ -1397,34 +1492,56 @@ function loadSessionHistory(id: string): Promise<void> {
   archive.state = 'loading';
   const failure = `No se pudo recuperar el historial de «${title}»: `;
   const stale = () => version !== loopVersion || disposed || !views.has(id);
-  /** One page; a failed request (a busy store answers late) is retried after each delay, from the same cursor. */
-  const readPage = async (): Promise<ArchivePage | null> => {
+  // A closed session (Historial, Interrumpidas) opens on its last screen: covered while it is replayed.
+  const view = views.get(id);
+  const closed = !!view && !isLive(view.session) && view.session.transport !== 'app-server';
+  if (closed) coverView(view!, 'Cargando historial…');
+  /** One page; a passing bridge failure (a busy store answers late) is retried after each delay, from the same cursor. */
+  const readPage = async (): Promise<unknown> => {
     for (let attempt = 0; ; attempt++) {
-      try { return await request<ArchivePage>('session_events', { id, after: archive.seq, limit: 128 }); }
+      try { return await request<unknown>('session_events', { id, after: archive.seq, limit: historyPageLimit }); }
       catch (e) {
-        if (attempt >= archiveRetryDelays.length) throw e;
+        if (attempt >= archiveRetryDelays.length || !transientHistoryError(message(e))) throw e;
         await new Promise(resolve => setTimeout(resolve, archiveRetryDelays[attempt]));
         if (stale()) return null;
       }
     }
   };
+  let finished = false;
+  /** Saved bytes this read will go through (from session_tail_start; 0: unknown) and those read so far: the cover's progress. */
+  let readTotal = 0, readBytes = 0;
   const run = async () => {
     try {
+      // Runner sessionTailVersion 1: a closed PTY session replays only its last 4 MiB; one line says what was left out.
+      if (closed && archive.seq === 0 && !fullHistory.has(id) && (runner?.sessionTailVersion ?? 0) >= 1) {
+        const tail = await request<unknown>('session_tail_start', { id, maxBytes: historyTailBytes }).then(parseTailStart, () => null);
+        if (stale()) return;
+        // The session's own size: the runner's last seq counts every session, so «N %» stopped far below 100.
+        if (tail) readTotal = tail.totalBytes - (tailOmits(tail) ? tail.skippedBytes : 0);
+        if (tailOmits(tail) && view === views.get(id)) {
+          archive.seq = tail.after; view.tailPending = true; view.tailOmitted = tail.skippedBytes;
+          await new Promise<void>(resolve => view.term.write(omittedLine(tail.skippedBytes), resolve));
+          linkLoadAll(view);
+        }
+      }
+      const startSeq = archive.seq;
       for (;;) {
         archive.missed = false;
         const page = await readPage();
         if (!page || stale()) return;
-        if (!Array.isArray(page?.events) || typeof page.hasMore !== 'boolean') throw new Error('Respuesta de historial inválida.');
-        if (page.hasMore && !shown) { shown = true; notice(progress, 'progress'); }
+        if (!validArchivePage(page)) throw new Error('Respuesta de historial inválida.');
+        const events = page.events as Event[];
+        if (page.hasMore && !shown && !closed) { shown = true; notice(progress, 'progress'); }
         // Serialized with terminal_live for the same view: one response at a time enters its parser.
         const previous = nativeApplying.get(id);
         if (previous) await previous.catch(() => undefined);
         if (version !== loopVersion) return;
         const applying = (async () => {
-          const batch: ArchiveBatch = { writes: [], historical: new Set() };
+          // A closed session's rows are queued for the whole page (one parser wait per page, not per row).
+          const batch: ArchiveBatch = { writes: [], historical: new Set(), deferNative: closed };
           let seq = archive.seq;
           try {
-            for (const event of page.events) {
+            for (const event of events) {
               if (!Number.isSafeInteger(event.seq) || event.seq <= seq || event.sessionId !== id) throw new Error('Secuencia inválida del runner.');
               if (!await applyArchiveEvent(event, batch, true, true, version)) return { more: false, changed: false };
               seq = event.seq;
@@ -1436,8 +1553,11 @@ function loadSessionHistory(id: string): Promise<void> {
         nativeApplying.set(id, applying);
         try { await applying; } finally { if (nativeApplying.get(id) === applying) nativeApplying.delete(id); }
         if (version !== loopVersion) return;
+        for (const event of events) if (event.kind === 'output' || event.kind === 'provider') readBytes += event.data.length;
+        if (closed && view) coverProgress(view, `Cargando historial… ${readTotal > 0 ? historyProgress(0, readBytes, readTotal) : historyProgress(startSeq, archive.seq, Math.max(renderedSeq, runner?.lastSeq ?? 0))} %`);
         if (!page.hasMore && !archive.missed) { archive.state = 'done'; break; }
       }
+      finished = true;
       // A later read that succeeds takes back the error an earlier one left.
       if ($('#notice-text').textContent?.startsWith(failure)) { archiveUnavailable = false; dismissNotice(); }
       refresh();
@@ -1445,10 +1565,12 @@ function loadSessionHistory(id: string): Promise<void> {
       if (version !== loopVersion) return;
       archive.state = 'idle';
       // Only this session: the others keep their own reads and their input. Reached
-      // once the retries are spent or the answer is invalid (never retried).
+      // once the retries are spent, at once for an answer of the runner, or for an invalid page (never retried).
       archiveUnavailable = true; notice(`${failure}${message(e)}`, true); refresh();
     } finally {
       archive.promise = undefined;
+      // What was read stays visible after a failure; a finished read goes to its last line.
+      if (view) uncoverView(view, finished);
       if (shown && $('#notice').dataset.kind === 'progress' && $('#notice-text').textContent === progress) dismissNotice();
     }
   };
@@ -1462,11 +1584,11 @@ type TerminalLive = { archivedOnly?: false; generation: string; frames: Terminal
  * shares one cursor that skips frames by index only after xterm acknowledges them: calls for one view run
  * one after another, or two of them paint the same frame (duplicated, misplaced text).
  */
-async function consumeNative(view: View, generation: string, frames: TerminalFrame[], historical: boolean, gap: TerminalGap | null = null) {
+async function consumeNative(view: View, generation: string, frames: TerminalFrame[], historical: boolean, gap: TerminalGap | null = null, batch?: ArchiveBatch) {
   const rebuilding = rebuilds.get(view.session.id);
   if (rebuilding) await rebuilding;
   const previous = nativeConsuming.get(view.session.id);
-  const consuming = previous ? previous.then(() => consumeNativeNow(view, generation, frames, historical, gap)) : consumeNativeNow(view, generation, frames, historical, gap);
+  const consuming = previous ? previous.then(() => consumeNativeNow(view, generation, frames, historical, gap, false, batch)) : consumeNativeNow(view, generation, frames, historical, gap, false, batch);
   const tracked = consuming.catch(() => {});
   nativeConsuming.set(view.session.id, tracked);
   try { await consuming; } finally { if (nativeConsuming.get(view.session.id) === tracked) nativeConsuming.delete(view.session.id); }
@@ -1485,6 +1607,9 @@ async function rebuildView(view: View) {
   const gate = new Promise<void>(resolve => { open = resolve; });
   const applyGate = gate.then(() => ({ more: false, changed: true }));
   view.rebuilding = true; refresh();
+  // 1.4.3: the repaint happens under the same cover as a history read, and shows its last line.
+  coverView(view, 'Reconstruyendo vista…');
+  let rebuilt = false;
   try {
     const archive = await readArchivedFrames(request, id, generation, renderedSeq, view.session.transport, stale, runner?.sessionEventsVersion === 1);
     if (stale()) return;
@@ -1496,6 +1621,8 @@ async function rebuildView(view: View) {
     await nativeConsuming.get(id);
     if (stale()) return;
     view.term.reset(); view.purgedText = undefined;
+    // Everything saved is painted again: a tail replay's «Cargar todo» line is gone with the reset.
+    view.tailLink?.dispose(); view.tailLink = undefined; view.tailOmitted = undefined; view.tailPending = false;
     view.stream = new TerminalStreamCursor(generation); view.trimPending = undefined;
     // The reason of the LAST marker opens the view (a purge after a trim says purge); after a
     // rolling trim the retained frames follow from where they start.
@@ -1516,6 +1643,7 @@ async function rebuildView(view: View) {
         if (!page.hasMore) break;
       }
     }
+    rebuilt = true;
     const partial = archive.purged || archive.trimmed || view.stream.desynchronized;
     view.gapDismissed = view.stream.gaps;
     notice(partial
@@ -1526,17 +1654,19 @@ async function rebuildView(view: View) {
     if (!stale()) notice(`No se pudo reconstruir la vista de ${title}: ${message(e)}`, true);
   } finally {
     view.rebuilding = false;
+    uncoverView(view, rebuilt);
     if (rebuilds.get(id) === gate) rebuilds.delete(id);
     if (nativeApplying.get(id) === applyGate) nativeApplying.delete(id);
     open();
     if (!disposed) refresh();
   }
 }
-async function consumeNativeNow(view: View, generation: string, frames: TerminalFrame[], historical: boolean, gap: TerminalGap | null = null, keepOnGap = false) {
+async function consumeNativeNow(view: View, generation: string, frames: TerminalFrame[], historical: boolean, gap: TerminalGap | null = null, keepOnGap = false, batch?: ArchiveBatch) {
   const metadata = streamMetadata(view.session);
   if (metadata && metadata.generation !== generation) throw new Error('Terminal generation changed');
   view.stream ??= new TerminalStreamCursor(generation);
   if (view.trimPending !== undefined) { view.stream.expectTrim(view.trimPending); view.trimPending = undefined; }
+  if (view.tailPending) { view.stream.expectTail(); view.tailPending = false; }
   view.streamReplay = historical;
   // Output frames are queued to xterm without waiting for each parser callback: xterm parses its
   // queue in order, so the last callback acknowledges every earlier write. Awaiting each frame cost
@@ -1546,9 +1676,18 @@ async function consumeNativeNow(view: View, generation: string, frames: Terminal
   // and calls for one view are serialized (consumeNative), so no other caller sees unparsed frames.
   // The queue is bounded: xterm discards writes (and throws) past 50 MB pending, which a rebuild of up
   // to 64 MiB could reach, so wait for the parser every few MiB queued.
+  // With a `batch` (a closed session's history, 1.4.3) the call does not wait at its end either: its last
+  // write joins the page's queue, which the page awaits once (flushArchive) while it still holds this
+  // view (nativeApplying). One wait per stored row cost a clamped timer turn each (5–9 ms): a 4 MiB tail
+  // of 1,000–3,500 rows took 5–17 s in Chrome and 8–30 s in WebKit. A page is at most 256 rows and 256 KiB,
+  // far below xterm's limit. Every barrier below (geometry, state, a gap) also waits for the rows queued before it.
   let written: Promise<void> | undefined;
   let queued = 0;
-  const drain = async () => { const last = written; written = undefined; queued = 0; if (last) await last; };
+  const drain = async () => {
+    const last = written; written = undefined; queued = 0;
+    const earlier = batch ? batch.writes.splice(0) : [];
+    await Promise.all(last ? [...earlier, last] : earlier);
+  };
   try {
     await view.stream.consume(generation, frames, {
       gap: async () => {
@@ -1581,7 +1720,11 @@ async function consumeNativeNow(view: View, generation: string, frames: Terminal
         }
       },
     }, gap);
-  } finally { await drain(); view.streamReplay = false; }
+  } finally {
+    // Deferred: replay stays on until flushArchive has seen every queued write parsed.
+    if (batch) { if (written) batch.writes.push(written); written = undefined; if (historical) batch.historical.add(view); }
+    else { await drain(); view.streamReplay = false; }
+  }
   if (view.catchup && view.stream.lastFrame >= view.catchupThrough!) {
     view.catchup = false; view.catchupThrough = undefined;
     refresh();
@@ -1592,6 +1735,7 @@ async function pollNativeView(view: View, version: number, stale = () => false):
   // Only status-owned current runtime sessions have an in-memory live ring.
   if (view.archivedOnly || !metadata || metadata.generation !== runner?.generation || view.session.transport === 'app-server') return {more:false,changed:false};
   const after = view.stream?.lastFrame ?? 0;
+  if (drainedClosed(view.drainedThrough, after, isLive(view.session), !!view.catchup || !!view.rebuilding)) return {more:false,changed:false};
   const cursor = view.stream, duringRebuild = !!view.rebuilding;
   const page = await request<TerminalLive | TerminalArchivedOnly>('terminal_live', { id:view.session.id, after, limit:64 });
   if (version !== loopVersion || disposed || !connected || stale()) return {more:false,changed:false};
@@ -1659,6 +1803,9 @@ async function pollNativeView(view: View, version: number, stale = () => false):
     const changed = agentChanged || wasReady !== view.liveReady || previousStatus !== view.session.status || previousHistory !== JSON.stringify(page.history) ||
       !!page.gap || page.frames.some(frame => frame.index > after && frame.kind !== 'output');
     if (!wasReady && view.liveReady) scheduleResize(view);
+    // Leave the poll only on the runner's own final page for this closed session.
+    view.drainedThrough = view.liveReady ? closedDrainThrough({live:isLive(page.session), hasMore:page.hasMore, lastFrame:page.lastFrame},
+      view.stream?.lastFrame ?? 0, !!view.catchup) : undefined;
     return {more:page.hasMore,changed};
   };
   const applying = apply();
@@ -1701,7 +1848,7 @@ async function poll(version: number) {
   try {
     while (connected && version === loopVersion && !disposed) {
       if (backgroundNativeError) throw backgroundNativeError;
-      if (Date.now() - statusAt > 1000) {
+      if (Date.now() - statusAt >= STATUS_MS) {
         let status: RunnerStatus | undefined;
         try { status = await request<RunnerStatus>('status', {}); }
         catch (e) { if (runner?.terminalStreamVersion !== 1) throw e; archiveUnavailable = true; }
@@ -1792,7 +1939,7 @@ async function poll(version: number) {
       // xterm and the event counter; rebuilding chrome every 12ms adds latency.
       await evidence();
       const yielding=performance.now();
-      if (!page.hasMore && !nativeMore) await interactivePoll.wait(document.visibilityState === 'visible');
+      if (!page.hasMore && !nativeMore) await interactivePoll.wait(document.visibilityState === 'visible', STATUS_MS - (Date.now() - statusAt));
       else await new Promise(resolve => setTimeout(resolve, 0));
       if(smoke){streamMetrics.lastYieldMs=performance.now()-yielding;streamMetrics.maxYieldMs=Math.max(streamMetrics.maxYieldMs,streamMetrics.lastYieldMs);}
     }
@@ -1816,7 +1963,8 @@ async function connect() {
     for (const pane of panes) assign(pane, null);
     for (const view of views.values()) { if(view.chat)codexDrafts.set(view.session.id,view.chat.saveDraft(view.session.id)); view.chat?.dispose(); view.disposal(); view.term.dispose(); view.host.remove(); }
     views.clear();windowAttention.reset();runnerAttention.reset();source=windowAttention;programSeen.clear();if(programRefresh!==undefined){clearTimeout(programRefresh);programRefresh=undefined;} stopping.clear(); stopFlights.clear(); stopUncertain.clear(); bindingKnown.clear(); bindingReads.clear(); archiveUnavailable = false; archivePollAt = 0; archiveHasMore = false; announcedAlerts = new Set(); sidebarKey = ''; renderedSeq = 0; runner = null; statusAt = 0; archives.clear(); deferredOpen.clear();
-    const config = await invoke<{ dataDir: string; socket: string; status: RunnerStatus; smoke: boolean }>('connect_runner');
+    const config = await invoke<{ dataDir: string; socket: string; status: RunnerStatus; app?: { version?: unknown; commit?: unknown }; smoke: boolean }>('connect_runner');
+    appCommit = buildCommit(config.app?.commit);
     smoke = config.smoke; connected = true;
     // Per-session history: only live sessions without a terminal ring wait for theirs, each on its own
     // (historyPending); everything else follows the connect cursor at once.
@@ -2185,9 +2333,14 @@ $('#session-search').addEventListener('keydown', event => {
   setSearchOpen(false); $('#toggle-search').focus();
 });
 $('#session-search').addEventListener('blur', () => { if (!query) setSearchOpen(false); });
-window.addEventListener('focus', () => { loadSidebarProjects(); refresh(); });
+/**
+ * Back in front: poll now instead of finishing the idle (or hidden) sleep. Woken on the
+ * next task, after this event's own refresh; status keeps its cadence (attention ≤ STATUS_MS).
+ */
+function resumePolling() { setTimeout(() => interactivePoll.resume(), 0); }
+window.addEventListener('focus', () => { loadSidebarProjects(); refresh(); resumePolling(); });
 window.addEventListener('blur', refresh);
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') loadSidebarProjects(); refresh(); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { loadSidebarProjects(); resumePolling(); } refresh(); });
 // close does not bubble; capture refreshes Dock/header after native focus restoration.
 document.addEventListener('close', refresh, true);
 /**
@@ -2239,7 +2392,7 @@ function showAttention() {
 }
 $('#enable-native-notifications').addEventListener('click', async () => {
   if (nativeAttention.enabled) {
-    nativeAttention.disable(); text('#enable-native-notifications', 'Activar avisos de macOS…'); text('#native-notification-status', 'Desactivadas. Los avisos dentro de Jauría siguen disponibles.'); return;
+    nativeAttention.disable(); controlText('#enable-native-notifications', 'Activar avisos de macOS…'); text('#native-notification-status', 'Desactivadas. Los avisos dentro de Jauría siguen disponibles.'); return;
   }
   const button = $<HTMLButtonElement>('#enable-native-notifications'); button.disabled = true;
   // The click listener first: the plugin only tracks notices shown while it exists.
@@ -2257,10 +2410,15 @@ function listenNoticeClicks() {
   return noticeClicks ??= onAction(event => {
     const target = nativeAttention.target(clickedNotice(event));
     if (!target || disposed) return;
+    // Closing the window hides it (src-tauri main.rs): show, unminimize and focus it first,
+    // so the session or the alerts list opens in a laid-out, visible window.
     const win = getCurrentWindow();
-    void win.unminimize().catch(() => {}).then(() => win.setFocus()).catch(() => {});
-    if ('session' in target && views.has(target.session)) selectSession(target.session);
-    else if (!alertsPopover.isOpen) { alertsPopover.show(); refresh(); }
+    void (async () => {
+      for (const step of [() => win.show(), () => win.unminimize(), () => win.setFocus()]) await step().catch(() => {});
+      if (disposed) return;
+      if ('session' in target && views.has(target.session)) selectSession(target.session);
+      else if (!alertsPopover.isOpen) { alertsPopover.show(); refresh(); }
+    })();
   }).catch(() => null);
 }
 window.addEventListener('beforeunload', () => { nativeAttention.disable(); void noticeClicks?.then(listener => listener?.unregister()).catch(() => {}); }, { once: true });
@@ -2315,6 +2473,7 @@ const settingsPanel = mountSettings({
   permissions: { request: requestPulso, sessions: () => [...views.values()].map(view => view.session), available: () => connected && !connecting && runner?.pulsoVersion === 1 && !!runner.pulsoAvailable },
   notificationControls: $('#settings-notifications'),
   aboutControls: $('#settings-about-controls'),
+  versionBlock: $('#settings-version'),
   terminalFont: { ...terminalFontSize, get: () => terminalFont, set: size => setTerminalFont(size) },
   grouping: { get: () => grouping, set: value => { if (value !== grouping) toggleGrouping(); } },
   resetSidebar,
@@ -2683,6 +2842,10 @@ function syncHistoryView(newSessionBlocked: boolean) {
   const trimmed = historyTrimmed(view) && s.transport !== 'app-server';
   $('#history-trimmed').hidden = !trimmed;
   if (trimmed) text('#history-trimmed', `Se muestran las últimas ${view.term.buffer.active.length.toLocaleString('es')} líneas guardadas en pantalla. La salida anterior sigue en el historial del runner, pero no entra en Buscar ni en Copiar salida.`);
+  // A tail replay (1.4.3) left the oldest output out: say how much and offer it.
+  $('#history-omitted').hidden = view.tailOmitted === undefined;
+  if (view.tailOmitted !== undefined) text('#history-omitted-text', `Se abrió en lo último: se omitieron ${mebibytes(view.tailOmitted)} de salida anterior.`);
+  $<HTMLButtonElement>('#history-load-all').disabled = !connected || connecting || archives.get(s.id)?.state === 'loading';
   const empty = historyEmptyNote(view);
   $('#history-empty').hidden = !empty; if (empty) text('#history-empty', empty);
   if (view.host.parentElement !== host) { host.append(view.host); syncTerminalViewport(view.term); }
@@ -2691,7 +2854,7 @@ function syncHistoryView(newSessionBlocked: boolean) {
   text('#history-title', s.title); text('#history-folder', s.cwd ?? 'Sin carpeta'); $('#history-folder').title = s.cwd ?? '';
   const successor = dismissed.get(s.id);
   const next = successor ? views.get(successor)?.session : undefined;
-  text('#history-state', `${categoryLabel(lifecycleOf(s))} · solo lectura${successor ? ` · continuada en «${next?.title ?? 'otra sesión'}»` : isRetired(s.id) ? ' · descartada' : ''}`);
+  text('#history-state', `${categoryLabel(lifecycleOf(s))}${endCause(s.status, s.detail) ? ` · ${endCause(s.status, s.detail)}` : ''} · solo lectura${successor ? ` · continuada en «${next?.title ?? 'otra sesión'}»` : isRetired(s.id) ? ' · descartada' : ''}`);
   const resume = $<HTMLButtonElement>('#history-continue');
   resume.hidden = continuationOf(s).action !== 'continue' || (!!next && !isClosed(next.status));
   resume.disabled = !connected || connecting || busyAction || replaying;
@@ -2738,6 +2901,7 @@ $('#history-search').addEventListener('keydown', event => {
   if (event.key === 'Enter') { event.preventDefault(); findInHistory(event.shiftKey); }
   else if (event.key === 'Escape' && $<HTMLInputElement>('#history-search').value) { event.preventDefault(); event.stopPropagation(); $<HTMLInputElement>('#history-search').value = ''; findInHistory(false, true); }
 });
+$('#history-load-all').addEventListener('click', () => { if (historyId) void loadFullHistory(historyId); });
 $('#history-copy').addEventListener('click', () => {
   const view = historyView(); if (!view) return;
   const partial = historyTrimmed(view) ? ` (las últimas ${view.term.buffer.active.length.toLocaleString('es')} líneas que muestra la vista)` : '';
@@ -2803,7 +2967,7 @@ const telemetryPanel = mountTelemetry({
   sessionTitle: id => runner?.sessions.find(session => session.id === id)?.title ?? null,
   // The status bar total is hidden below 1050 px (style.css): no polling for it then.
   wantsSummary: () => !document.hidden && $('#telemetry-summary').getClientRects().length > 0,
-  onSummary: summary => text('#telemetry-summary', summary),
+  onSummary: summary => controlText('#telemetry-summary', summary),
   sessionOfPid: pid => runner?.sessions.find(session => session.pid === pid)?.id ?? null,
   // Below 860 px the sidebar is a drawer that closes on open: its row is then
   // hidden, so focus goes to the visible «Mostrar navegación» button instead.

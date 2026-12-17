@@ -1,0 +1,47 @@
+# Jauría 1.4.3 · Estados que dicen la causa, versión visible e historial que abre en lo último
+
+> **Borrador.** Recoge la ventana (rama `feat/1.4.3-ventana`) y el contrato del runner (PR #5: causa del apagado, `runnerCommit`, `session_tail_start`, retención B1/B2). La parte de reposo (sondeo en reposo, cerrar la ventana la oculta) se añade al integrarla.
+
+La versión 1.4.3 aclara cómo terminó cada sesión, lleva a Interrumpidas las sesiones que cortó un apagado o una reinstalación del runner, muestra la versión y el commit de la app y del runner, y abre el historial de una sesión cerrada en su última pantalla en lugar de verlo correr desde el principio. La interfaz es la de [1.4.0](RELEASE_1.4.0.md); el detalle completo está en el [CHANGELOG](../CHANGELOG.md).
+
+## Por qué
+
+- Terminar una sesión y apagar el runner dejaban el mismo estado, «Terminada», mientras que «Interrumpida» incluía Liberar plaza, que es una acción de la persona. Al reinstalar la 1.4.2 se cortaron 6 sesiones de Claude Code que quedaron en Terminadas y con un aviso «terminó» cada una.
+- La versión solo aparecía al final de Configuración y sin commit: dos compilaciones de la misma versión no se distinguían.
+- Al abrir una sesión cerrada larga, el terminal mostraba toda su salida guardada pasando desde el principio hasta llegar al final.
+
+## Qué cambia
+
+- **Interrumpidas y Terminadas.** Liberar plaza pasa a Terminadas («Se liberó la plaza»). Un fallo antes de iniciar el proceso dice «No se inició». La cabecera de Historial dice la causa: código de salida, señal, Terminar o apagado del runner, plaza liberada, caída o generación anterior.
+- **Apagado del runner.** Con el runner 1.4.3, una sesión de terminal, Claude Code, Codex en terminal o Codex en modo conversación que cortó el apagado queda en Interrumpidas, con «Continuar conversación» (Claude Code con identidad registrada, Codex en modo conversación con turnos) o «Empezar de nuevo aquí» (el resto), y el texto «Interrumpida por apagado del runner (al reiniciar o actualizar Jauría)», sin aviso en la campana.
+- **Textos y colores.** «Turno terminado» sustituye a «Terminaron» en la vista por estado. Una Interrumpida lleva un anillo ámbar y una plaza liberada un anillo gris a medio llenar.
+- **Versión.** Arriba en Configuración: «Jauría 1.4.3 · commit abc1234» y «Runner 1.4.3 · commit abc1234», con aviso si no coinciden. También en el logo (al pasar el puntero) y como «v1.4.3» en la barra de estado. El diagnóstico incluye la versión y el commit de la app.
+- **Historial en lo último.** Una capa «Cargando historial… N %» tapa el terminal mientras se reproduce su salida guardada; al terminar se ve la última línea de una vez. A los 3 s aparece «Mostrar ahora». La ventana espera al terminal una vez por página de 256 registros y no una por registro: la cola de 4 MiB de una sesión de Claude Code (1.000–3.500 registros) pasa de 5–30 s a menos de 1 s, también con varias abiertas a la vez. El porcentaje cuenta los bytes de la propia sesión.
+- **Solo la cola.** Con un runner que ofrece `session_tail_start`, una sesión cerrada reproduce sus últimos 4 MiB con la línea «[Salida anterior omitida: N MiB · Cargar todo]»; «Cargar todo» pinta el resto.
+- **Retención del runner.** El borrado automático vuelve a comprobar las sesiones abiertas con el bloqueo tomado (B1) y el fin de un turno de Codex ya no aplaza hasta 5 minutos el borrado de una sesión grande (B2).
+- **Lectura del historial más robusta.** Una página vacía que dice que hay más es un error, no un bucle. Solo se reintentan los fallos pasajeros del puente; `Unknown session` falla a la primera.
+- **Codex y la base local.** Terminar o apagar una sesión de Codex, o enviarle un mensaje, ya no falla con «database is locked» cuando coincide con el guardado de avisos o de historial: la escritura espera su turno en lugar de rendirse.
+- **«Abrir sesión» no pierde el clic.** Un repintado mientras se pulsaba el botón (o el nombre de una herramienta) reescribía su texto y WebKit descartaba el clic; ahora esos textos solo se escriben al cambiar. Lo mismo vale para los contadores de los filtros, la barra de estado, «Activar avisos de macOS…», «Actualizar» en Uso y recursos y «Cancelar turno» de Codex.
+
+## Compatibilidad y actualización
+
+Sigue [la guía de instalación](INSTALLATION.md#actualizar-una-instalación-existente). Cerrar la ventana no termina el runner ni sus sesiones.
+
+- **Perfil:** el esquema sigue en `user_version` 5. No hay migración: las sesiones `stopped` anteriores siguen en Terminadas, porque no hay forma fiable de saber cuáles cortó un apagado. Se pueden continuar desde Historial.
+- **App 1.4.3 con un runner anterior vivo:** sin `detail.cause`, sin `runnerCommit` («commit no informado») y sin `session_tail_start` (se reproduce todo el historial). El apagado de ese runner sigue dejando las sesiones como Terminadas. Lo nuevo llega al reiniciar el runner.
+- **App anterior con el runner 1.4.3:** una 1.4.x ya muestra `interrupted` en Interrumpidas con «Continuar» e ignora `detail.cause` (texto genérico de reinicio).
+- **Liberar plaza** en una app 1.4.3 aparece en Terminadas; en una 1.4.2 sobre el mismo perfil, en Interrumpidas.
+
+## Verificación de la entrega
+
+Los resultados del build completo, el DMG, `SHA256SUMS` y el recibo van en la página de la release `v1.4.3`. Pendiente de comprobar en la app instalada (apagado del runner con una sesión viva → Interrumpidas con «Continuar conversación»; versión y commit en Configuración; historial de una sesión larga que abre en lo último).
+
+## Límites conocidos
+
+- **La causa de un `stopped` antiguo no se recupera:** la cabecera dice «Se detuvo desde Jauría (Terminar o apagado del runner)».
+- **Reproducir solo la cola** puede empezar a mitad de una secuencia de pantalla: los colores o la posición de las primeras líneas pueden verse mal hasta que el programa vuelva a dibujar. «Cargar todo» pinta desde el principio.
+- **La capa de carga no acelera la reproducción completa:** con un runner sin `session_tail_start`, una sesión de 26 MiB tarda lo mismo que en 1.4.2, solo que tapada.
+- **El porcentaje**, con un runner sin `session_tail_start` o tras «Cargar todo», se calcula sobre la secuencia global del historial, así que avanza a saltos cuando la sesión está intercalada con otras.
+- **La línea «[Salida anterior omitida…]»** puede desaparecer del terminal cuando la cola empieza dentro de un programa a pantalla completa (Claude Code redibuja la pantalla encima). La cabecera de Historial sigue diciendo lo omitido y ofrece «Cargar todo».
+- **Tamaño del terminal tras un reajuste que no pidió la ventana:** si el runner aplica un tamaño de otro origen a una sesión viva, la ventana puede quedar con su ancho y el proceso con el otro hasta el siguiente cambio de tamaño. Viene de 1.4.2 y con una sola ventana es raro.
+- Los demás límites de [1.4.2](RELEASE_1.4.2.md#límites-conocidos) siguen vigentes. Solo macOS Apple Silicon. DMG sin firma Developer ID ni notarización.
