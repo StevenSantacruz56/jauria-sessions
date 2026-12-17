@@ -28,6 +28,8 @@ type Options = {
   setTheme: (theme: string) => void;
   /** Terminal font size, per profile, applied at once (one resize per terminal). */
   terminalFont?: { get: () => number; set: (size: number) => void; min: number; max: number; default: number };
+  /** 1.4.3: how terminals are drawn (local to this app, applied at once). `state` says why WebGL is not in use. */
+  terminalRenderer?: { get: () => 'webgl' | 'dom'; set: (value: 'webgl' | 'dom') => void; state: () => 'webgl' | 'off' | 'unavailable' | 'lost' };
   /** Agentes grouping, per profile (the same preference as the sidebar button). */
   grouping?: { get: () => Grouping; set: (value: Grouping) => void };
   /** Restore the sidebar width, the Proyectos/Agentes split and unfold both sections. */
@@ -129,6 +131,12 @@ export function mountSettings(options: Options): {
     font = select(Array.from({ length: f.max - f.min + 1 }, (_, i) => { const size = f.min + i; return [String(size), `${size} px`] as [string, string]; }));
     fontHelp = help('', 'settings-row-help settings-wrap');
     appearance.append(row(labelled(font, 'Tamaño de letra del terminal', 'font', fontHelp), fontHelp, font));
+  }
+  let renderer: HTMLSelectElement | null = null, rendererHelp: HTMLElement | null = null;
+  if (options.terminalRenderer) {
+    renderer = select([['webgl', 'Acelerado (WebGL)'], ['dom', 'Compatible (DOM)']]);
+    rendererHelp = help('', 'settings-row-help settings-wrap');
+    appearance.append(row(labelled(renderer, 'Dibujo del terminal', 'renderer', rendererHelp), rendererHelp, renderer));
   }
 
   // Barra lateral
@@ -276,6 +284,13 @@ export function mountSettings(options: Options): {
       fontHelp!.textContent = `Letra de ${size} px en todos los terminales (inicial: ${options.terminalFont.default} px). Al cambiarla, cada terminal se reajusta una vez.`;
     }
     if (grouping && options.grouping) grouping.value = options.grouping.get();
+    if (renderer && options.terminalRenderer) {
+      const value = options.terminalRenderer.get(); renderer.value = value; const state = options.terminalRenderer.state();
+      rendererHelp!.textContent = value === 'dom' ? 'Compatible: el navegador dibuja cada fila. Úsalo si ves fallos de dibujo con el modo acelerado.'
+        : state === 'unavailable' ? 'Acelerado elegido, pero WebGL no está disponible en esta ventana: se usa el modo compatible.'
+        : state === 'lost' ? 'Acelerado elegido, pero WebGL falló varias veces en esta ventana: se usa el modo compatible hasta reabrir Jauría.'
+        : 'Acelerado: tablas y líneas de caja continuas. Solo los terminales a la vista lo usan.';
+    }
   }
   function paintRunner(): void {
     const max = current ? Math.min(8, current.maxSupportedSessions) : 0;
@@ -389,6 +404,10 @@ export function mountSettings(options: Options): {
     const f = options.terminalFont!; const size = Number(font!.value);
     if (!Number.isInteger(size) || size < f.min || size > f.max) { paintLocal(); return; }
     f.set(size); paintLocal(); status.textContent = `Letra del terminal: ${size} px.`;
+  });
+  renderer?.addEventListener('change', () => {
+    const value = renderer!.value === 'dom' ? 'dom' : 'webgl';
+    options.terminalRenderer!.set(value); paintLocal(); status.textContent = `Dibujo del terminal: ${value === 'dom' ? 'compatible (DOM)' : 'acelerado (WebGL)'}.`;
   });
   grouping?.addEventListener('change', () => {
     const value: Grouping = grouping!.value === 'state' ? 'state' : 'project';
