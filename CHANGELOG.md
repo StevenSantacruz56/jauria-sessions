@@ -43,6 +43,14 @@ Estados de sesión que dicen la causa, sesiones cortadas al apagar el runner en 
 
 - **«Abrir sesión» ya no pierde el clic.** Cada repintado (estado del runner, foco de la ventana) reescribía el texto del botón y de las herramientas aunque no cambiara; WebKit, el motor de la app, descarta un clic cuyo botón se pulsa sobre un texto y se suelta sobre otro. Ahora esos textos solo se escriben al cambiar, también en otros controles que se repintan solos: los contadores de los filtros (Abiertas, Historial, avisos), «Necesita atención» de la barra de estado, el resumen de recursos, «Activar avisos de macOS…», «Actualizar» en Uso y recursos y «Cancelar turno» de Codex. Era la causa de la prueba intermitente del vínculo de Pulso en WebKit.
 
+### Barra superior
+
+- **«×» en cada pestaña de sesión: oculta la pestaña sin cortar la sesión.** Aparece al pasar el puntero, en la pestaña actual y con el foco de teclado («Ocultar pestaña de <título>»; ayuda «Ocultar pestaña (la sesión sigue abierta)»). La sesión sigue corriendo, sigue en la barra lateral y no se envía nada al runner; el clic no selecciona la pestaña ni marca vistos sus avisos. Si estaba en pantalla, su panel pasa a la pestaña vecina (la de la derecha, si no la de la izquierda, nunca la que muestra el otro panel) o al estado vacío. Con teclado, el foco queda en la pestaña vecina o en Nueva sesión.
+- **Cuándo vuelve la pestaña:** al elegir la sesión desde la barra lateral, los avisos, la paleta, Pulso o el selector del panel; cuando la sesión pasa a «Necesitan tu acción» después de ocultarla (permiso, bloqueo, error, Sin confirmar; un aviso del terminal o un turno terminado no la traen); y siempre que la sesión esté en pantalla. Al abrir la ventana, Dividir o tras Terminar, el panel ya no elige por su cuenta una sesión oculta. Una sesión nueva o una continuación tienen id propio y su pestaña aparece como siempre.
+- **Lo oculto se recuerda por perfil** entre reinicios de la ventana, en el mismo almacenamiento local que las demás preferencias de vista (`jauria:hidden-tabs:<perfil>`, como mucho 512 ids). Los ids de sesiones que el runner ya no lista se olvidan al conectar.
+- **Sin atajo ⌘W:** en macOS ya es «Cerrar ventana» del menú Window, que en 1.4.3 oculta la ventana.
+- La pestaña pasa a ser un contenedor con dos botones hermanos (seleccionar y «×»), montados por clave y sin reescribir su contenido en cada repintado, para que WebKit no pierda el clic.
+
 ## [1.4.2] - 2026-12-04
 
 Historial local que avisa antes de llenarse y se libera solo, sesiones vivas primero al conectar, vínculo de Pulso corregido al continuar una conversación y CPU como porcentaje del equipo. Compatibilidad y verificación en [las notas de 1.4.2](docs/RELEASE_1.4.2.md). La 1.4.1 se preparó pero no llegó a publicarse: todo lo suyo sale en esta versión, junto con los arreglos de terminal y de Nueva sesión de abajo.

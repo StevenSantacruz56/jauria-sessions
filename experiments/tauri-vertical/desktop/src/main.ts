@@ -34,6 +34,7 @@ import { paneMarkup, paintPaneHeader } from './pane-header';
 import { NEW_SESSION_OPTION, SessionPicker, sessionPickerOptions } from './session-picker';
 import { AlertsPopover, alertRows, alertAnnouncement, unseenKeys, statusCounts, needsLabel, finishedLabel, workingLabel, quietLabel } from './alerts-popover';
 import { renderSessionTabs, sessionTabs } from './top-bar';
+import { attentionReveals, neighborTab, pruneHiddenTabs, readHiddenTabs, saveHiddenTabs, withHiddenTab, withoutHiddenTabs, type HiddenTabs } from './hidden-tabs';
 import { mountPulsoPanel } from './pulso-panel';
 import { programStateLabel, type ProgramState } from './program-status';
 import type { ActivityKind } from './session-activity';
@@ -119,6 +120,9 @@ let historyId: string | null = null;
 // «Descartar» and «continuada» (view metadata per profile): those Interrumpidas are Terminadas.
 let dismissed: DismissedSessions = new Map();
 const isRetired = (id: string) => dismissed.has(id);
+// Tabs hidden with «×» (1.4.3, hidden-tabs.ts): view metadata per profile; the sessions keep running.
+let hiddenTabs: HiddenTabs = new Set();
+const hiddenTabKinds = new Map<string, ActivityKind | undefined>();
 attention.retired = isRetired;
 // Runner 1.3.x (window mode): a Terminar the person confirmed is not «Proceso terminó» (the runner 1.4 does the same).
 attention.stopRequested = id => stopping.has(id) || stopFlights.has(id);
@@ -354,6 +358,8 @@ function selectSession(id: string) {
   const chosen = views.get(id)?.session; if (!chosen) return;
   const onScreen = panes.find((pane, index) => pane.id === id && (index === 0 || split));
   if (lifecycleOf(chosen) === 'ended' && !(onScreen && stageView === 'terminal')) { showHistory(id); return; }
+  // Choosing a session whose tab was hidden brings the tab back.
+  rememberHiddenTabs(withoutHiddenTabs(hiddenTabs, [id]));
   source.select(id, attentionSessions()); lastUsed.set(id, ++usedClock);
   stageView = 'terminal';
   const target = panes[focusedPane];
@@ -373,7 +379,7 @@ function setSplit(value: boolean) {
   if (!split) assign(panes[1], null);
   // Dividir only brings an Abierta not shown in the other pane; with none, the pane stays empty (welcome).
   if (split && !panes[1].id) {
-    const candidate = nextOpenSession([panes[0].id], false);
+    const candidate = nextOpenSession([panes[0].id, ...hiddenTabs], false);
     if (candidate) assign(panes[1], candidate.id);
   }
   refresh();
@@ -1006,7 +1012,9 @@ function refresh() {
   // Top bar: session tabs in terminal views, Pulso board tabs while planning.
   $('#session-tabs').hidden = planning; $('#tab-new-session').hidden = planning; $('#pulso-tabs-host').hidden = !planning; $('#pulso-back-terminal').hidden = !planning;
   $('.workbench-header').dataset.view = planning ? 'pulso' : 'terminal';
-  if (!planning) renderSessionTabs($('#session-tabs'), sessionTabs(sessions, panes.map((pane, index) => index === 0 || split ? pane.id : null), stageView === 'terminal' ? current?.id : null, id => activityById.get(id)), selectSession);
+  const shownIds = panes.map((pane, index) => index === 0 || split ? pane.id : null);
+  syncHiddenTabs(shownIds, id => activityById.get(id)?.kind);
+  if (!planning) renderSessionTabs($('#session-tabs'), sessionTabs(sessions, shownIds, stageView === 'terminal' ? current?.id : null, id => activityById.get(id), hiddenTabs), selectSession, hideSessionTab);
   text('#workspace-title', reading ? `Historial · ${historyView()?.session.title ?? ''}` : current?.title ?? 'Tu espacio de trabajo');
   text('#workspace-breadcrumb', current?.cwd?.split('/').filter(Boolean).pop() ?? (current ? providerLabel(current.kind) : 'Sesiones locales'));
   $('#workspace-breadcrumb').hidden = planning;
@@ -1978,6 +1986,8 @@ async function connect() {
       groupingProfile = profileDataDir; sidebarProjects.reset(); sidebarAsked = null; sidebarRetryAt = 0; projectListKey = '';
       try { grouping = readAgentGrouping(localStorage, profileDataDir); } catch { grouping = 'project'; }
       try { dismissed = readDismissed(localStorage, profileDataDir); } catch { dismissed = new Map(); }
+      try { hiddenTabs = readHiddenTabs(localStorage, profileDataDir); } catch { hiddenTabs = new Set(); }
+      hiddenTabKinds.clear();
       // Seen interruptions per profile: one that happened while Jauría was closed is a new alert.
       { const profile = profileDataDir; let seenIncidents: Map<string, string> | null = null; try { seenIncidents = readSeenIncidents(localStorage, profile); } catch { /* unreadable: quiet baseline */ }
         attention.restoreIncidents(seenIncidents, incidents => { try { saveSeenIncidents(localStorage, profile, incidents); } catch { /* holds for this window */ } }); }
@@ -1999,7 +2009,8 @@ async function connect() {
     // recovery); never a Terminada: with neither, the welcome view.
     if (!panes.some(pane => pane.id) && views.size) {
       const sessions = [...views.values()].map(v => v.session);
-      const preferred = sessions.find(s => isLive(s)) ?? orderRecent(sessions).find(s => lifecycleOf(s) === 'interrupted');
+      // 1.4.3: never one whose tab was hidden (showing it would bring the tab back).
+      const preferred = sessions.find(s => isLive(s) && !hiddenTabs.has(s.id)) ?? orderRecent(sessions).find(s => lifecycleOf(s) === 'interrupted' && !hiddenTabs.has(s.id));
       if (preferred) { assign(panes[0], preferred.id); if (filter !== 'open' && filter !== 'activity') filter = openFilter(); }
     }
     if (!split) assign(panes[1], null);
@@ -2158,7 +2169,7 @@ function leavePane(pane: Pane, id: string) {
   if (pane.id !== id) return;
   const index = panes.indexOf(pane);
   const shownElsewhere = panes.filter((other, i) => other !== pane && (i === 0 || split) && other.id).map(other => other.id);
-  const next = nextOpenSession([id, ...shownElsewhere]);
+  const next = nextOpenSession([id, ...shownElsewhere, ...hiddenTabs]);
   focusedPane = index;
   if (next) { selectSession(next.id); return; }
   assign(pane, null); refresh();
@@ -2169,6 +2180,57 @@ function leavePane(pane: Pane, id: string) {
     else pane.trigger.focus();
   };
   place(); setTimeout(() => { if (!disposed && pane.id === null && (document.activeElement === document.body || document.activeElement?.id === 'open-command-palette')) place(); });
+}
+function rememberHiddenTabs(next: HiddenTabs) {
+  if (next === hiddenTabs) return;
+  hiddenTabs = next;
+  try { saveHiddenTabs(localStorage, profileDataDir, hiddenTabs); } catch { /* Optional view metadata: it holds for this window. */ }
+}
+/**
+ * Before the tabs are drawn: a hidden session on screen gets its tab back, so
+ * does one that started asking for the person, and ids the runner no longer
+ * lists are forgotten (only with a full, connected session list).
+ */
+function syncHiddenTabs(shownIds: readonly (string | null)[], kindOf: (id: string) => ActivityKind | undefined) {
+  if (!hiddenTabs.size) { hiddenTabKinds.clear(); return; }
+  let next = withoutHiddenTabs(hiddenTabs, shownIds.filter((id): id is string => !!id));
+  if (connected && !connecting && runner) next = pruneHiddenTabs(next, runner.sessions.map(s => s.id));
+  next = withoutHiddenTabs(next, attentionReveals(next, hiddenTabKinds, kindOf));
+  rememberHiddenTabs(next);
+}
+/**
+ * «×» on a tab: hide it from the bar. The session keeps running and stays in
+ * the sidebar; nothing reaches the runner. A pane showing it takes the next
+ * tab (right, else left) not shown in the other pane, or its empty state. The
+ * tab is never selected and its alerts are not marked seen.
+ */
+function hideSessionTab(id: string) {
+  if (!views.has(id)) return;
+  const strip = $('#session-tabs');
+  const order = Array.from(strip.querySelectorAll<HTMLElement>('.session-tab')).map(tab => tab.dataset.sessionId!);
+  const hadFocus = strip.contains(document.activeElement);
+  rememberHiddenTabs(withHiddenTab(hiddenTabs, id));
+  hiddenTabKinds.set(id, currentActivity.get(id)?.kind);
+  panes.forEach((pane, index) => {
+    if (pane.id !== id || !(index === 0 || split)) return;
+    const others = panes.filter((other, i) => other !== pane && (i === 0 || split)).map(other => other.id);
+    const next = neighborTab(order, id, others);
+    assign(pane, next);
+    if (next && index === focusedPane && stageView === 'terminal') { source.select(next, attentionSessions()); lastUsed.set(next, ++usedClock); }
+  });
+  refresh();
+  // Keyboard: focus stays in the bar (the next tab, else Nueva sesión); a pointer press left focus where it was.
+  if (hadFocus && !strip.contains(document.activeElement)) {
+    const tabs = Array.from(strip.querySelectorAll<HTMLElement>('.session-tab'));
+    const next = neighborTab(order, id, order.filter(tab => !tabs.some(node => node.dataset.sessionId === tab)));
+    const target = next ? tabs.find(node => node.dataset.sessionId === next)?.querySelector<HTMLButtonElement>('.session-tab-select') : null;
+    (target ?? $<HTMLButtonElement>('#tab-new-session')).focus({ preventScroll: true });
+  } else if (stageView === 'terminal' && (document.activeElement === document.body || !document.activeElement)) {
+    // The terminal that had focus left with its pane: focus the one that came in, else the empty state's action.
+    const view = activeView(); if (view) { focusView(view); return; }
+    const welcome = $<HTMLButtonElement>('#welcome-create');
+    (!$('#welcome').hidden && !welcome.disabled ? welcome : $<HTMLButtonElement>('#open-command-palette')).focus({ preventScroll: true });
+  }
 }
 /** Where focus was before it entered the notice (Tab or a click on its button). */
 let beforeNotice: HTMLElement | null = null;
