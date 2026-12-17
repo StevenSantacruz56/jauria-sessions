@@ -1494,7 +1494,8 @@ function loadSessionHistory(id: string): Promise<void> {
   const stale = () => version !== loopVersion || disposed || !views.has(id);
   // A closed session (Historial, Interrumpidas) opens on its last screen: covered while it is replayed.
   const view = views.get(id);
-  const closed = !!view && !isLive(view.session) && view.session.transport !== 'app-server';
+  const closedPty = () => !!view && !isLive(view.session) && view.session.transport !== 'app-server';
+  let closed = closedPty();
   if (closed) coverView(view!, 'Cargando historial…');
   /** One page; a passing bridge failure (a busy store answers late) is retried after each delay, from the same cursor. */
   const readPage = async (): Promise<unknown> => {
@@ -1518,7 +1519,7 @@ function loadSessionHistory(id: string): Promise<void> {
         if (stale()) return;
         // The session's own size: the runner's last seq counts every session, so «N %» stopped far below 100.
         if (tail) readTotal = tail.totalBytes - (tailOmits(tail) ? tail.skippedBytes : 0);
-        if (tailOmits(tail) && view === views.get(id)) {
+        if (tailOmits(tail) && view && view === views.get(id)) {
           archive.seq = tail.after; view.tailPending = true; view.tailOmitted = tail.skippedBytes;
           await new Promise<void>(resolve => view.term.write(omittedLine(tail.skippedBytes), resolve));
           linkLoadAll(view);
@@ -1531,11 +1532,15 @@ function loadSessionHistory(id: string): Promise<void> {
         if (!page || stale()) return;
         if (!validArchivePage(page)) throw new Error('Respuesta de historial inválida.');
         const events = page.events as Event[];
-        if (page.hasMore && !shown && !closed) { shown = true; notice(progress, 'progress'); }
         // Serialized with terminal_live for the same view: one response at a time enters its parser.
         const previous = nativeApplying.get(id);
         if (previous) await previous.catch(() => undefined);
         if (version !== loopVersion) return;
+        // A PTY can exit while a gap page is in flight. Cover only on transition so «Mostrar ahora» sticks.
+        const wasClosed = closed;
+        closed = closedPty();
+        if (closed && !wasClosed) coverView(view!, 'Cargando historial…');
+        if (page.hasMore && !shown && !closed) { shown = true; notice(progress, 'progress'); }
         const applying = (async () => {
           // A closed session's rows are queued for the whole page (one parser wait per page, not per row).
           const batch: ArchiveBatch = { writes: [], historical: new Set(), deferNative: closed };

@@ -21,7 +21,7 @@ const url = server.resolvedUrls!.local[0];
 /** `rolled` (1.4.1): a closed session whose oldest output the runner's rolling trim dropped. */
 /** `tail` (1.4.3): the runner announces sessionTailVersion 1 and answers session_tail_start for `bulk` and `framed`. */
 /** `rows` (1.4.3): a closed framed session of that many stored rows, several frames each (a Claude Code tail of 4 MiB has 1,000–3,500), with other sessions' rows after it. */
-type Options = { lazy: boolean; bulk: number; holdLegacy?: boolean; extra?: boolean; codex?: boolean; fails?: Record<string, number>; purgeRuns?: boolean; rolled?: boolean; tail?: boolean; rows?: number };
+type Options = { lazy: boolean; bulk: number; holdLegacy?: boolean; holdPrior?: boolean; extra?: boolean; codex?: boolean; fails?: Record<string, number>; purgeRuns?: boolean; rolled?: boolean; tail?: boolean; rows?: number };
 
 async function install(page: Page, options: Options) {
   await page.addInitScript(options => {
@@ -86,10 +86,19 @@ async function install(page: Page, options: Options) {
       prior: { first: 10, durable: 9, frames: [1, 2, 3].map(i => ({ index: 9 + i, kind: 'output', data: b64(`NOW-${i}\r\n`) })) },
       live: { first: 1, durable: 0, frames: [{ index: 1, kind: 'resize', data: { rows: 24, cols: 80 } }, { index: 2, kind: 'output', data: b64('LIVE-A\r\n') }] },
     };
+    let priorClosed = false;
+    if (options.holdPrior) {
+      // Two more pages in the gap, one character per stored row.
+      for (let i = 0; i < 128; i++) push('prior', 'provider', frames(generation, [
+        { index: 10 + i, kind: 'output', data: b64(String(i % 10) + (i % 64 === 63 ? '\r\n' : '')) },
+      ]));
+      ring.prior.first += 128; ring.prior.durable += 128;
+      for (const frame of ring.prior.frames) frame.index += 128;
+    }
     const history = (id: string) => { const r = ring[id]; const last = r.frames.at(-1).index; return { state: 'recording', durableFrame: r.durable, lastFrame: last }; };
     const base = { kind: 'terminal', transport: 'pty', cwd: '/synthetic', rows: 24, cols: 80 };
     const sessions = () => [
-      { ...base, id: 'prior', title: 'Previa', status: 'running', terminalStream: { generation, history: history('prior') } },
+      { ...base, id: 'prior', title: 'Previa', status: priorClosed ? 'exited' : 'running', terminalStream: { generation, history: history('prior') } },
       { ...base, id: 'live', title: 'Viva', status: 'running', terminalStream: { generation, history: history('live') } },
       { ...base, id: 'legacy-live', title: 'Antigua viva', status: 'running' },
       { ...base, id: 'old-output', title: 'Formato antiguo', status: 'exited' },
@@ -116,7 +125,7 @@ async function install(page: Page, options: Options) {
       return { events: slice, lastSeq: slice.length ? slice.at(-1).seq : after, hasMore: rest.length > slice.length };
     };
     let legacyGate: ((fail: boolean) => void) | null = null;
-    w.archiveFixture = { calls, inputs, events, get firstLive() { return firstLive; }, holdBulk: false, holdEmpty: false, failEmpty: false, legacyFails: false, emptyMore: '', unknown: '',
+    w.archiveFixture = { closePrior() { priorClosed = true; }, calls, inputs, events, get firstLive() { return firstLive; }, holdBulk: false, holdEmpty: false, failEmpty: false, legacyFails: false, emptyMore: '', unknown: '',
       /** session_events of these ids fail like a bridge timeout: `fails[id]` times (Infinity: always). */
       fails: { ...(options.fails ?? {}) } as Record<string, number>, release() { release?.(); release = null; },
       get legacyWaiting() { return !!legacyGate; }, failLegacy() { w.archiveFixture.legacyFails = true; legacyGate?.(true); legacyGate = null; },
@@ -146,6 +155,10 @@ async function install(page: Page, options: Options) {
         if (!sessions().some(s => s.id === args.id) || w.archiveFixture.unknown === args.id) return { ok: false, error: 'Unknown session' };
         // A broken runner (B3a): an empty page that says there is more.
         if (w.archiveFixture.emptyMore === args.id) return { ok: true, result: { events: [], lastSeq: 0, hasMore: true } };
+        if (args.id === 'prior' && options.holdPrior) {
+          if (args.after > 0) await new Promise<void>(resolve => { release = resolve; });
+          return { ok: true, result: page(events.filter(e => e.sessionId === 'prior'), args.after, args.after ? 64 : 1) };
+        }
         if (args.id === 'bulk' && w.archiveFixture.holdBulk && args.after > 0) await new Promise<void>(resolve => { release = resolve; });
         if (args.id === 'rows' && w.archiveFixture.holdRows && args.after > 0) await new Promise<void>(resolve => { release = resolve; });
         if (args.id === 'empty' && w.archiveFixture.holdEmpty) await new Promise<void>(resolve => { release = resolve; });
@@ -349,6 +362,36 @@ try {
         const notice = await page.locator('#notice').isVisible() ? await page.locator('#notice-text').textContent() : '';
         assert.doesNotMatch(notice ?? '', /desincronizada|incompleto/, notice ?? '');
         assert.doesNotMatch(await page.locator('#history-state').textContent() ?? '', /incompleto/);
+      });
+
+      await t.test('1.4.3: a PTY that closes mid-read covers and batches the remaining gap pages', async () => {
+        const page = await open({ lazy: true, bulk: 0, holdPrior: true });
+        const waitPage = (n: number) => page.waitForFunction(n => (window as any).archiveFixture.calls.filter(
+          (c: any) => c.op === 'session_events' && c.args.id === 'prior').length === n, n);
+        await waitPage(2);
+        // The first live PTY opens in pane 1. Exiting keeps it there while the gap read is pending.
+        const pane = page.locator('.pane:nth-child(1)');
+        assert.equal(await pane.locator('#session-0').getAttribute('data-session-id'), 'prior');
+        await page.waitForFunction(() => document.querySelector('.pane:nth-child(1) .xterm-rows')?.textContent?.includes('PREV-8'));
+        assert.equal(await pane.locator('.history-cover').count(), 0);
+        await page.evaluate(() => (window as any).archiveFixture.closePrior());
+        await pane.locator('.history-banner').filter({ hasText: 'Terminada · solo lectura' }).waitFor();
+        await page.evaluate(() => {
+          const w = window as any, original = w.setTimeout;
+          w.zeroTimers = 0;
+          w.setTimeout = (fn: any, ms?: number, ...rest: any[]) => { if (!ms) w.zeroTimers++; return original(fn, ms, ...rest); };
+          w.archiveFixture.release();
+        });
+        await waitPage(3);
+        const turns = await page.evaluate(() => (window as any).zeroTimers);
+        assert.match(await pane.evaluate(el => el.querySelector('.history-cover')?.textContent ?? ''), /Cargando historial…/, `cover after page two (timer turns: ${turns})`);
+        assert.ok(turns < 32, `timer turns for 64 rows: ${turns}`);
+        await page.evaluate(() => { (window as any).zeroTimers = 0; (window as any).archiveFixture.release(); });
+        await page.waitForFunction(() => document.querySelector('.pane:nth-child(1) .xterm-rows')?.textContent?.includes('NOW-3') && !document.querySelector('.pane:nth-child(1) .history-cover'));
+        const lastTurns = await page.evaluate(() => (window as any).zeroTimers);
+        assert.ok(lastTurns < 32, `timer turns for the last 64 rows: ${lastTurns}`);
+        const digits = Array.from({ length: 128 }, (_, i) => i % 10).join('');
+        assert.equal((await paneText(page)).replace(/\s/g, ''), 'PREV-1PREV-2PREV-3PREV-4PREV-5PREV-6PREV-7PREV-8' + digits + 'NOW-1NOW-2NOW-3');
       });
 
       await t.test('1.4.3: a closed session of thousands of stored rows waits for the parser once per page, not once per row; «N %» is its own', async () => {
