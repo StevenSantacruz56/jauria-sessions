@@ -4,6 +4,10 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 ## [Unreleased]
 
+### Rendimiento
+
+- Presupuesto local y comparador reproducible frente a 1.4.4 para cambio de sesión, latencia de atención, CPU/RAM en reposo y contextos WebGL activos, con el escenario de 12 sesiones y hasta 8 vivas.
+
 ## [1.4.4] - 2026-12-17
 
 Estados de sesión que dicen la causa, sesiones cortadas al apagar el runner en Interrumpidas, versión y commit visibles, y el historial de una sesión cerrada que abre en lo último. La campana conserva el orden y distingue avisos vistos que siguen pendientes; Nueva sesión identifica quién reserva una carpeta, y ⌘⇧J lleva a la siguiente sesión que necesita atención. La 1.4.3 no se publica por separado: sus cambios se entregan con la 1.4.4. Compatibilidad y verificación en [las notas de 1.4.4](docs/RELEASE_1.4.4.md).

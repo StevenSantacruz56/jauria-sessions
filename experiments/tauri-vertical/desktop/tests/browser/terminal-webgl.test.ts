@@ -140,6 +140,19 @@ try {
         }
       });
 
+      await t.test('both visible panes keep WebGL when focus changes', async () => {
+        const page = await open();
+        await page.locator('#toggle-split').click();
+        await page.waitForFunction(() => (document.querySelector('#workbench') as HTMLElement).dataset.webglTerminals === '2');
+        const created = await page.evaluate(() => (window as any).webglContexts.length);
+        await page.locator('.pane:nth-child(2) .xterm-helper-textarea').focus();
+        await page.waitForFunction(() => document.querySelector('.pane:nth-child(2)')?.classList.contains('is-focused'));
+        assert.equal(await renderer(page, '.pane:nth-child(1)'), 'webgl');
+        assert.equal(await renderer(page, '.pane:nth-child(2)'), 'webgl');
+        assert.equal(await liveContexts(page), 2);
+        assert.equal(await page.evaluate(() => (window as any).webglContexts.length), created, 'focus does not replace a live context');
+      });
+
       await t.test('without WebGL2 the terminal stays on DOM and works', async () => {
         const page = await open({ noWebgl: true });
         assert.equal(await renderer(page, '.pane:nth-child(1)'), 'dom');
@@ -187,6 +200,30 @@ try {
         await page.locator('#session-tabs .session-tab[data-session-id="open-0"]').click(); await page.waitForTimeout(200);
         assert.equal(await renderer(page, '.pane:nth-child(1)'), 'webgl');
         assert.equal(await liveContexts(page), 1);
+      });
+
+      await t.test('12 sessions, 8 live: switching recovers hidden output and bounds WebGL after a loss', async () => {
+        const page = await browser.newPage({ viewport: { width: 1220, height: 800 } }); t.after(() => page.close());
+        await countContexts(page);
+        await installWorkbench(page, { open: 8, closed: 4, projects: 1, limit: 8 });
+        await workbenchReady(page, url);
+        assert.equal(await page.evaluate(() => (window as any).workbench.sessions.length), 12);
+        await page.evaluate(() => (window as any).workbench.out('open-7', 'SALIDA-OCULTA\r\n'));
+        await page.locator('#session-tabs .session-tab[data-session-id="open-7"]').click();
+        await page.waitForFunction(() => (document.querySelector('#workbench') as HTMLElement).dataset.webglTerminals === '1');
+        assert.equal(await liveContexts(page), 1);
+        await page.evaluate(() => {
+          const canvas = Array.from(document.querySelectorAll<HTMLCanvasElement>('.pane:nth-child(1) .xterm-screen canvas')).find(c => !!c.getContext('webgl2'))!;
+          canvas.getContext('webgl2')!.getExtension('WEBGL_lose_context')!.loseContext();
+        });
+        await page.waitForFunction(() => document.querySelector('.pane:nth-child(1) .xterm-rows')?.textContent?.includes('SALIDA-OCULTA'), undefined, { timeout: 8000 });
+        assert.equal(await liveContexts(page), 0);
+        await page.evaluate(() => (window as any).workbench.out('open-7', 'SALIDA-POSTERIOR\r\n'));
+        await page.waitForFunction(() => document.querySelector('.pane:nth-child(1) .xterm-rows')?.textContent?.includes('SALIDA-POSTERIOR'));
+        await page.locator('#session-tabs .session-tab[data-session-id="open-0"]').click();
+        await page.locator('#session-tabs .session-tab[data-session-id="open-7"]').click();
+        await page.waitForFunction(() => (document.querySelector('#workbench') as HTMLElement).dataset.webglTerminals === '1');
+        assert.ok(await liveContexts(page) <= 2);
       });
 
       await t.test('focused context loss does not retain the WebGL cursor blink interval', async () => {
