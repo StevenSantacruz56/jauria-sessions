@@ -320,10 +320,20 @@ kbd { font-family: inherit; font-size: 11px; font-weight: 400; color: var(--dim)
 #toggle-sidebar { display: none; }
 .top-tabs { position: relative; display: flex; align-items: center; flex: 0 1 auto; gap: 3px; min-width: 0; height: 100%; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
 .top-tabs::-webkit-scrollbar { display: none; }
-.session-tab { flex: 0 0 auto; max-width: 220px; height: 29px; min-height: 29px; gap: 7px; padding: 0 10px; border: 1px solid transparent; border-radius: var(--radius-control); background: transparent; color: var(--muted); font-size: 12px; font-weight: 500; white-space: nowrap; }
-.session-tab:hover:not(:disabled) { background: var(--hover); color: var(--text); }
-.session-tab[aria-current="true"], .session-tab[aria-current="true"]:hover:not(:disabled) { background: var(--raised); border-color: var(--border); color: var(--text); }
-.session-tab[data-shown="true"]:not([aria-current="true"]) { color: var(--text); }
+/* A tab is a container with two sibling buttons: select (the whole label) and «×» (hide the tab, 1.4.3). */
+.session-tab { display: inline-flex; align-items: center; flex: 0 0 auto; max-width: 220px; height: 29px; min-height: 29px; border: 1px solid transparent; border-radius: var(--radius-control); background: transparent; color: var(--muted); font-size: 12px; font-weight: 500; white-space: nowrap; transition: background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out; }
+.session-tab:hover { background: var(--hover); color: var(--text); }
+.session-tab[data-current="true"], .session-tab[data-current="true"]:hover { background: var(--raised); border-color: var(--border); color: var(--text); }
+.session-tab[data-shown="true"]:not([data-current="true"]) { color: var(--text); }
+.session-tab-select { flex: 1 1 auto; min-width: 0; height: 100%; min-height: 0; gap: 7px; padding: 0 4px 0 10px; border: 0; border-radius: inherit; background: transparent; color: inherit; font-size: inherit; font-weight: inherit; }
+.session-tab-select:hover:not(:disabled), .session-tab-select:active:not(:disabled) { background: transparent; }
+.session-tab-select:focus-visible, .session-tab-close:focus-visible { outline-offset: -2px; }
+/* «×» keeps its slot (the tab never changes width); it shows on hover, on the current tab and with keyboard focus. */
+.session-tab-close { flex: 0 0 auto; width: 18px; height: 18px; min-height: 18px; margin-right: 5px; padding: 3px; border: 0; border-radius: var(--radius-control); background: transparent; color: var(--muted); opacity: 0; }
+.session-tab:hover .session-tab-close, .session-tab:focus-within .session-tab-close, .session-tab[data-current="true"] .session-tab-close { opacity: 1; }
+.session-tab-close:hover:not(:disabled) { background: var(--pressed); color: var(--text); }
+.session-tab-close:active:not(:disabled) { background: var(--pressed); }
+.session-tab-close .icon { width: 12px; height: 12px; }
 .session-tab-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .session-tab .provider-badge { width: 14px; height: 14px; }
 .session-tab .provider-badge:not([data-provider]) { font-size: 11px; }
@@ -576,7 +586,7 @@ pre { padding: 10px; white-space: pre-wrap; overflow-wrap: anywhere; background:
   *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
 }
 @media (forced-colors: active) {
-  .pane.is-focused, .session-tab[aria-current="true"], .session-picker-option.is-active, .command-palette-option.is-active, .session-item[data-selected="true"], .sidebar-row[aria-current="true"], .provider-picker input:checked + .provider-option { outline: 2px solid Highlight; outline-offset: -2px; }
+  .pane.is-focused, .session-tab[data-current="true"], .session-picker-option.is-active, .command-palette-option.is-active, .session-item[data-selected="true"], .sidebar-row[aria-current="true"], .provider-picker input:checked + .provider-option { outline: 2px solid Highlight; outline-offset: -2px; }
   .state-dot, .activity-group-marker { border: 1px solid CanvasText; }
   /* Shapes are drawn with box-shadow and gradients, which forced colors would drop. */
   .agent-indicator { forced-color-adjust: none; }
