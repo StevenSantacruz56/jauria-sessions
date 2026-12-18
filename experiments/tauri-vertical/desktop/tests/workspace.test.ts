@@ -18,7 +18,7 @@ function session(overrides: Partial<WorkspaceSession> = {}): WorkspaceSession {
   return { id: 'session-1', title: 'Revisión de sesión', kind: 'codex', status: 'running', cwd: null, rows: 24, cols: 80, ...overrides };
 }
 
-test('etiquetas: cuatro categorías (1.4.0; 1.4.3: plaza liberada es Terminada); abierta no significa turno en progreso', () => {
+test('etiquetas: cuatro categorías (1.4.0; 1.4.4: plaza liberada es Terminada); abierta no significa turno en progreso', () => {
   const labels = {
     starting: 'Abriendo', running: 'Abierta', exited: 'Terminada', stopped: 'Terminada',
     released: 'Terminada', needs_attention: 'Sin confirmar — ocupa plaza', failed: 'Interrumpida',

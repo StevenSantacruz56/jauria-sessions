@@ -20,8 +20,8 @@ const url = server.resolvedUrls!.local[0];
 
 /** `extra` (1.4.1): closed sessions without saved output (one over the local limit) and one whose ring this runner already dropped. */
 /** `rolled` (1.4.1): a closed session whose oldest output the runner's rolling trim dropped. */
-/** `tail` (1.4.3): the runner announces sessionTailVersion 1 and answers session_tail_start for `bulk` and `framed`. */
-/** `rows` (1.4.3): a closed framed session of that many stored rows, several frames each (a Claude Code tail of 4 MiB has 1,000–3,500), with other sessions' rows after it. */
+/** `tail` (1.4.4): the runner announces sessionTailVersion 1 and answers session_tail_start for `bulk` and `framed`. */
+/** `rows` (1.4.4): a closed framed session of that many stored rows, several frames each (a Claude Code tail of 4 MiB has 1,000–3,500), with other sessions' rows after it. */
 type Options = { lazy: boolean; bulk: number; holdLegacy?: boolean; holdPrior?: boolean; extra?: boolean; codex?: boolean; fails?: Record<string, number>; purgeRuns?: boolean; rolled?: boolean; tail?: boolean; rows?: number };
 
 async function install(page: Page, options: Options) {
@@ -274,7 +274,7 @@ try {
       const cover = (page: Page) => page.evaluate(() => { const n = document.querySelector('#history-terminal .history-cover') as HTMLElement | null; return n ? n.textContent : null; });
       const atBottom = (page: Page) => page.evaluate(() => { const v = document.querySelector('#history-terminal .xterm-viewport') as HTMLElement; return v.scrollTop + v.clientHeight >= v.scrollHeight - 1; });
 
-      await t.test('1.4.3: a large closed session opens on its last line: covered while read underneath, then shown in one go', async () => {
+      await t.test('1.4.4: a large closed session opens on its last line: covered while read underneath, then shown in one go', async () => {
         const page = await open({ lazy: true, bulk: 3000 });
         await page.evaluate(() => { (window as any).archiveFixture.holdBulk = true; });
         await openHistory(page, 'bulk');
@@ -294,7 +294,7 @@ try {
         assert.equal((await calls(page)).filter(c => c.op === 'session_tail_start').length, 0, 'a runner without sessionTailVersion reads everything');
       });
 
-      await t.test('1.4.3: «Mostrar ahora» after 3 s shows the read as it goes', async () => {
+      await t.test('1.4.4: «Mostrar ahora» after 3 s shows the read as it goes', async () => {
         const page = await open({ lazy: true, bulk: 3000 });
         await page.evaluate(() => { (window as any).archiveFixture.holdBulk = true; });
         await openHistory(page, 'bulk');
@@ -308,7 +308,7 @@ try {
         assert.equal(await cover(page), null);
       });
 
-      await t.test('1.4.3: changing session in the middle of a read keeps each read and each cover with its own session', async () => {
+      await t.test('1.4.4: changing session in the middle of a read keeps each read and each cover with its own session', async () => {
         const page = await open({ lazy: true, bulk: 3000 });
         await page.evaluate(() => { (window as any).archiveFixture.holdBulk = true; });
         await openHistory(page, 'bulk');
@@ -329,7 +329,7 @@ try {
         assert.doesNotMatch(text, /OLD-/);
       });
 
-      await t.test('1.4.3: with sessionTailVersion the window replays the last part, says what it left out, and «Cargar todo» brings it', async () => {
+      await t.test('1.4.4: with sessionTailVersion the window replays the last part, says what it left out, and «Cargar todo» brings it', async () => {
         const page = await open({ lazy: true, bulk: 3000, tail: true });
         await openHistory(page, 'bulk');
         await page.waitForFunction(() => document.querySelector('#history-terminal .xterm-rows')?.textContent?.includes('BULK-2999'), undefined, { timeout: 20000 });
@@ -354,7 +354,7 @@ try {
         assert.deepEqual(await page.evaluate(() => (window as any).archiveFixture.inputs), []);
       });
 
-      await t.test('1.4.3: a framed tail starts at a later frame without a hole or a desynchronized view', async () => {
+      await t.test('1.4.4: a framed tail starts at a later frame without a hole or a desynchronized view', async () => {
         const page = await open({ lazy: true, bulk: 30, tail: true });
         await openHistory(page, 'framed');
         await page.waitForFunction(() => document.querySelector('#history-terminal .xterm-rows')?.textContent?.includes('FRAMED-5'), undefined, { timeout: 10000 });
@@ -366,7 +366,7 @@ try {
         assert.doesNotMatch(await page.locator('#history-state').textContent() ?? '', /incompleto/);
       });
 
-      await t.test('1.4.3: a PTY that closes mid-read covers and batches the remaining gap pages', async () => {
+      await t.test('1.4.4: a PTY that closes mid-read covers and batches the remaining gap pages', async () => {
         const page = await open({ lazy: true, bulk: 0, holdPrior: true });
         const waitPage = (n: number) => page.waitForFunction(n => (window as any).archiveFixture.calls.filter(
           (c: any) => c.op === 'session_events' && c.args.id === 'prior').length === n, n);
@@ -396,7 +396,7 @@ try {
         assert.equal((await paneText(page)).replace(/\s/g, ''), 'PREV-1PREV-2PREV-3PREV-4PREV-5PREV-6PREV-7PREV-8' + digits + 'NOW-1NOW-2NOW-3');
       });
 
-      await t.test('1.4.3: a closed session of thousands of stored rows waits for the parser once per page, not once per row; «N %» is its own', async () => {
+      await t.test('1.4.4: a closed session of thousands of stored rows waits for the parser once per page, not once per row; «N %» is its own', async () => {
         const rows = 2000;
         const page = await open({ lazy: true, bulk: 30, rows });
         // Each wait for xterm is a timer turn (clamped to about 4 ms, far more in a hidden window): count them.
@@ -420,7 +420,7 @@ try {
         t.diagnostic(`timer turns for ${rows} stored rows: ${turns}`);
       });
 
-      await t.test('1.4.3 (B3a): an empty page that says there is more is an error at once, not a loop', async () => {
+      await t.test('1.4.4 (B3a): an empty page that says there is more is an error at once, not a loop', async () => {
         const page = await open({ lazy: true, bulk: 30 });
         await page.evaluate(() => { (window as any).archiveFixture.emptyMore = 'old-output'; });
         await openHistory(page, 'old-output');
@@ -431,7 +431,7 @@ try {
         assert.equal(await page.locator('#connection-state').textContent(), 'Conectado');
       });
 
-      await t.test('1.4.3 (B3b): an answer of the runner such as Unknown session is not retried', async () => {
+      await t.test('1.4.4 (B3b): an answer of the runner such as Unknown session is not retried', async () => {
         const page = await open({ lazy: true, bulk: 30 });
         await page.evaluate(() => { (window as any).archiveFixture.unknown = 'old-output'; });
         await openHistory(page, 'old-output');

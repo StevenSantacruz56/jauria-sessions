@@ -1,4 +1,4 @@
-/** App and runner build commits (1.4.3). Pure. */
+/** App and runner build commits (1.4.4). Pure. */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildCommit, commitLabel, commitsDiffer } from '../src/build-info.ts';

@@ -25,11 +25,11 @@ test('labels: four words, «Abriendo» while it starts, and the reason of an int
   assert.equal(interruptionDetail('failed', { exitCode: 1 }), 'Terminó con un error', 'it ran: never «No se inició»');
   assert.equal(interruptionDetail('failed', { exitCode: 1, outputNotRetained: true }), 'Se detuvo y su último tramo de salida no quedó guardado');
   assert.equal(interruptionDetail('interrupted', { exitCode: 1 }), 'El runner se reinició y el proceso ya no existe');
-  assert.equal(interruptionDetail('released'), '', '1.4.3: a freed slot is Terminada, its cause is in endCause');
+  assert.equal(interruptionDetail('released'), '', '1.4.4: a freed slot is Terminada, its cause is in endCause');
   assert.equal(interruptionDetail('exited'), '');
 });
 
-test('1.4.3: the runner\'s shutdown is its own cause of an Interrumpida, without an alert', () => {
+test('1.4.4: the runner\'s shutdown is its own cause of an Interrumpida, without an alert', () => {
   assert.equal(interruptionCause({ cause: 'shutdown' }), 'shutdown');
   assert.equal(interruptionCause({ cause: 'crash' }), 'crash');
   for (const detail of [undefined, null, {}, { cause: 'user' }, { cause: 1 }]) assert.equal(interruptionCause(detail), null);
@@ -52,7 +52,7 @@ test('1.4.3: the runner\'s shutdown is its own cause of an Interrumpida, without
   assert.equal(continuation({ ...structured, codex: { nativeThreadId: null } }, { nativeResume: true }).action, 'restart');
 });
 
-test('1.4.3: how a closed session ended, for the Historial header', () => {
+test('1.4.4: how a closed session ended, for the Historial header', () => {
   assert.equal(endCause('exited', { exitCode: 0, signaled: false }), 'Terminó por su cuenta (código 0)');
   assert.equal(endCause('exited', { exitCode: 2 }), 'Terminó con error (código 2)');
   assert.equal(endCause('exited', { waitResult: { exitCode: 3 } }), 'Terminó con error (código 3)');

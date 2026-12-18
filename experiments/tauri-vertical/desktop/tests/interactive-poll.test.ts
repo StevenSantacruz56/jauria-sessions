@@ -126,7 +126,7 @@ console.log('PASS interactive polling: immediate wake, bounded activity window')
   console.log('PASS simulated call rate at rest within 3-5 calls/s');
 }
 
-// 1.4.3: the idle sleep never runs past the next `status` read, so attention seen
+// 1.4.4: the idle sleep never runs past the next `status` read, so attention seen
 // through status lags at most STATUS_MS (not STATUS_MS plus a 1–2 s sleep).
 {
   let t = 0; const p = new InteractivePoll(() => t);

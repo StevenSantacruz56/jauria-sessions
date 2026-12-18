@@ -503,7 +503,7 @@ async fn restart_runner(app:tauri::AppHandle,state:tauri::State<'_,Bridge>)->Res
     let layout=state.layout.lock().map_err(error)?.clone().ok_or("Conecta primero")?;
     tauri::async_runtime::spawn_blocking(move|| {
         let window=app.get_webview_window("main").ok_or("Ventana de confirmación no disponible")?;
-        let confirmed=app.dialog().message(format!("Perfil: {}\n\nSe detendrán TODAS las sesiones administradas de este perfil y se reiniciará el runner con la versión de Jauria abierta. Se conservan archivos e historial. Con un runner 1.4.3 o posterior, las sesiones abiertas quedan en Interrumpidas y puedes continuarlas; con uno anterior quedan como Terminadas. Confirma solo cuando puedas detener este trabajo.",layout.data_dir.display())).parent(&window).title("Reiniciar runner de Jauria").kind(MessageDialogKind::Warning).buttons(MessageDialogButtons::OkCancel).blocking_show();
+        let confirmed=app.dialog().message(format!("Perfil: {}\n\nSe detendrán TODAS las sesiones administradas de este perfil y se reiniciará el runner con la versión de Jauria abierta. Se conservan archivos e historial. Con un runner 1.4.4 o posterior, las sesiones abiertas quedan en Interrumpidas y puedes continuarlas; con uno anterior quedan como Terminadas. Confirma solo cuando puedas detener este trabajo.",layout.data_dir.display())).parent(&window).title("Reiniciar runner de Jauria").kind(MessageDialogKind::Warning).buttons(MessageDialogButtons::OkCancel).blocking_show();
         if !confirmed{return Ok(false);}
         let response=rpc(&layout,"shutdown",json!({}))?;
         if response["ok"]!=true{return Err("El runner no confirmó el cierre".into());}

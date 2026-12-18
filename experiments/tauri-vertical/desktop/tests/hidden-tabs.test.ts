@@ -1,4 +1,4 @@
-/** Hidden top-bar tabs (1.4.3): persistence per profile, cleanup of ids the
+/** Hidden top-bar tabs (1.4.4): persistence per profile, cleanup of ids the
  * runner no longer lists, the neighbour that takes a pane and the return on a
  * new request for the person. Synthetic in-memory storage only. */
 import assert from 'node:assert/strict';

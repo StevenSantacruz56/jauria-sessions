@@ -167,7 +167,7 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
 }
 
 /**
- * 1.4.3: the shown terminals draw with WebGL by default. A suite that reads the
+ * 1.4.4: the shown terminals draw with WebGL by default. A suite that reads the
  * text or the style of `.xterm-rows` asks for the DOM renderer explicitly, with
  * the same local preference as Configuración → Dibujo del terminal.
  */

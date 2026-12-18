@@ -4,7 +4,9 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 ## [Unreleased]
 
-## [1.4.4]
+## [1.4.4] - 2026-12-17
+
+Estados de sesión que dicen la causa, sesiones cortadas al apagar el runner en Interrumpidas, versión y commit visibles, y el historial de una sesión cerrada que abre en lo último. La campana conserva el orden y distingue avisos vistos que siguen pendientes; Nueva sesión identifica quién reserva una carpeta, y ⌘⇧J lleva a la siguiente sesión que necesita atención. La 1.4.3 no se publica por separado: sus cambios se entregan con la 1.4.4. Compatibilidad y verificación en [las notas de 1.4.4](docs/RELEASE_1.4.4.md).
 
 ### Avisos y estado de los agentes
 
@@ -15,25 +17,20 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 ### Sesiones
 
 - **Nueva sesión.** Si otra sesión tiene reservada la carpeta, el diálogo muestra su nombre y el botón «Ir a la sesión». Con un runner anterior se explica el bloqueo sin identificar la sesión.
-
 - **Ir a la siguiente sesión que me necesita** (⌘⇧J o desde la paleta) recorre las sesiones por prioridad de aviso. En Dividir, si la sesión ya está visible, enfoca su panel. Si no hay ninguna pendiente, aparece un aviso breve.
-
-## [1.4.3] - 2026-12-11
-
-Estados de sesión que dicen la causa, sesiones cortadas al apagar el runner en Interrumpidas, versión y commit visibles, y el historial de una sesión cerrada que abre en lo último. Compatibilidad y verificación en [las notas de 1.4.3](docs/RELEASE_1.4.3.md).
 
 ### Estados de sesión
 
 - **«Plaza liberada» ya no es «Interrumpida».** Liberar plaza es una acción de la persona: la sesión pasa a Terminadas y su cabecera dice «Se liberó la plaza». Interrumpidas queda para lo que terminó sin pedirlo (`interrupted`, `failed`).
 - **Un fallo antes de que el proceso existiera dice «No se inició»** (antes «No llegó a iniciarse»).
-- **La cabecera de Historial dice cómo terminó la sesión**: «Terminó por su cuenta (código 0)», «Terminó con error (código N)», «Terminó por una señal (Killed: 9)», «Se detuvo desde Jauría (Terminar o apagado del runner)», «Se liberó la plaza», «Interrumpida por apagado del runner…», «El runner se cerró inesperadamente…» o «El runner se reinició y el proceso ya no existe» (generación anterior). Un `stopped` anterior a 1.4.3 no distingue Terminar del apagado, así que no afirma cuál fue.
+- **La cabecera de Historial dice cómo terminó la sesión**: «Terminó por su cuenta (código 0)», «Terminó con error (código N)», «Terminó por una señal (Killed: 9)», «Se detuvo desde Jauría (Terminar o apagado del runner)», «Se liberó la plaza», «Interrumpida por apagado del runner…», «El runner se cerró inesperadamente…» o «El runner se reinició y el proceso ya no existe» (generación anterior). Un `stopped` anterior a 1.4.4 no distingue Terminar del apagado, así que no afirma cuál fue.
 - **Sesiones cortadas por apagar o reinstalar el runner en Interrumpidas.** El runner guarda por sesión la primera causa de parada aceptada (Terminar o apagado) bajo el mismo bloqueo que señaliza al proceso: el apagado nunca pisa un Terminar, y un proceso que ya había salido queda `exited`. Un apagado deja las sesiones de terminal, Claude Code, Codex en terminal y las conversaciones estructuradas de Codex como `interrupted` con `detail.cause = "shutdown"` (en las de terminal conserva `exitCode`, `signaled` y `wait`), como fin confirmado: cierra el turno, retira «te necesita» y no emite el aviso «terminó». Terminar sigue dejando `stopped`, también en Codex estructurado (la primera parada aceptada gana). La recuperación tras una caída no añade causa. La ventana las muestra en Interrumpidas con su acción de siempre («Continuar conversación» para Claude Code con identidad registrada y Codex estructurado con turnos; «Empezar de nuevo aquí» para el resto) y el texto «Interrumpida por apagado del runner (al reiniciar o actualizar Jauría)», sin aviso en la campana. Con un runner anterior siguen como Terminadas. El diálogo de Reiniciar runner lo dice.
 - **«Turno terminado»** en lugar de «Terminaron» como sección de la vista por estado (un agente que terminó su turno sigue abierto), y «Último turno cortado por un reinicio del runner» en lugar de «Último turno interrumpido».
 - **Color propio** para una Interrumpida (anillo ámbar) y para una plaza liberada (anillo gris a medio llenar) en la barra lateral.
 
 ### Versión visible
 
-- **Versión y commit arriba en Configuración**: «Jauría 1.4.3 · commit abc1234» y «Runner 1.4.3 · commit abc1234», con aviso si la versión o el commit no coinciden. El logo lo muestra al pasar el puntero y la barra de estado lleva un «v1.4.3» discreto (con un punto ámbar si no coinciden; se oculta en ventanas estrechas).
+- **Versión y commit arriba en Configuración**: «Jauría 1.4.4 · commit abc1234» y «Runner 1.4.4 · commit abc1234», con aviso si la versión o el commit no coinciden. El logo lo muestra al pasar el puntero y la barra de estado lleva un «v1.4.4» discreto (con un punto ámbar si no coinciden; se oculta en ventanas estrechas).
 - El commit de la app se inyecta al compilar (`build.rs`: `JAURIA_COMMIT` o `git rev-parse --short HEAD`; «commit sin registrar» si no hay ninguno). El del runner llega en `status.runnerCommit` y en su diagnóstico (`runner/build.rs`, la misma regla: `JAURIA_COMMIT` si es un hash válido, si no `git rev-parse --short=10 HEAD` con `-dirty` si había cambios, o `unknown`).
 - **El diagnóstico incluye la app** (`app.version`, `app.commit`), que el runner no conoce.
 
@@ -71,7 +68,7 @@ Estados de sesión que dicen la causa, sesiones cortadas al apagar el runner en 
 - **«×» en cada pestaña de sesión: oculta la pestaña sin cortar la sesión.** Aparece al pasar el puntero, en la pestaña actual y con el foco de teclado («Ocultar pestaña de <título>»; ayuda «Ocultar pestaña (la sesión sigue abierta)»). La sesión sigue corriendo, sigue en la barra lateral y no se envía nada al runner; el clic no selecciona la pestaña ni marca vistos sus avisos. Si estaba en pantalla, su panel pasa a la pestaña vecina (la de la derecha, si no la de la izquierda, nunca la que muestra el otro panel), que entra como una selección normal, o al estado vacío. Con teclado, el foco queda en la pestaña vecina, en Nueva sesión o, si no hay plazas, en la paleta de comandos.
 - **Cuándo vuelve la pestaña:** al elegir la sesión desde la barra lateral, los avisos, la paleta, Pulso o el selector del panel; cuando la sesión pasa a «Necesitan tu acción» después de ocultarla (permiso, bloqueo, error, Sin confirmar; un aviso del terminal o un turno terminado no la traen); y siempre que la sesión esté en pantalla. Al abrir la ventana, Dividir o tras Terminar, el panel ya no elige por su cuenta una sesión oculta. Una sesión nueva o una continuación tienen id propio y su pestaña aparece como siempre.
 - **Lo oculto se recuerda por perfil** entre reinicios de la ventana, en el mismo almacenamiento local que las demás preferencias de vista (`jauria:hidden-tabs:<perfil>`, como mucho 512 ids). Se olvidan los ids que la conexión no conoce (la lista del runner al conectar más las sesiones creadas desde entonces): un estado anterior a una sesión recién creada no la vuelve a mostrar.
-- **Sin atajo ⌘W:** en macOS ya es «Cerrar ventana» del menú Window, que en 1.4.3 oculta la ventana.
+- **Sin atajo ⌘W:** en macOS ya es «Cerrar ventana» del menú Window, que en 1.4.4 oculta la ventana.
 - La pestaña pasa a ser un contenedor con dos botones hermanos (seleccionar y «×»), montados por clave y sin reescribir su contenido en cada repintado, para que WebKit no pierda el clic. Cuando aparece o desaparece una pestaña solo se insertan, quitan o mueven las necesarias: las demás conservan el foco y un clic en curso.
 
 ## [1.4.2] - 2026-12-04
@@ -423,8 +420,8 @@ Primera base de desarrollo conservada antes de introducir este changelog.
 - Avisos de sesión, contador en el Dock y notificaciones opcionales de macOS.
 - Correcciones de scroll, geometría, entrada y carga de configuración MCP de Claude Code.
 
-[Unreleased]: https://github.com/StevenSantacruz56/jauria-sessions/compare/v1.4.3...HEAD
-[1.4.3]: https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.4.3
+[Unreleased]: https://github.com/StevenSantacruz56/jauria-sessions/compare/v1.4.4...HEAD
+[1.4.4]: https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.4.4
 [1.4.2]: https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.4.2
 [1.4.1]: https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.4.1
 [1.4.0]: https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.4.0

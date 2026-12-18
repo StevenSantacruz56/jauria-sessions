@@ -286,7 +286,7 @@ test('real browser: native replay is quiet, live survives archive errors, gaps r
     for(const until=Date.now()+1500;Date.now()<until;await page.waitForTimeout(100)) assert.doesNotMatch(await page.locator('#notice').isVisible() ? await page.locator('#notice-text').textContent()??'' : '',/desincronizada/,'a closed gap notice does not come back');
     assert.match(await page.locator('.session-state').first().textContent()??'',/Historial incompleto/);
     await page.evaluate(()=>(window as any).nativeFixture.finish());
-    // 1.4.3: the page after 14 brings the final state frame with the session closed, hasMore
+    // 1.4.4: the page after 14 brings the final state frame with the session closed, hasMore
     // false and lastFrame 15 (durableFrame still behind): applied, the session leaves the poll.
     await page.waitForFunction(()=>(window as any).nativeFixture.snapshot()?.sessions[0]?.status==='exited');
     await page.waitForTimeout(1300);
@@ -319,7 +319,7 @@ test('real browser: native replay is quiet, live survives archive errors, gaps r
 
 
 /**
- * 1.4.3: «Reconstruir vista» repaints under the opaque cover. Records, in the page, the cover coming and going
+ * 1.4.4: «Reconstruir vista» repaints under the opaque cover. Records, in the page, the cover coming and going
  * in the first pane, whether it covered the whole terminal, whether the visible rows had changed between the click
  * that started the rebuild and the cover (the repaint running past, visible; the cursor blink is not text) and how
  * many row changes happened under it, and whether the viewport was at its last line when it left.
@@ -371,7 +371,7 @@ test('real browser: the gap notice closes for good, says the cause and «Reconst
   const browser=await (process.env.TERMINAL_STREAM_ENGINE==='webkit' ? webkit.launch({headless:true}) : chromium.launch({headless:true,channel:'chrome'})).catch(async error=>{await server.close();throw error;});
   try {
     const page=await browser.newPage({viewport:{width:1220,height:800}});
-    // watchCover reads `.xterm-rows` mutations: the DOM renderer, explicitly (1.4.3 draws with WebGL by default).
+    // watchCover reads `.xterm-rows` mutations: the DOM renderer, explicitly (1.4.4 draws with WebGL by default).
     await page.addInitScript(()=>{try{localStorage.setItem('aw-terminal-renderer','dom');}catch{}});
     const errors:string[]=[];page.on('pageerror',e=>errors.push(e.message));
     await page.addInitScript(()=>{
@@ -469,7 +469,7 @@ test('real browser: a session trimmed by the runner shows one line, then its ret
   try {
     for (const lazy of [false, true]) {
       const page=await browser.newPage({viewport:{width:1220,height:800}});
-      // watchCover reads `.xterm-rows` mutations: the DOM renderer, explicitly (1.4.3 draws with WebGL by default).
+      // watchCover reads `.xterm-rows` mutations: the DOM renderer, explicitly (1.4.4 draws with WebGL by default).
       await page.addInitScript(()=>{try{localStorage.setItem('aw-terminal-renderer','dom');}catch{}});
       const errors:string[]=[];page.on('pageerror',e=>errors.push(e.message));
       await page.addInitScript(lazy=>{

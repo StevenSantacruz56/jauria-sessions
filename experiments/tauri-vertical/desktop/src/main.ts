@@ -871,7 +871,7 @@ function syncVersion() {
   const runnerCommit = runner ? buildCommit(runner.runnerCommit) : 'unknown';
   text('#version-app', `Jauría ${appVersion} · ${commit(appCommit)}`);
   text('#version-runner', !runner ? 'Runner: sin conexión'
-    : `Runner ${runner.runnerVersion ?? 'anterior a 1.1, sin número'} · ${runner.runnerCommit === undefined ? 'commit no informado (runner anterior a 1.4.3)' : commit(runnerCommit)}${connected ? '' : ' · sin conexión'}`);
+    : `Runner ${runner.runnerVersion ?? 'anterior a 1.1, sin número'} · ${runner.runnerCommit === undefined ? 'commit no informado (runner anterior a 1.4.4)' : commit(runnerCommit)}${connected ? '' : ' · sin conexión'}`);
   const mismatch = !!runner && (runner.runnerVersion !== appVersion || commitsDiffer(appCommit, runnerCommit));
   // Configuración may not be mounted (or was disposed): every node is optional here.
   const warning = document.querySelector<HTMLElement>('#version-mismatch'); if (warning && warning.hidden !== !mismatch) warning.hidden = !mismatch;

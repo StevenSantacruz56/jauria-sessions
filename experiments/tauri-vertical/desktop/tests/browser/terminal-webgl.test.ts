@@ -1,4 +1,4 @@
-/** WebGL renderer for the terminals on screen (1.4.3). A shown terminal draws
+/** WebGL renderer for the terminals on screen (1.4.4). A shown terminal draws
  * with @xterm/addon-webgl (a canvas, no .xterm-rows), and the box-drawing rows
  * of a Claude Code table join: the vertical stroke of ┼ touches the │ below it
  * with no gap (pixels). Without WebGL2, or after its context is lost, the same

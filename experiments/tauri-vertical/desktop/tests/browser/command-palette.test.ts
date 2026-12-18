@@ -9,7 +9,7 @@ import { mkdir } from 'node:fs/promises';
 import { chromium, webkit, type Page } from 'playwright';
 import { createServer } from 'vite';
 import { POLL_MS, STATUS_MS } from '../../src/interactive-poll.ts';
-/** One `status` cycle at the slowest idle cadence (1.4.3): status every STATUS_MS, checked after the loop's hidden sleep. */
+/** One `status` cycle at the slowest idle cadence (1.4.4): status every STATUS_MS, checked after the loop's hidden sleep. */
 const STATUS_CYCLE_MS = STATUS_MS + Math.max(...POLL_MS.hidden);
 
 const server = await createServer({ configFile: false, logLevel: 'error', server: { host: '127.0.0.1', port: 0, hmr: false } });

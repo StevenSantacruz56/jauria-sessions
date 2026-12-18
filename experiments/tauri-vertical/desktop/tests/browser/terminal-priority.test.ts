@@ -120,7 +120,7 @@ try {
       assert.equal((await page.locator('.xterm-rows').textContent())?.split('b').length,2,'stale response cannot duplicate output');
       assert.equal(await page.locator('.pane-heading .session-state').first().textContent(),'Terminada','late snapshot cannot reopen a closed session');
       await choose(page,0,'foreground');
-      // 1.4.3: a closed session read through its final terminal_live page (closed in it,
+      // 1.4.4: a closed session read through its final terminal_live page (closed in it,
       // hasMore false, cursor at lastFrame) leaves the poll; it is not read again.
       await page.evaluate(()=>(window as any).priorityFixture.hold());
       await page.waitForTimeout(2500);

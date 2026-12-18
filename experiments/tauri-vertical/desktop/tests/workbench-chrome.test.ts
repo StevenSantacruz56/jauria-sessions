@@ -36,7 +36,7 @@ test('picker options (1.4.0): Abiertas with Sin confirmar, continuable Interrump
   assert.equal(options.find((o: any) => o.id === 'c').label, 'Codex', 'a title equal to the provider is not repeated');
   assert.equal(options.find((o: any) => o.id === 'a').selected, true);
   assert.equal(options.find((o: any) => o.id === 'b').disabled, true, 'visible in the other pane');
-  assert.equal(options.some((o: any) => o.id === 'd' || o.id === 'h' || o.id === 'g' || o.id === 'i'), false, 'Terminadas (1.4.3: a freed slot too) and non-continuable Interrumpidas are not offered');
+  assert.equal(options.some((o: any) => o.id === 'd' || o.id === 'h' || o.id === 'g' || o.id === 'i'), false, 'Terminadas (1.4.4: a freed slot too) and non-continuable Interrumpidas are not offered');
   // Without split, only pane 1 blocks a choice from pane 2.
   assert.equal(m.sessionPickerOptions(sessions, 0, ['a', 'b'], false).find((o: any) => o.id === 'b').disabled, false);
   assert.equal(m.sessionPickerOptions(sessions, 1, ['a', 'b'], false).find((o: any) => o.id === 'a').disabled, true);
@@ -75,7 +75,7 @@ test('top-bar tabs: open sessions in runner order, plus closed ones still shown 
   const more = [...sessions, session('e', 'Caída', 'interrupted'), session('f', 'Custodia', 'needs_attention'), session('g', 'Vieja', 'stopped')];
   assert.deepEqual(m.sessionTabs(more, ['a', null], 'a', () => undefined).map((t: any) => t.id), ['a', 'd', 'f']);
   assert.deepEqual(m.sessionTabs(more, ['a', 'e'], 'a', () => undefined).map((t: any) => t.id), ['a', 'd', 'e', 'f'], 'what is on screen keeps its tab');
-  // 1.4.3: a hidden tab is left out (the session is still listed by the runner), unless it is on screen.
+  // 1.4.4: a hidden tab is left out (the session is still listed by the runner), unless it is on screen.
   assert.deepEqual(m.sessionTabs(more, ['a', null], 'a', () => undefined, new Set(['d', 'f'])).map((t: any) => t.id), ['a']);
   assert.deepEqual(m.sessionTabs(more, ['a', 'd'], 'a', () => undefined, new Set(['a', 'd'])).map((t: any) => t.id), ['a', 'd', 'f'], 'on screen wins over hidden');
 });

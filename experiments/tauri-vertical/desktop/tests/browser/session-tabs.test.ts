@@ -1,4 +1,4 @@
-/** Hiding top-bar tabs (1.4.3). «×» takes a tab off the bar without
+/** Hiding top-bar tabs (1.4.4). «×» takes a tab off the bar without
  * selecting it or touching the session (nothing reaches the runner); a pane
  * that showed it takes the neighbour tab or its empty state; the tab comes back
  * when the session is chosen in the sidebar or starts asking for the person;

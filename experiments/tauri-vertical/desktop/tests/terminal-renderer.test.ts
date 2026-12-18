@@ -1,4 +1,4 @@
-/** WebGL renderer bookkeeping (1.4.3): contexts only for shown terminals, the
+/** WebGL renderer bookkeeping (1.4.4): contexts only for shown terminals, the
  * cap, release on hide/close, the DOM fallbacks and the preference. Synthetic
  * terminals and addons; the real addon is covered by
  * tests/browser/terminal-webgl.test.ts in Chrome and WebKit. */

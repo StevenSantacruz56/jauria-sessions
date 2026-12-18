@@ -127,7 +127,7 @@ async function counts(page: Page, total: number, unseen: number) {
 
 /**
  * Waits until the window has read `status` `n` more times after `start` (a snapshot's
- * statusReads). 1.4.3 reads it every STATUS_MS (3 s, was 1 s); a fixed sleep no longer
+ * statusReads). 1.4.4 reads it every STATUS_MS (3 s, was 1 s); a fixed sleep no longer
  * guarantees that a later status was applied.
  */
 async function statusReadsAfter(page: Page, start: number, n = 1) {

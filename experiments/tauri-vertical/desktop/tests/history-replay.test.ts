@@ -1,4 +1,4 @@
-/** Reading a session's saved history (1.4.3): page validity, which errors are retried, the tail answer and its line. Pure. */
+/** Reading a session's saved history (1.4.4): page validity, which errors are retried, the tail answer and its line. Pure. */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { historyPageLimit, historyProgress, historyTailBytes, loadAllColumn, mebibytes, omittedLine, parseTailStart, tailOmits, transientHistoryError, validArchivePage } from '../src/history-replay.ts';

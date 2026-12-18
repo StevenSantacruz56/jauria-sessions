@@ -131,7 +131,7 @@ try {
         assert.equal(await page.locator('#session-list .session-item[data-session-id="crash-claude"]').count(), 1, 'continued: Terminada');
       });
 
-      await t.test('1.4.3: cut by the runner shutdown → Interrumpidas with its cause, Continuar and no bell; a freed slot is Terminada', async () => {
+      await t.test('1.4.4: cut by the runner shutdown → Interrumpidas with its cause, Continuar and no bell; a freed slot is Terminada', async () => {
         const page = await open({ open: 1, closed: 0, nativeResume: true, bindings: ['shut-claude'], sessions: [
           { id: 'shut-claude', title: 'Claude apagada', kind: 'claude', cwd: '/synthetic/shut', status: 'interrupted', pid: 51, detail: { exitCode: 1, signaled: true, wait: 'Killed: 9', cause: 'shutdown' } },
           { id: 'freed', title: 'Plaza liberada', kind: 'claude', cwd: '/synthetic/freed', status: 'released', pid: 52 },
@@ -330,7 +330,7 @@ try {
         await page.locator('#history-view').waitFor();
         assert.equal(await page.locator('#panes').isVisible(), false);
         assert.equal(await page.locator('#history-title').innerText(), 'Historial 1');
-        assert.match(await page.locator('#history-state').innerText(), /^Terminada · Terminó por su cuenta · solo lectura/, '1.4.3: the header says how it ended');
+        assert.match(await page.locator('#history-state').innerText(), /^Terminada · Terminó por su cuenta · solo lectura/, '1.4.4: the header says how it ended');
         assert.equal(await page.locator('#history-terminal .terminal-view').count(), 1);
         assert.deepEqual([await paneSession(page, 1), await paneSession(page, 2)], ids, 'never placed in a pane');
         assert.equal(await focusIn(page), 'history-back');
