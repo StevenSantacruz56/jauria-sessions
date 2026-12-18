@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFile } from 'node:fs/promises';
-import { CLOSED, category, categoryLabel, continuation, dismissedKey, dismissedLimit, endCause, interruptionCause, interruptionDetail, isClosed, lifecycleIncident, lifecycleLabel, orderRecent, readDismissed, saveDismissed, withDismissed } from '../src/session-lifecycle.ts';
+import { CLOSED, category, categoryLabel, continuation, dismissedKey, dismissedLimit, endCause, interruptionCause, interruptionDetail, isClosed, lifecycleIncident, lifecycleLabel, orderRecent, processClosed, readDismissed, saveDismissed, withDismissed } from '../src/session-lifecycle.ts';
 
 test('every runner state has one of four categories; unknown states are Sin confirmar', () => {
   const expected: Record<string, string> = {
@@ -73,6 +73,11 @@ test('closed states free the slot; lifecycle incidents exclude the person’s ow
   assert.throws(() => (CLOSED as string[]).push('x'));
   for (const status of ['starting', 'running', 'needs_attention', 'odd']) assert.equal(isClosed(status), false);
   assert.deepEqual(['needs_attention', 'failed', 'interrupted', 'odd', 'released', 'exited', 'stopped', 'running', 'starting'].filter(lifecycleIncident), ['needs_attention', 'failed', 'interrupted', 'odd']);
+});
+
+test('Liberar plaza does not confirm the process ended', () => {
+  assert.equal(processClosed('released'), false);
+  for (const status of ['exited', 'stopped', 'failed', 'interrupted']) assert.equal(processClosed(status), true);
 });
 
 test('one recovery rule per provider (plan C.4)', () => {

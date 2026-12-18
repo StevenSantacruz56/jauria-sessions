@@ -48,7 +48,7 @@ export function providerBadge(kind: string): { provider: 'claude' | 'codex' | 't
 
 /** Same order as docs/SESSION_ALERTS.md: action, notices, unseen finish, working, waiting, no report. */
 export function agentRank(kind: ActivityKind): number {
-  return ({ needs: 0, notice: 1, finished: 2, working: 3, idle: 4, unreported: 5 } as const)[kind] ?? 5;
+  return ({ needs: 0, notice: 1, finished: 2, working: 3, idle: 4, unreported: 5, closed: 6 } as const)[kind] ?? 6;
 }
 
 export function sortAgents<T extends { id: string }>(sessions: readonly T[], kindOf: (id: string) => ActivityKind): T[] {

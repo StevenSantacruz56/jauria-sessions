@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 const temporary = await mkdtemp(join(tmpdir(), 'jauria-activity-'));
 const output = join(temporary, 'activity.mjs');
 await build({ entryPoints: ['src/session-activity.ts'], bundle: true, platform: 'node', format: 'esm', outfile: output });
-const { sessionActivity, agentActivity, exitFailure, endReason } = await import(pathToFileURL(output).href);
+const { sessionActivity, agentActivity, activityFacts, exitFailure, endReason } = await import(pathToFileURL(output).href);
 const session = { id: 's', title: 'Synthetic session', kind: 'claude', status: 'running', cwd: '/synthetic', rows: 24, cols: 80 };
 const alert = (keys: string[], reason: string) => ({ id: 's', keys: keys.map(key => `s:${key}`), reason, unseen: true, stale: false });
 
@@ -30,7 +30,7 @@ try {
     const failed = agentActivity(ended('exited', { exitCode: 1 }), { id: 's', keys: ['s:agent:ended:1:1'], reason: 'Proceso falló (código 1)', unseen: true, stale: false }, pending);
     assert.deepEqual([failed.kind, failed.label, failed.detail], ['needs', 'Proceso falló', 'Proceso falló (código 1)']);
     const clean = agentActivity(ended('exited', { exitCode: 0 }), undefined, pending);
-    assert.deepEqual([clean.kind, clean.label], ['finished', 'Proceso terminó']);
+    assert.deepEqual([clean.kind, clean.label], ['finished', 'Proceso cerrado']);
     // Window mode (runner 1.3.x) reads the same field.
     assert.equal(sessionActivity(ended('exited', { exitCode: 9 }), alert(['signal:ended'], 'x'), null).kind, 'needs');
     assert.equal(sessionActivity(ended('exited', { exitCode: 0 }), alert(['signal:ended'], 'x'), null).kind, 'finished');
@@ -63,6 +63,34 @@ try {
     assert.equal(sessionActivity(session, alert(['permissions:1:1:[]'], '1 permiso pendiente'), null).label, 'Permiso pendiente');
     assert.equal(sessionActivity(session, alert(['signal:bell'], 'Campana'), null).kind, 'notice');
     assert.equal(sessionActivity(session, alert(['program:done'], 'El agente terminó su turno'), 'idle').kind, 'finished');
-    assert.equal(sessionActivity(session, alert(['signal:ended'], 'El proceso terminó'), null).label, 'Proceso terminó');
+    assert.equal(sessionActivity(session, alert(['signal:ended'], 'El proceso terminó'), null).label, 'Proceso cerrado');
+  });
+  test('a finished turn survives working, and a final status adds a separate process fact', () => {
+    const working = { state: 'working', changedAt: null, turnStartedAt: null, lastTurnMs: null, turnInterrupted: false, pending: { finished: { seq: 1 } } };
+    assert.deepEqual(activityFacts(session, undefined, working).map((fact: any) => fact.label), ['Turno terminado']);
+    const closed = { ...session, status: 'exited', detail: { exitCode: 0 } };
+    assert.deepEqual(activityFacts(closed, undefined, working).map((fact: any) => fact.label), ['Turno terminado', 'Proceso cerrado']);
+    assert.equal(activityFacts(closed, undefined, working)[1].reason, 'Terminó por su cuenta (código 0)');
+  });
+  test('permission custody survives seen and OSC never claims a Claude hook', () => {
+    const seen = { ...alert(['permissions:1'], '1 permiso pendiente'), allRequestsSeen: true };
+    const facts = activityFacts({ ...session, transport: 'app-server' }, seen, { state: 'working', pending: { permission: { seq: 2 } } });
+    assert.equal(facts[0].label, 'Necesita tu decisión');
+    assert.equal(facts[0].reason, 'Vista, sigue pendiente');
+    const osc = activityFacts(session, alert(['program:done'], 'El agente terminó su turno'), null);
+    assert.match(osc[0].origin, /OSC 7501/);
+    assert.doesNotMatch(osc[0].origin, /Claude/);
+    assert.equal(activityFacts({ ...session, status: 'exited' }, undefined, null)[0].label, 'Proceso cerrado');
+    assert.equal(activityFacts(session, alert(['signal:ended'], 'El proceso terminó'), null)[0].origin, 'origen sin confirmar');
+    assert.equal(activityFacts({ ...session, transport: 'app-server' }, undefined, { state: 'idle', changedAt: null, turnStartedAt: null, lastTurnMs: null, turnInterrupted: false, pending: { finished: { seq: 3 } } })[0].origin, 'evento estructurado de Codex');
+  });
+  test('a historical end is not a new finished turn; freeing a slot is not a confirmed process end', () => {
+    const historical = { ...session, status: 'exited', detail: { exitCode: 0 } };
+    assert.equal(agentActivity(historical, undefined, null).kind, 'closed');
+    assert.equal(sessionActivity(historical, undefined, null).kind, 'closed');
+    const released = { ...session, status: 'released' };
+    assert.deepEqual(activityFacts(released, undefined, null).map((fact: any) => fact.label), ['Plaza liberada']);
+    assert.equal(activityFacts(released, undefined, null)[0].origin, 'liberación confirmada por Jauría');
+    assert.equal(agentActivity(released, undefined, null).label, 'Plaza liberada');
   });
 } finally { await rm(temporary, { recursive: true, force: true }); }

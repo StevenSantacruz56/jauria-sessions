@@ -118,7 +118,7 @@ test('working to idle is a finished turn until viewed, even after a later idle r
   assert.equal(t.display('a'), 'idle', 'a repeated done without new work is already seen');
 });
 
-test('blocked is a persistent reported state and new work clears a finished turn', () => {
+test('blocked persists and new work retains an unseen finished turn', () => {
   const t = new ProgramStatusTracker();
   t.set('a', 'working', false);
   assert.deepEqual(t.set('a', 'blocked', true), { changed: true, attention: false });
@@ -128,7 +128,7 @@ test('blocked is a persistent reported state and new work clears a finished turn
   assert.equal(t.display('a'), 'done');
   t.set('a', 'working', false);
   assert.equal(t.display('a'), 'working');
-  assert.equal(t.finishedUnseen('a'), false);
+  assert.equal(t.finishedUnseen('a'), true);
 });
 
 test('tracker clear removes state; clear and reset are idempotent', () => {

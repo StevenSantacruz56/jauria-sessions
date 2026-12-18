@@ -4,6 +4,10 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 ## [Unreleased]
 
+## [2.0.0] - sin publicar
+
+- La actividad distingue «Necesita tu decisión», «Turno terminado» y «Proceso cerrado» como hechos independientes, con motivo y procedencia. Un turno pendiente permanece visible si el agente vuelve a trabajar; el cierre se confirma con el estado final del runner. OSC 7501 se presenta como señal declarada desde el terminal, sin atribuirla a Claude.
+
 ## [1.4.4] - 2026-12-17
 
 Estados de sesión que dicen la causa, sesiones cortadas al apagar el runner en Interrumpidas, versión y commit visibles, y el historial de una sesión cerrada que abre en lo último. La campana conserva el orden y distingue avisos vistos que siguen pendientes; Nueva sesión identifica quién reserva una carpeta, y ⌘⇧J lleva a la siguiente sesión que necesita atención. La 1.4.3 no se publica por separado: sus cambios se entregan con la 1.4.4. Compatibilidad y verificación en [las notas de 1.4.4](docs/RELEASE_1.4.4.md).

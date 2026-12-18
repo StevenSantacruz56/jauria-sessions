@@ -23,6 +23,9 @@ const INTERRUPTED: readonly string[] = ['interrupted', 'failed'];
 export function isClosed(status: string): boolean { return CLOSED.includes(status); }
 export function isLiveStatus(status: string): boolean { return status === 'starting' || status === 'running'; }
 
+/** A final runner status confirms process exit; `released` only frees Jauría's slot. */
+export function processClosed(status: string): boolean { return isClosed(status) && status !== 'released'; }
+
 /** `retired`: an interrupted session the person dismissed or continued (it is Terminada). */
 export function category(status: string, retired = false): LifecycleCategory {
   if (isLiveStatus(status)) return 'open';

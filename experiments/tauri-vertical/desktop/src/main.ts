@@ -1016,10 +1016,10 @@ function refresh() {
     pane.root.hidden = pane === panes[1] && !split;
     pane.root.classList.toggle('is-focused', index === focusedPane);
     pane.trigger.dataset.sessionId = pane.id ?? '';
-    const activity = view && (isLive(view.session) || alertById.has(view.session.id)) ? activityById.get(view.session.id) : undefined;
+    const activity = view ? activityById.get(view.session.id) : undefined;
     paintPaneHeader(pane.root, {
       paneIndex: index, kind: view?.session.kind ?? null, title: view?.session.title ?? null, cwd: view?.session.cwd ?? null,
-      state: view ? (stopUncertain.has(view.session.id) && !finalStatus(view.session.status) ? 'No se pudo confirmar el cierre' : stopping.has(view.session.id) && isLive(view.session) ? 'Terminando…' : isLive(view.session) && programLabel(view.session.id) ? programLabel(view.session.id) : statusLabel(view.session.status)) + (historySuffix(view) ? ` · ${historySuffix(view)}` : '') : 'Sin sesión',
+      state: view ? (stopUncertain.has(view.session.id) && !finalStatus(view.session.status) ? 'No se pudo confirmar el cierre' : stopping.has(view.session.id) && isLive(view.session) ? 'Terminando…' : activity?.facts.length ? activity.facts.map(fact => fact.label).join(' · ') : isLive(view.session) && programLabel(view.session.id) ? programLabel(view.session.id) : statusLabel(view.session.status)) + (historySuffix(view) ? ` · ${historySuffix(view)}` : '') : 'Sin sesión',
       stateKey: view && isLive(view.session) ? source.display(view.session.id) ?? 'unreported' : view?.session.status ?? '',
       activity: activity?.kind ?? null, activityLabel: activity?.label ?? '',
       history: !view || isLive(view.session) ? '' : category(view.session.status) === 'ended' ? 'Terminada · solo lectura' : 'Entrada deshabilitada',
@@ -1113,7 +1113,7 @@ function refresh() {
         const button = document.createElement('button'); button.className = 'session-item'; button.dataset.sessionId = s.id;
         // One visual line. State text stays in the DOM for assistive technology;
         // the indicator shape and its title carry it visually.
-        button.innerHTML = `<span class="provider-badge" aria-hidden="true"></span><span class="session-item-title"></span><span class="session-item-duration"></span><span class="session-item-state"><span class="agent-indicator" aria-hidden="true"></span><span class="session-item-state-label sr-only"></span></span><span class="session-item-meta sr-only"></span>`;
+        button.innerHTML = `<span class="provider-badge" aria-hidden="true"></span><span class="session-item-title"></span><span class="session-item-duration"></span><span class="session-item-state"><span class="agent-indicator" aria-hidden="true"></span><span class="session-item-state-label sr-only"></span></span><span class="session-item-meta"></span>`;
         button.addEventListener('click', () => selectSession(s.id)); section.append(button);
       }
       list.append(section);
@@ -1146,11 +1146,14 @@ function refresh() {
     const time = button.querySelector('.session-item-duration')!;
     if (time.textContent !== duration) time.textContent = duration;
     const state = button.querySelector('.session-item-state-label')!;
-    if (state.textContent !== activity.label) state.textContent = activity.label;
-    const meta = `${providerLabel(s.kind)} · ${alert ? `${alert.unseen ? 'Sin ver · ' : activity.label === seenPending ? '' : 'Visto · '}${alert.reason}` : activity.detail}`;
+    const factLabels = activity.facts.map(fact => `${fact.label}: ${fact.reason} · ${fact.origin}`);
+    const stateText = [activity.label, ...factLabels].filter((value, index, values) => values.indexOf(value) === index).join(' · ');
+    if (state.textContent !== stateText) state.textContent = stateText;
+    const alertPrefix = alert ? alert.unseen ? 'Sin ver · ' : activity.label === seenPending ? '' : 'Visto · ' : '';
+    const meta = `${providerLabel(s.kind)} · ${alertPrefix}${factLabels.length ? `${factLabels.join(' · ')}${alert?.reason ? ` · ${alert.reason}` : ''}` : alert ? alert.reason : activity.detail}`;
     const description = button.querySelector('.session-item-meta')!;
     if (description.textContent !== meta) description.textContent = meta;
-    const tooltip = `${s.title} · ${activity.label} · ${s.cwd ?? providerLabel(s.kind)}${alert ? ` · ${alert.reason}` : ''}`;
+    const tooltip = `${s.title} · ${activity.label} · ${s.cwd ?? providerLabel(s.kind)} · ${factLabels.length ? factLabels.join(' · ') : activity.detail}`;
     if (button.title !== tooltip) button.title = tooltip;
   }
   if (planning) pulsoPanel?.syncLive();
@@ -1221,7 +1224,7 @@ function interruptedSection(rows: readonly Session[]) {
   for (const s of rows) {
     const row = document.createElement('div'); row.className = 'session-row';
     const button = document.createElement('button'); button.className = 'session-item'; button.dataset.sessionId = s.id;
-    button.innerHTML = `<span class="provider-badge" aria-hidden="true"></span><span class="session-item-title"></span><span class="session-item-duration"></span><span class="session-item-state"><span class="agent-indicator" aria-hidden="true"></span><span class="session-item-state-label sr-only"></span></span><span class="session-item-meta sr-only"></span>`;
+    button.innerHTML = `<span class="provider-badge" aria-hidden="true"></span><span class="session-item-title"></span><span class="session-item-duration"></span><span class="session-item-state"><span class="agent-indicator" aria-hidden="true"></span><span class="session-item-state-label sr-only"></span></span><span class="session-item-meta"></span>`;
     button.addEventListener('click', () => selectSession(s.id));
     const dismiss = document.createElement('button'); dismiss.type = 'button'; dismiss.className = 'quiet session-dismiss'; dismiss.dataset.sessionId = s.id;
     dismiss.textContent = 'Descartar'; dismiss.setAttribute('aria-label', `Descartar ${s.title}`); dismiss.title = 'La pasa a Terminadas; no borra nada';

@@ -114,11 +114,11 @@ try {
       assert.ok(selectedEcho<=echoBudgetMs,`echo after selecting painted in ${selectedEcho.toFixed(1)} ms (limit ${echoBudgetMs})`);
       assert.equal(await page.evaluate(()=>(window as any).priorityFixture.waiting),true,'old background request is still held');
       await page.evaluate(()=>(window as any).priorityFixture.finishBackground());
-      await page.waitForFunction(()=>document.querySelector('.pane-heading .session-state')?.textContent==='Terminada');
+      await page.waitForFunction(()=>document.querySelector('.pane-heading .session-state')?.textContent==='Proceso cerrado');
       await page.evaluate(()=>(window as any).priorityFixture.release());
       await page.waitForTimeout(200);
       assert.equal((await page.locator('.xterm-rows').textContent())?.split('b').length,2,'stale response cannot duplicate output');
-      assert.equal(await page.locator('.pane-heading .session-state').first().textContent(),'Terminada','late snapshot cannot reopen a closed session');
+      assert.equal(await page.locator('.pane-heading .session-state').first().textContent(),'Proceso cerrado','late snapshot cannot reopen a closed session');
       await choose(page,0,'foreground');
       // 1.4.4: a closed session read through its final terminal_live page (closed in it,
       // hasMore false, cursor at lastFrame) leaves the poll; it is not read again.
