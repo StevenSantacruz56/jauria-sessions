@@ -27,6 +27,7 @@ async function install(page:Page) {
     w.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'}},async invoke(command:string,request:any){
       if(command==='connect_runner'){connectCount++;return{dataDir:'/synthetic',socket:'/synthetic',status:status(),smoke:false};}
       if(command==='probe_tools')return[];
+      if(command==='claude_folder_trust')return'trusted';
       if(command==='plugin:window|set_badge_count'||command==='plugin:event|listen'||command==='plugin:event|unlisten')return;
       if(command==='runner_request'){
         const {op,args}=request;

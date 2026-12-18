@@ -32,6 +32,7 @@ async function install(page:Page, history = '', options: FixtureOptions = {}){aw
  w.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'}},async invoke(cmd:string,a:any){
   if(cmd==='connect_runner'){w.pulsoFixture.connections++;return{dataDir:'/synthetic',socket:'/synthetic/sock',status:status(),smoke:true};}
   if(cmd==='probe_tools')return[];if(cmd==='home_directory')return'/synthetic/home';if(cmd==='record_ui_evidence')return;if(cmd==='plugin:window|set_badge_count')return;
+  if(cmd==='claude_folder_trust')return'trusted';
   if(cmd==='pulso_request'){
    calls.push({op:a.op,args:structuredClone(a.args)});const x=a.args;let result:any;
    if(a.op==='revision')result={revision:rev};

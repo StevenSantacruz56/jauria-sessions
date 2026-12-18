@@ -70,6 +70,9 @@ async function installMock(page: Page, structured: boolean, preferences = false,
         if (cmd === 'probe_tools') return [];
         if (cmd === 'plugin:event|listen') return 1;
         if (cmd === 'plugin:event|unlisten') return;
+        // Reading Claude's folder trust is an observation for the synthetic session cwd.
+        if (cmd === 'claude_folder_trust' && args?.cwd === '/synthetic/attention-consistency'
+          && Object.keys(args).length === 1) return 'trusted';
         if (cmd === 'record_ui_evidence') { evidence = args.payload; return; }
         if (cmd === 'plugin:window|set_badge_count') { badges.push(args.value); return; }
         if (cmd === 'runner_request') {

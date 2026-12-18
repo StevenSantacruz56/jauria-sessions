@@ -28,6 +28,7 @@ async function install(page: Page, options: Fixture = {}) {
     w.__TAURI_INTERNALS__ = { metadata: { currentWindow: { label: 'main' } }, async invoke(cmd: string, a: any) {
       if (cmd === 'connect_runner') return { dataDir: '/synthetic', socket: '/synthetic.sock', status: status(), smoke: false };
       if (cmd === 'probe_tools') return [];
+      if (cmd === 'claude_folder_trust') return 'trusted';
       if (cmd.startsWith('plugin:')) return cmd === 'plugin:event|listen' ? 1 : undefined;
       if (cmd === 'record_ui_evidence') return;
       if (cmd === 'pulso_request') {

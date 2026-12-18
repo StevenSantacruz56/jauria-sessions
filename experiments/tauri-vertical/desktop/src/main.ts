@@ -46,6 +46,7 @@ import { statusLabel, providerLabel, matchesSession, type SessionFilter } from '
 import { CommandPalette, type PaletteItem } from './command-palette';
 import { appCommands, newSessionUnavailable, paletteEntries, type AppCommandContext, type Theme } from './app-commands';
 import { capacityText, claudeFolderConflict, folderConflict, folderConflictText, folderLabel, isMissingFolderError, providerNames, readRecentFolders, rememberRecentFolder, startBlockedReason, type Provider, type ToolState } from './new-session';
+import { createClaudeTrustLookup, trustNotice } from './claude-trust';
 import { createShortcutHandler, installShortcutListeners, isMacPlatform, shortcutAria, shortcutHint } from './shortcuts';
 import { claimFloating, release as releaseFloating } from './floating';
 import { clampShare, clampWidth, defaultSidebarLayout, effectiveSidebarWidth, maxSidebarWidth, projectsMaxHeight, projectsShare, readSidebarLayout, sameLayout, saveSidebarLayout, separatorKey, sidebarOverlayBelow, sidebarWidth, type SidebarLayout } from './sidebar-layout';
@@ -230,6 +231,7 @@ const stopConfirmMs = 12000;
 // Most recently used sessions: the last tie-break when a pane needs another session.
 const lastUsed = new Map<string, number>(); let usedClock = 0;
 const newDialog = $<HTMLDialogElement>('#new-session-dialog');
+const claudeTrust = createClaudeTrustLookup(cwd => invoke<unknown>('claude_folder_trust', { cwd }), () => refresh());
 const alertsPopover = new AlertsPopover({ button: $<HTMLButtonElement>('#session-alerts'), panel: $('#attention-banner'), list: $('#attention-list'),
   onOpenSession: id => { if (views.has(id)) selectSession(id); }, onToggle: () => queueMicrotask(() => { if (!disposed) refresh(); }) });
 const stopDialog = $<HTMLDialogElement>('#stop-session-dialog');
@@ -273,16 +275,20 @@ function openNew(cwd: string | null = null, preset?: { kind: string; title: stri
   closeSidebar(); newDialog.showModal(); refresh();
   // A preset keeps its tool even if its CLI is missing (the reason says so); otherwise an available one.
   if (!provider) selectAvailableProvider();
+  recheckDialogTrust();
   focusSelectedProvider();
   if (homeDirectory === null) void invoke<string>('home_directory').then(directory => {
     homeDirectory = directory;
     if (version !== newDialogVersion || !newDialog.open) return;
     if (selectedDirectory === null) selectedDirectory = directory;
-    renderFolderOptions(); refresh();
+    renderFolderOptions(); recheckDialogTrust(); refresh();
   }).catch(e => {
     if (version !== newDialogVersion || !newDialog.open || selectedDirectory !== null) return;
     renderFolderOptions(); text('#folder-error', message(e)); $('#folder-error').hidden = false;
   });
+}
+function recheckDialogTrust() {
+  if (newDialog.open && checkedProvider() === 'claude' && selectedDirectory) claudeTrust.show(selectedDirectory);
 }
 function checkedProvider(): Provider | null { const value = document.querySelector<HTMLInputElement>('input[name=provider]:checked')?.value; return value === 'codex' || value === 'claude' || value === 'terminal' ? value : null; }
 function selectAvailableProvider() {
@@ -352,10 +358,12 @@ function syncNewSessionDialog(occupied: number, sessions: Session[]) {
   controlText('#start-session', openingSession ? 'Abriendo sesión…' : 'Abrir sesión');
   startButton.setAttribute('aria-describedby', `${reason ? 'start-blocked-text' : 'session-capacity'}${$('#new-session-error').hidden ? '' : ' new-session-error'}`);
   $('#session-conflict').hidden = !claudeFolderConflict(sessions, provider, selectedDirectory);
+  const trust = newDialog.open && provider === 'claude' && selectedDirectory ? trustNotice(provider, claudeTrust.value(selectedDirectory)) : null;
+  text('#new-claude-trust', trust ?? ''); $('#new-claude-trust').hidden = !newDialog.open || !trust;
   for (const id of ['cancel-session', 'cancel-session-x']) $<HTMLButtonElement>(`#${id}`).disabled = working;
 }
 function setSessionDirectory(directory: string) {
-  selectedDirectory = directory; folderMissing = false; $('#folder-error').hidden = true; $('#new-session-error').hidden = true; renderFolderOptions(); refresh();
+  selectedDirectory = directory; folderMissing = false; $('#folder-error').hidden = true; $('#new-session-error').hidden = true; renderFolderOptions(); recheckDialogTrust(); refresh();
 }
 async function showFolderConflict(id?: string) {
   const error = $('#new-session-error');
@@ -406,6 +414,7 @@ function learnBinding(session: Session) {
  */
 function selectSession(id: string) {
   const chosen = views.get(id)?.session; if (!chosen) return;
+  if (chosen.kind === 'claude' && chosen.cwd) claudeTrust.show(chosen.cwd);
   const onScreen = panes.find((pane, index) => pane.id === id && (index === 0 || split));
   if (lifecycleOf(chosen) === 'ended' && !(onScreen && stageView === 'terminal')) { showHistory(id); return; }
   // Choosing a session whose tab was hidden brings the tab back.
@@ -1027,6 +1036,10 @@ function refresh() {
       note: view && isLocalHistoryLimit(streamMetadata(view.session)?.history)
         ? `Historial local parcial. ${isLive(view.session) ? 'La sesión continúa normalmente. Se alcanzó el límite de guardado local; la salida nueva no se añade al historial de Jauría.' : 'Este límite solo afecta a la salida guardada por Jauría.'} No limita el uso ni afecta la cuota del proveedor.` : '',
     });
+    const trust = view?.session.kind === 'claude' && view.session.cwd ? trustNotice('claude', claudeTrust.value(view.session.cwd)) : null;
+    const trustNode = pane.root.querySelector<HTMLElement>('.pane-claude-trust')!;
+    if (trustNode.textContent !== (trust ?? '')) trustNode.textContent = trust ?? '';
+    trustNode.hidden = !trust || pane.root.hidden;
     pane.picker.refresh();
     paintRecovery(pane, view ?? null);
     (pane.root.querySelector('.fixture-controls') as HTMLElement).hidden = !smoke;
@@ -1179,7 +1192,7 @@ function assign(pane: Pane, id: string | null) {
   if (pane.id) views.get(pane.id)?.host.remove();
   pane.id = id;
   const empty = pane.host.querySelector<HTMLElement>('.empty'); if (empty) empty.hidden = !!id;
-  if (id) { const view = views.get(id)!; openTerminal(view); pane.host.append(view.host); syncTerminalViewport(view.term); scheduleResize(view); }
+  if (id) { const view = views.get(id)!; if (view.session.kind === 'claude' && view.session.cwd) claudeTrust.show(view.session.cwd); openTerminal(view); pane.host.append(view.host); syncTerminalViewport(view.term); scheduleResize(view); }
 }
 /**
  * The recovery overlay of an Interrumpida shown in a pane (plan C.4). It floats
@@ -2145,6 +2158,7 @@ $('#new-session-form').addEventListener('submit', event => {
     try {
       // The CLI may have been removed since the last check: confirm before starting (the newest check wins).
       if (kind !== 'terminal') { await probeTools(); while (probeInFlight) await probeInFlight; if (toolState[kind] === 'missing') { refresh(); return; } }
+      if (kind === 'claude') claudeTrust.show(folder);
       // The chosen project must still be open (another window or an agent may have archived it): never open unlinked in silence.
       let project: { id: string; title: string } | null = null;
       if (projectId) {
@@ -2172,7 +2186,7 @@ $('#new-session-form').addEventListener('submit', event => {
     finally { openingSession = false; }
   });
 });
-document.querySelectorAll<HTMLInputElement>('input[name=provider]').forEach(input => input.addEventListener('change', refresh));
+document.querySelectorAll<HTMLInputElement>('input[name=provider]').forEach(input => input.addEventListener('change', () => { recheckDialogTrust(); refresh(); }));
 for (const id of ['new-session', 'welcome-create', 'tab-new-session']) $(`#${id}`).addEventListener('click', () => openNew());
 // Vertical wheel scrolls the tab strip sideways; the strip hides its scrollbar.
 $('#session-tabs').addEventListener('wheel', event => {

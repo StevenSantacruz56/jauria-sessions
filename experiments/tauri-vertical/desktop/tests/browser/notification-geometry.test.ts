@@ -66,6 +66,7 @@ async function installMock(page: Page) {
       async invoke(cmd: string, args: any) {
         if (cmd === 'connect_runner') return { dataDir: '/synthetic', socket: '/synthetic.sock', status: status(), smoke: true };
         if (cmd === 'probe_tools') return [];
+        if (cmd === 'claude_folder_trust') return 'trusted';
         if (cmd === 'plugin:event|listen') return 1;
         if (cmd === 'plugin:event|unlisten') return;
         if (cmd === 'record_ui_evidence') { evidence = args.payload; return; }
