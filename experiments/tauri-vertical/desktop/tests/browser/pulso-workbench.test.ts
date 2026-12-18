@@ -471,7 +471,8 @@ try{
       assert.equal(await page.locator('.pane').first().locator('.session-state').textContent(),'Necesita tu decisión');
       assert.equal(await page.locator('#status-needs-text').textContent(),'1 te necesita');
       await page.locator('#session-alerts').click();
-      assert.match(await page.locator('#attention-list .alerts-row').first().textContent() ?? '', /Plan sintético · Integración.*Solicita atención/);
+      // PR 3 names the independent decision cause in the tray.
+      assert.match(await page.locator('#attention-list .alerts-row').first().textContent() ?? '', /Plan sintético · Integración.*Necesita tu decisión/);
       await page.keyboard.press('Escape');
       const screenshotDir=process.env.PULSO_SCREENSHOT_DIR;
       if(screenshotDir){

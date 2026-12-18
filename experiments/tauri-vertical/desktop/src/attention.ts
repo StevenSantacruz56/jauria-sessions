@@ -140,17 +140,25 @@ export class SessionAttention {
   }
   see(items: readonly Attention[]) {
     for (const item of items) {
+      this.seeKeys(item.id, item.keys);
+      // Viewing the session consumes all transient activity.
+      this.signals.delete(item.id);
+    }
+  }
+  /** A tray action acknowledges only the causes painted in that row. */
+  seeKeys(id: string, keys: readonly string[]) {
+    if (!keys.length) return;
+    const item = { id, keys };
       const p = this.permissions.get(item.id);
       if (p && !p.stale && item.keys.includes(`${item.id}:${permissionKey(p)}`))
         for (const key of p.keys) this.seeRequest(item.id, key);
       for (const key of item.keys) {
         this.seen.add(key);
+        const signal = /:signal:(bell|notification|ended)$/.exec(key)?.[1];
+        if (signal) { const signals = this.signals.get(id); signals?.delete(signal); if (signals?.size === 0) this.signals.delete(id); }
         const lifecycle = /:state:(interrupted|failed)$/.exec(key);
         if (lifecycle && key === `${item.id}:state:${lifecycle[1]}`) { this.acknowledged.set(item.id, lifecycle[1]); this.remember(item.id, lifecycle[1]); }
       }
-      // Activity is consumed by viewing; lifecycle and permission causes stay listed.
-      this.signals.delete(item.id);
-    }
   }
   seeProgram(id: string) { this.seen.add(`${id}:program:needs`); }
   observeEnd(id: string, previous: string, status: string) {

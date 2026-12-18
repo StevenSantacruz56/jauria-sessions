@@ -34,7 +34,7 @@ import { terminalTheme, terminalTypography } from './terminal-theme';
 import { shell, icon } from './ui';
 import { paneMarkup, paintPaneHeader } from './pane-header';
 import { NEW_SESSION_OPTION, SessionPicker, sessionPickerOptions } from './session-picker';
-import { AlertsPopover, alertRows, createNeedsCycle, alertAnnouncement, unseenKeys, statusCounts, needsLabel, finishedLabel, workingLabel, quietLabel } from './alerts-popover';
+import { AlertsPopover, alertRows, decisionRows, createNeedsCycle, alertAnnouncement, unseenKeys, statusCounts, needsLabel, finishedLabel, workingLabel, quietLabel } from './alerts-popover';
 import { renderSessionTabs, sessionTabs } from './top-bar';
 import { attentionReveals, neighborTab, pruneHiddenTabs, readHiddenTabs, saveHiddenTabs, withHiddenTab, withoutHiddenTabs, type HiddenTabs } from './hidden-tabs';
 import { mountPulsoPanel } from './pulso-panel';
@@ -233,7 +233,9 @@ const lastUsed = new Map<string, number>(); let usedClock = 0;
 const newDialog = $<HTMLDialogElement>('#new-session-dialog');
 const claudeTrust = createClaudeTrustLookup(cwd => invoke<unknown>('claude_folder_trust', { cwd }), () => refresh());
 const alertsPopover = new AlertsPopover({ button: $<HTMLButtonElement>('#session-alerts'), panel: $('#attention-banner'), list: $('#attention-list'),
-  onOpenSession: id => { if (views.has(id)) selectSession(id); }, onToggle: () => queueMicrotask(() => { if (!disposed) refresh(); }) });
+  onOpenSession: id => { if (views.has(id)) selectSession(id); },
+  onMarkRow: row => { source.markKeys(row.id, row.keys, attentionSessions()); refresh(); },
+  onToggle: () => queueMicrotask(() => { if (!disposed) refresh(); }) });
 const stopDialog = $<HTMLDialogElement>('#stop-session-dialog');
 let dialogReturn: HTMLElement | null = null;
 let newDialogVersion = 0;
@@ -967,7 +969,7 @@ function refresh() {
   // The popover floats over the workbench; showing or hiding it never resizes a pane.
   $('#attention-banner').hidden = !alertsPopover.isOpen || !total;
   $('#attention-banner').dataset.open = String(alertsPopover.isOpen && !!total);
-  const firstVisible = alertsPopover.render(rows, hidden);
+  const firstVisible = alertsPopover.render(decisionRows(alerts, id => views.get(id)?.session.title, id => activityById.get(id)), hidden);
   text('#attention-summary', total ? `${total} ${total === 1 ? 'aviso' : 'avisos'}; ${unseen} sin ver.` : 'Sin avisos nuevos.');
   $('#open-attention-session').dataset.sessionId = firstVisible?.id ?? '';
   $('#open-attention-session').setAttribute('aria-label', firstVisible ? `Abrir sesión ${firstVisible.title}` : 'Abrir sesión');
@@ -2595,6 +2597,14 @@ window.addEventListener('beforeunload', () => { void dockBadge.dispose(); }, { o
 $('#session-alerts').addEventListener('click', () => {
   alertsPopover.toggle(); refresh();
   if (alertsPopover.isOpen) $<HTMLButtonElement>('#open-attention-session').focus({ preventScroll: true });
+});
+$('#attention-filters').addEventListener('click', event => {
+  const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-decision-filter]');
+  if (!button) return;
+  const filter = button.dataset.decisionFilter as 'all' | 'needs' | 'finished' | 'closed';
+  alertsPopover.setFilter(filter);
+  for (const item of Array.from(document.querySelectorAll<HTMLButtonElement>('#attention-filters button'))) item.setAttribute('aria-pressed', String(item === button));
+  refresh();
 });
 $('#attention-show-list').addEventListener('click', () => { alertsPopover.close(false); showAttention(); });
 $('#status-needs').addEventListener('click', () => { const id = $('#status-needs').dataset.sessionId; if (id && views.has(id)) selectSession(id); });

@@ -93,6 +93,8 @@ export interface AttentionSource {
   select(id: string, sessions: readonly AttentionSession[]): void;
   /** «Marcar vistos». */
   markAll(sessions: readonly AttentionSession[]): void;
+  /** A row's causes, as painted in the current visit. */
+  markKeys(id: string, keys: readonly string[], sessions: readonly AttentionSession[]): void;
   /** Called by refresh with the sessions in view; may mark consumed frame alerts seen. */
   paint(attended: readonly string[]): void;
   /** xterm OSC 7501 report (window mode only). */
@@ -128,6 +130,11 @@ export class WindowAttentionSource implements AttentionSource {
   }
   markAll(sessions: readonly AttentionSession[]) {
     this.base.see(this.base.list(sessions)); for (const s of sessions) this.tracker.markSeen(s.id);
+  }
+  markKeys(id: string, keys: readonly string[], sessions: readonly AttentionSession[]) {
+    const item = this.base.list(sessions).find(a => a.id === id);
+    if (item) this.base.seeKeys(id, item.keys.filter(key => keys.includes(key)));
+    if (keys.some(key => key.endsWith(':program:done'))) this.tracker.markSeen(id);
   }
   paint() { /* Window mode marks seen inside list/see. */ }
   program(id: string, data: string, attended: boolean): boolean {
@@ -339,6 +346,26 @@ export class RunnerAttentionSource implements AttentionSource {
     for (const id of this.painted.keys()) this.explicit(id);
     // What the person just marked seen is no longer news for macOS either.
     this.retained.clear();
+    void this.flush();
+  }
+  markKeys(id: string, keys: readonly string[], sessions: readonly AttentionSession[]) {
+    const a = this.painted.get(id);
+    const seqs = keys.flatMap(key => {
+      const parts = keyParts(key);
+      return parts?.id === id && parts.epoch === a?.epoch ? [parts.seq] : [];
+    });
+    const through = seqs.length ? Math.max(...seqs) : null;
+    // The runner cursor is cumulative: refusing a later row preserves every
+    // earlier pending cause that this action did not include.
+    if (a && through !== null && this.pending(id, a).some(([kind, p]) => p.seq < through && !keys.includes(agentKey(id, kind, a.epoch, p.seq)))) return;
+    const item = this.list(sessions).find(a => a.id === id);
+    if (item) this.base.seeKeys(id, item.keys.filter(key => keys.includes(key)));
+    if (!a) return;
+    const permission = a.pending.permission;
+    if (permission?.requestId && permission.generation !== undefined && keys.includes(agentKey(id, 'permission', a.epoch, permission.seq)))
+      this.base.seeRequest(id, `${permission.generation}:${permission.requestId}`);
+    if (through === null) return;
+    this.mark(id, a, through, this.pending(id, a).filter(([, p]) => p.seq <= through));
     void this.flush();
   }
   /** Explicit action: everything painted for the session, through the painted alertSeq and epoch. */

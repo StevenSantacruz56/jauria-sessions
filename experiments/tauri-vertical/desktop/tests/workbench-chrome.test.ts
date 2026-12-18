@@ -14,7 +14,7 @@ const src = (name: string) => JSON.stringify(new URL(`../src/${name}`, import.me
 await writeFile(entry, [
   `export { sessionPickerOptions, filterPickerOptions, movePickerIndex, NEW_SESSION_OPTION, pickerGroupLabels } from ${src('session-picker.ts')};`,
   `export { sessionTabs } from ${src('top-bar.ts')};`,
-  `export { visitRows, alertRows, createNeedsCycle, statusCounts, needsLabel, finishedLabel, workingLabel, quietLabel, alertAnnouncement, unseenKeys } from ${src('alerts-popover.ts')};`,
+  `export { visitRows, alertRows, decisionRows, filterDecisionRows, createNeedsCycle, statusCounts, needsLabel, finishedLabel, workingLabel, quietLabel, alertAnnouncement, unseenKeys } from ${src('alerts-popover.ts')};`,
   `export { providerBadge } from ${src('agent-list.ts')};`,
 ].join('\n'));
 const output = join(temporary, 'chrome.mjs');
@@ -134,6 +134,29 @@ test('bell visit keeps ranks, updates metadata, drops missing rows and appends a
   assert.deepEqual(m.visitRows(rows('cba', 'new'), ranks), rows('abc', 'new'));
   assert.deepEqual(m.visitRows(rows('ca', 'new'), ranks), rows('ac', 'new'));
   assert.deepEqual(m.visitRows(rows('cba', 'new'), new Map()), rows('cba', 'new'));
+});
+
+test('decision tray separates causes and keeps each row stable during a visit', () => {
+  const facts = [
+    { kind: 'needs', label: 'Necesita tu decisión', reason: 'Permiso pendiente', origin: 'solicitud estructurada de Codex' },
+    { kind: 'finished', label: 'Turno terminado', reason: 'El agente terminó su turno', origin: 'evento estructurado de Codex' },
+  ];
+  const make = (seq: number) => m.decisionRows([{ id: 's', reason: '', unseen: true,
+    keys: ['s:permissions:1:1:[]', `s:agent:finished:7:${seq}`], unseenKeys: ['s:permissions:1:1:[]', `s:agent:finished:7:${seq}`] }],
+  () => 'Codex', () => ({ kind: 'needs', label: '', facts }));
+  const first = make(1);
+  assert.deepEqual(first.map((row: any) => row.label), ['Necesita tu decisión', 'Turno terminado']);
+  assert.deepEqual(first.map((row: any) => row.keys.length), [1, 1]);
+  assert.deepEqual(m.filterDecisionRows(first, 'finished').map((row: any) => row.label), ['Turno terminado']);
+  const ranks = new Map(); m.visitRows(first, ranks);
+  const next = make(2);
+  assert.deepEqual(m.visitRows(next, ranks).map((row: any) => row.rowId), first.map((row: any) => row.rowId));
+  assert.equal(next[1].unseenKeys[0], 's:agent:finished:7:2', 'a later alert is new');
+  const survivor = m.decisionRows([{ id: 's', reason: '', unseen: true,
+    keys: ['s:agent:finished:7:2'], unseenKeys: ['s:agent:finished:7:2'] }],
+  () => 'Codex', () => ({ kind: 'finished', label: '', facts: [facts[1]] }));
+  assert.equal(survivor[0].rowId, first[1].rowId, 'a surviving cause keeps its identity after the first disappears');
+  assert.deepEqual(m.visitRows(survivor, ranks).map((row: any) => row.rowId), [first[1].rowId]);
 });
 
 test('next needs follows the bell across seen reordering, removals and wraparound', () => {
