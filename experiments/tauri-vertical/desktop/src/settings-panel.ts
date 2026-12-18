@@ -1,5 +1,6 @@
 import './settings-panel.css';
 import { mountAgentPermissions, type PermissionsOptions, type PermissionsContext } from './agent-permissions';
+import { rendererStatusText } from './terminal-renderer';
 
 export type AppSettings = {
   schemaVersion: number;
@@ -407,7 +408,7 @@ export function mountSettings(options: Options): {
   });
   renderer?.addEventListener('change', () => {
     const value = renderer!.value === 'dom' ? 'dom' : 'webgl';
-    options.terminalRenderer!.set(value); paintLocal(); status.textContent = `Dibujo del terminal: ${value === 'dom' ? 'compatible (DOM)' : 'acelerado (WebGL)'}.`;
+    options.terminalRenderer!.set(value); paintLocal(); status.textContent = rendererStatusText(value, options.terminalRenderer!.state());
   });
   grouping?.addEventListener('change', () => {
     const value: Grouping = grouping!.value === 'state' ? 'state' : 'project';

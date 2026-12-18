@@ -36,6 +36,7 @@ Estados de sesión que dicen la causa, sesiones cortadas al apagar el runner en 
 - **Un contexto WebGL solo por terminal a la vista**: el panel enfocado, el otro panel si está dividido o la vista Historial (como mucho 2 a la vez, tope 4). Las pestañas ocultas, Pulso y las vistas cerradas no tienen contexto; al ocultar o cerrar una vista se libera en el momento (`WEBGL_lose_context`), sin esperar al recolector. WebKit no admite más de unos 16 por página.
 - **Si WebGL falla se vuelve al DOM sin perder nada.** Sin WebGL2 (o si el complemento falla al crearse), la ventana sigue con el DOM hasta reabrir Jauría. Si el navegador retira un contexto, ese terminal vuelve al DOM y lo reintenta la próxima vez que se muestre; a la tercera pérdida la ventana se queda en DOM.
 - **Configuración → Apariencia → Dibujo del terminal**: «Acelerado (WebGL)», por defecto, o «Compatible (DOM)», sin recompilar y aplicado al momento (preferencia local `aw-terminal-renderer` de esta app, no del perfil).
+- Al volver de WebGL a DOM se recalculan las columnas de los paneles visibles, incluso tras una pérdida de contexto. Configuración anuncia el renderizador efectivo si WebGL no está disponible.
 
 ### Retención (runner)
 

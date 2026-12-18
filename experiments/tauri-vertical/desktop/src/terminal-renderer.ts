@@ -18,23 +18,43 @@ import type { ITerminalAddon, IDisposable, Terminal } from '@xterm/xterm';
 export type TerminalRenderer = 'webgl' | 'dom';
 export const terminalRendererKey = 'aw-terminal-renderer';
 
-export function readTerminalRenderer(storage: Pick<Storage, 'getItem'>): TerminalRenderer {
-  try { return storage.getItem(terminalRendererKey) === 'dom' ? 'dom' : 'webgl'; } catch { return 'webgl'; }
+export function rendererStorage(get: () => Storage = () => window.localStorage): Storage | undefined {
+  try { return get(); } catch { return undefined; }
 }
-export function saveTerminalRenderer(storage: Pick<Storage, 'setItem' | 'removeItem'>, value: TerminalRenderer): void {
-  try { if (value === 'dom') storage.setItem(terminalRendererKey, 'dom'); else storage.removeItem(terminalRendererKey); } catch { /* Optional view preference. */ }
+export function readTerminalRenderer(storage?: Pick<Storage, 'getItem'>): TerminalRenderer {
+  try { return storage?.getItem(terminalRendererKey) === 'dom' ? 'dom' : 'webgl'; } catch { return 'webgl'; }
+}
+export function saveTerminalRenderer(storage: Pick<Storage, 'setItem' | 'removeItem'> | undefined, value: TerminalRenderer): void {
+  try { if (value === 'dom') storage?.setItem(terminalRendererKey, 'dom'); else storage?.removeItem(terminalRendererKey); } catch { /* Optional view preference. */ }
+}
+
+/** Probe before addon activation: 0.18.0 leaves listeners behind if its constructor finds no WebGL2. */
+export function webgl2Available(document: Pick<Document, 'createElement'>): boolean {
+  const canvas = document.createElement('canvas');
+  try {
+    const gl = canvas.getContext('webgl2');
+    if (!gl) return false;
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return true;
+  } catch { return false; }
 }
 
 export type WebglAddonLike = ITerminalAddon & { onContextLoss: (listener: () => void) => IDisposable };
 /** Why a shown terminal is on DOM: the preference, no WebGL in this window, too many losses, or the cap. */
 export type RendererState = 'webgl' | 'off' | 'unavailable' | 'lost';
+export function rendererStatusText(value: TerminalRenderer, state: RendererState): string {
+  const mode = value === 'dom' || state !== 'webgl' ? 'compatible (DOM)' : 'acelerado (WebGL)';
+  return `Dibujo del terminal: ${mode}.`;
+}
 export type RendererOptions = {
   create: () => WebglAddonLike;
+  available?: () => boolean;
   enabled: boolean;
   cap?: number;
   maxLosses?: number;
   /** After every change of the live count (tests read it from the DOM). */
   changed?: (live: number, state: RendererState) => void;
+  rendererChanged?: (id: string, term: Terminal) => void;
   warn?: (message: string, error?: unknown) => void;
 };
 type Attached = { term: Terminal; addon: WebglAddonLike; canvases: HTMLCanvasElement[]; loss: IDisposable };
@@ -88,6 +108,7 @@ export class TerminalRenderers {
     const before = new Set(Array.from(element.querySelectorAll('canvas')));
     let addon: WebglAddonLike | undefined;
     try {
+      if (this.options.available && !this.options.available()) throw new Error('WebGL2 unavailable');
       addon = this.options.create();
       term.loadAddon(addon);
     } catch (error) {
@@ -97,6 +118,7 @@ export class TerminalRenderers {
       try { addon?.dispose(); } catch { /* never activated */ }
       // A renderer that threw halfway may leave its layer canvases behind: the DOM renderer has none.
       for (const canvas of Array.from(element.querySelectorAll('canvas')).filter(c => !before.has(c))) { this.loseCanvases([canvas]); canvas.remove(); }
+      this.releaseAll();
       this.notify();
       return false;
     }
@@ -110,6 +132,7 @@ export class TerminalRenderers {
       if (this.state !== 'webgl') this.releaseAll();
     });
     this.attached.set(id, { term, addon, canvases, loss });
+    this.options.rendererChanged?.(id, term);
     this.notify();
     return true;
   }
@@ -119,8 +142,14 @@ export class TerminalRenderers {
     const entry = this.attached.get(id); if (!entry) return;
     this.attached.delete(id);
     try { entry.loss.dispose(); } catch { /* already gone */ }
+    // addon-webgl 0.18.0 forgets to dispose its cursor blink manager. Turning
+    // blinking off disposes the manager before the renderer is detached.
+    const blink = entry.term.options.cursorBlink;
+    try { if (blink) entry.term.options.cursorBlink = false; } catch { /* terminal is closing */ }
     try { entry.addon.dispose(); } catch (error) { this.options.warn?.('No se pudo retirar el renderizador WebGL.', error); }
+    try { if (blink) entry.term.options.cursorBlink = blink; } catch { /* terminal is closing */ }
     this.loseCanvases(entry.canvases);
+    this.options.rendererChanged?.(id, entry.term);
     this.notify();
   }
 

@@ -23,7 +23,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebglAddon } from '@xterm/addon-webgl';
-import { TerminalRenderers, readTerminalRenderer, saveTerminalRenderer, type TerminalRenderer } from './terminal-renderer';
+import { TerminalRenderers, readTerminalRenderer, rendererStorage, saveTerminalRenderer, webgl2Available, type TerminalRenderer } from './terminal-renderer';
 import '@xterm/xterm/css/xterm.css';
 import './style.css';
 import { OrderedInput } from './input';
@@ -122,11 +122,13 @@ let stageView: 'terminal' | 'pulso' | 'history' = 'terminal';
  * Everything else (other tabs, Pulso, hidden or closed views) stays on DOM with
  * no context. See terminal-renderer.ts for the fallbacks.
  */
-let terminalRenderer: TerminalRenderer = readTerminalRenderer(localStorage);
+let terminalRenderer: TerminalRenderer = readTerminalRenderer(rendererStorage());
 const renderers = new TerminalRenderers({
   create: () => new WebglAddon(),
+  available: () => webgl2Available(document),
   enabled: terminalRenderer === 'webgl',
   cap: 4,
+  rendererChanged: (id, term) => { const view = views.get(id); if (view?.term === term) scheduleResize(view); },
   changed: (live, state) => { const node = document.querySelector<HTMLElement>('#workbench'); if (node) { node.dataset.webglTerminals = String(live); node.dataset.terminalRenderer = state; } },
   warn: (text, error) => console.warn(text, error ?? ''),
 });
@@ -1119,13 +1121,10 @@ function shownTerminals(): View[] {
 }
 function syncRenderers() {
   const shown = shownTerminals();
-  const before = new Set(shown.filter(view => renderers.has(view.session.id)));
   renderers.sync(shown.map(view => [view.session.id, view.term]));
-  // Cell size can differ by a fraction between renderers: refit what changed renderer.
-  for (const view of shown) if (before.has(view) !== renderers.has(view.session.id)) scheduleResize(view);
 }
 function setTerminalRenderer(value: TerminalRenderer) {
-  terminalRenderer = value; saveTerminalRenderer(localStorage, value);
+  terminalRenderer = value; saveTerminalRenderer(rendererStorage(), value);
   renderers.setEnabled(value === 'webgl'); syncRenderers();
 }
 function assign(pane: Pane, id: string | null) {
