@@ -5,6 +5,7 @@
 import type { Page } from 'playwright';
 
 export type WorkbenchOptions = {
+  claudeTrust?: Record<string, 'trusted' | 'untrusted' | 'unknown'>;
   open?: number;
   closed?: number;
   projects?: number;
@@ -65,13 +66,18 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
     let retention: any = options.retention;
     let failNextStart: { error: string; blockingSessionId?: string } | false = false; let stopMode: 'stopped' | 'needs_attention' | 'hang' | 'reject' = 'stopped';
     let telemetry: any = options.telemetry ?? {};
+    const claudeTrust = { ...options.claudeTrust };
+    const heldTrust = new Set<string>();
+    const trustReleases = new Map<string, () => void>();
     let tools: any[] = [{ tool: 'claude', available: true, version: '2.1.325 (Claude Code)', path: '/synthetic/bin/claude' }, { tool: 'codex', available: false }];
     w.workbench = { out, resizes, inputs, calls, native, sessions, links, linkCalls, resumeMode(mode: typeof resumeMode) { resumeMode = mode; },
       setTelemetry(value: any) { telemetry = value; }, setRetention(value: any) { retention = value; }, get retention() { return retention; },
       remove(id: string) { const index = sessions.findIndex(s => s.id === id); if (index >= 0) sessions.splice(index, 1); }, get settings() { return settings; },
       setStatus(id: string, value: string) { sessions.find(s => s.id === id).status = value; }, setTitle(id: string, value: string) { sessions.find(s => s.id === id).title = value; }, failStart(error = 'No se pudo abrir la carpeta sintética.', blockingSessionId?: string) { failNextStart = { error, blockingSessionId }; },
       /** Nueva sesión: CLI probe result, the folder «Elegir otra carpeta…» returns, links that fail. */
-      setTools(list: any[]) { tools = list; }, archive(id: string) { (projects.find(p => p.id === id) as any).archived = true; }, nextDirectory: null as string | null, failLinks: [...(options.failLinks ?? [])], stopMode(mode: typeof stopMode) { stopMode = mode; } };
+      setTools(list: any[]) { tools = list; }, archive(id: string) { (projects.find(p => p.id === id) as any).archived = true; }, nextDirectory: null as string | null, failLinks: [...(options.failLinks ?? [])], stopMode(mode: typeof stopMode) { stopMode = mode; },
+      setClaudeTrust(cwd: string, value: 'trusted' | 'untrusted' | 'unknown') { claudeTrust[cwd] = value; },
+      holdClaudeTrust(cwd: string) { heldTrust.add(cwd); }, releaseClaudeTrust(cwd: string) { heldTrust.delete(cwd); trustReleases.get(cwd)?.(); trustReleases.delete(cwd); } };
     w.__TAURI_INTERNALS__ = { metadata: { currentWindow: { label: 'main' } }, async invoke(cmd: string, a: any) {
       if (cmd === 'connect_runner') { native.push(cmd); return { dataDir: '/synthetic-profile', socket: '/synthetic.sock', status: status(), smoke: false }; }
       if (cmd === 'probe_tools') {
@@ -82,6 +88,7 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
       }
       if (cmd === 'select_directory') return w.workbench.nextDirectory;
       if (cmd === 'home_directory') return '/synthetic-home';
+      if (cmd === 'claude_folder_trust') { native.push([cmd, a.cwd]); if (heldTrust.has(a.cwd)) await new Promise<void>(resolve => trustReleases.set(a.cwd, resolve)); return claudeTrust[a.cwd] ?? 'trusted'; }
       if (cmd.startsWith('plugin:')) return cmd === 'plugin:event|listen' ? 1 : cmd === 'plugin:notification|is_permission_granted' ? false : undefined;
       if (cmd === 'record_ui_evidence') return;
       if (cmd === 'preview_diagnostic') { native.push(cmd); return { previewId: 'preview-1', content: '{"product":"Jauria","sessions":{"open":2}}' }; }

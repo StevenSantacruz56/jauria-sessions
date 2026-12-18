@@ -28,7 +28,7 @@ export function paneMarkup(index: number) {
     + `<button data-action="release" hidden title="Jauría no puede confirmar que el proceso terminó; libera su plaza sin señalarlo">Liberar plaza…</button>`
     + `<p class="pane-menu-note" hidden></p><button data-action="purge" hidden>Eliminar salida guardada…</button><button data-action="compact" hidden>Compactar eventos antiguos…</button>`
     + `<div class="fixture-controls" hidden><button data-action="shell">Shell de prueba</button><button data-action="ping">Ping</button><button data-action="size">Tamaño</button><button data-action="flood">Carga</button></div>`
-    + `</div></details></div>`
+    + `</div></details></div><p class="pane-claude-trust" role="status" hidden></p>`
     // Recovery of an Interrumpida: floats over the terminal (absolute), never changes its size.
     + `<section class="pane-recovery" role="region" aria-label="Recuperar la sesión interrumpida" hidden><div class="pane-recovery-copy"><p class="pane-recovery-title">Sesión interrumpida</p><p class="pane-recovery-detail"></p><p class="pane-recovery-note"></p></div>`
     + `<div class="pane-recovery-actions"><button type="button" class="primary" data-recovery="primary">Continuar conversación</button><button type="button" class="secondary" data-recovery="output">Ver salida</button><button type="button" class="quiet" data-recovery="expand" hidden>Opciones…</button><button type="button" class="quiet" data-recovery="dismiss" title="La pasa a Terminadas; no borra nada">Descartar</button></div></section>`

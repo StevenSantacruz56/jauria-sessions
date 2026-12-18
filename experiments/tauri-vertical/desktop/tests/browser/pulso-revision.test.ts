@@ -68,6 +68,7 @@ async function install(page: Page, caps: boolean) {
     w.__TAURI_INTERNALS__ = { metadata: { currentWindow: { label: 'main' } }, async invoke(cmd: string, a: any) {
       if (cmd === 'connect_runner') return { dataDir: '/synthetic-e', socket: '/synthetic-e/sock', status: status(), smoke: false };
       if (cmd === 'probe_tools') return []; if (cmd === 'record_ui_evidence') return; if (cmd === 'plugin:window|set_badge_count') return;
+      if (cmd === 'claude_folder_trust') return 'trusted';
       if (cmd === 'pulso_request') {
         calls.push({ op: a.op, args: structuredClone(a.args) }); const x = a.args; let result: any;
         if (a.op === 'revision') result = { revision: rev };

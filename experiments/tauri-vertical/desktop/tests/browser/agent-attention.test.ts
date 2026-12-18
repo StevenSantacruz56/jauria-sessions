@@ -115,6 +115,7 @@ async function install(page: Page, options: Options) {
       async invoke(cmd: string, request: any) {
         if (cmd === 'connect_runner') { connectCount++; return { dataDir: '/synthetic', socket: '/synthetic.sock', status: status(), smoke: false }; }
         if (cmd === 'probe_tools') return [];
+        if (cmd === 'claude_folder_trust') return 'trusted';
         if (cmd === 'plugin:event|listen' || cmd === 'plugin:event|unlisten') return 1;
         if (cmd === 'plugin:window|set_badge_count') { badges.push(request.value); return; }
         if (cmd === 'plugin:notification|is_permission_granted') return true;

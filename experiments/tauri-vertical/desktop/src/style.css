@@ -540,6 +540,7 @@ pre { padding: 10px; white-space: pre-wrap; overflow-wrap: anywhere; background:
 .field-help { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: -10px 0 4px; color: var(--muted); font-size: 12px; line-height: 1.6; }
 .field-error { margin-top: 8px; color: var(--error); font-size: 12px; line-height: 1.6; }
 .field-warning { margin-top: 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-control); color: var(--text); background: var(--raised); font-size: 12px; line-height: 1.6; }
+.pane-claude-trust { position: absolute; z-index: 7; top: 32px; left: 12px; right: 12px; margin: 0; padding: 7px 10px; border: 1px solid var(--border); border-radius: var(--radius-control); color: var(--text); background: var(--raised); font-size: 12px; }
 .field-locked { min-height: 36px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-control); color: var(--muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .form-field > select { width: 100%; min-height: 36px; }
 .link-retry { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }

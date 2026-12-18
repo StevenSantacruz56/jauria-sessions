@@ -139,6 +139,7 @@ async function install(page: Page, options: Options) {
     w.__TAURI_INTERNALS__ = { metadata: { currentWindow: { label: 'main' } }, async invoke(cmd: string, a: any) {
       if (cmd === 'connect_runner') return { dataDir: '/synthetic-history', socket: '/synthetic.sock', status: status(), smoke: false };
       if (cmd === 'probe_tools') return [];
+      if (cmd === 'claude_folder_trust') return 'trusted';
       if (cmd === 'record_ui_evidence') return;
       if (cmd.startsWith('plugin:')) return cmd === 'plugin:event|listen' ? 1 : cmd === 'plugin:notification|is_permission_granted' ? false : undefined;
       if (cmd === 'confirm_history') { calls.push({ op: a.op, args: a.args }); w.archiveFixture.purge(a.args.id); return { ok: true }; }

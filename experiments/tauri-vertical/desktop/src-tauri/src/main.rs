@@ -7,6 +7,7 @@ use std::{fs::{self, OpenOptions}, io::{Read, Write}, os::unix::{fs::{DirBuilder
 use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult};
 mod start_policy;
+mod claude_trust;
 #[path = "../../../runner/src/resources.rs"]
 mod resources;
 #[path = "../../../runner/src/resource_tree.rs"]
@@ -372,6 +373,11 @@ fn home_directory(app: tauri::AppHandle) -> Result<String> {
     Ok(path.to_str().ok_or("La ruta de la carpeta personal no es UTF-8")?.to_owned())
 }
 #[tauri::command]
+fn claude_folder_trust(app: tauri::AppHandle, cwd: String) -> claude_trust::Trust {
+    let Ok(home) = app.path().home_dir() else { return claude_trust::Trust::Unknown };
+    claude_trust::read(&home, Path::new(&cwd))
+}
+#[tauri::command]
 async fn select_directory(app: tauri::AppHandle) -> Result<Option<String>> {
     tauri::async_runtime::spawn_blocking(move || {
         let Some(folder) = app.dialog().file().set_title("Seleccionar carpeta de trabajo").blocking_pick_folder() else { return Ok(None); };
@@ -616,7 +622,7 @@ fn main() {
                 let _ = window.hide();
             }
         })
-        .invoke_handler(tauri::generate_handler![connect_runner, runner_request, pulso_request, confirm_codex_permission, restart_runner, preview_diagnostic, export_diagnostic, confirm_history, select_directory, home_directory, open_notification_settings, release_session, probe_tools, record_ui_evidence, quit_ui])
+        .invoke_handler(tauri::generate_handler![connect_runner, runner_request, pulso_request, confirm_codex_permission, restart_runner, preview_diagnostic, export_diagnostic, confirm_history, select_directory, home_directory, claude_folder_trust, open_notification_settings, release_session, probe_tools, record_ui_evidence, quit_ui])
         .build(tauri::generate_context!()).expect("No se pudo iniciar la interfaz Tauri");
     app.run(|_app, _event| {
         #[cfg(target_os = "macos")]
