@@ -18,6 +18,34 @@ export function alertRows(alerts: readonly AlertInput[], titleOf: (id: string) =
   }).sort((a, b) => agentRank(a.row.kind) - agentRank(b.row.kind) || Number(b.row.unseen) - Number(a.row.unseen) || a.index - b.index).map(entry => entry.row);
 }
 
+/** Selecting a session can move its alert to the end of its rank or clear it.
+ * Keep visited IDs for one pass, always taking priority from the latest bell. */
+export function createNeedsCycle() {
+  let ids: string[] = [];
+  let last: string | null = null;
+  let started = false;
+  const visited = new Set<string>();
+  return {
+    update(rows: readonly AlertRow[]) {
+      ids = rows.filter(row => row.kind === 'needs' || row.kind === 'notice').map(row => row.id);
+      for (const id of visited) if (!ids.includes(id)) visited.delete(id);
+    },
+    next(current: string | null): string | null {
+      if (current !== last) visited.clear();
+      if (started && current && ids.includes(current)) visited.add(current);
+      let target = ids.find(id => !visited.has(id));
+      if (!target) {
+        visited.clear();
+        target = ids.find(id => id !== current) ?? ids[0];
+      }
+      if (target) visited.add(target);
+      if (ids.length) started = true;
+      last = target ?? null;
+      return last;
+    },
+  };
+}
+
 /** Status-bar counters: halo shapes (needs + notices), unseen finishes (check) and explicit working reports. */
 export function statusCounts(kinds: readonly ActivityKind[]) {
   return { needs: kinds.filter(kind => kind === 'needs' || kind === 'notice').length, finished: kinds.filter(kind => kind === 'finished').length, working: kinds.filter(kind => kind === 'working').length };

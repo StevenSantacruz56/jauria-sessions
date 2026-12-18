@@ -14,7 +14,7 @@ const src = (name: string) => JSON.stringify(new URL(`../src/${name}`, import.me
 await writeFile(entry, [
   `export { sessionPickerOptions, filterPickerOptions, movePickerIndex, NEW_SESSION_OPTION, pickerGroupLabels } from ${src('session-picker.ts')};`,
   `export { sessionTabs } from ${src('top-bar.ts')};`,
-  `export { alertRows, statusCounts, needsLabel, finishedLabel, workingLabel, quietLabel, alertAnnouncement, unseenKeys } from ${src('alerts-popover.ts')};`,
+  `export { alertRows, createNeedsCycle, statusCounts, needsLabel, finishedLabel, workingLabel, quietLabel, alertAnnouncement, unseenKeys } from ${src('alerts-popover.ts')};`,
   `export { providerBadge } from ${src('agent-list.ts')};`,
 ].join('\n'));
 const output = join(temporary, 'chrome.mjs');
@@ -122,4 +122,35 @@ test('a second identical alert with a new runner sequence is announced (H11)', (
   const known = m.unseenKeys([row(1)]);
   assert.equal(m.alertAnnouncement(known, [row(1)]), null, 'the same alert is not repeated');
   assert.equal(m.alertAnnouncement(known, [row(2)]), 'Nuevo aviso: Sesión a · Aviso del terminal.', 'same text, new sequence: announced');
+});
+
+test('next needs follows the bell across seen reordering, removals and wraparound', () => {
+  const cycle = m.createNeedsCycle();
+  const rows = (...ids: string[]) => m.alertRows(ids.map(id => ({ id, reason: '', unseen: id !== 'seen' })),
+    (id: string) => id, (id: string) => ({ kind: ['notice', 'finished', 'working'].includes(id) ? id : 'needs', label: '' }));
+  cycle.update(rows('finished', 'notice', 'seen', 'permission', 'error'));
+  assert.equal(cycle.next('working'), 'permission');
+  cycle.update(rows('error', 'seen', 'permission', 'notice'));
+  assert.equal(cycle.next('permission'), 'error');
+  cycle.update(rows('permission', 'seen', 'notice'));
+  assert.equal(cycle.next('error'), 'seen');
+  assert.equal(cycle.next('seen'), 'notice');
+  assert.equal(cycle.next('notice'), 'permission');
+  cycle.update(rows('finished', 'working'));
+  assert.equal(cycle.next('permission'), null);
+  cycle.update(rows('permission', 'error'));
+  assert.equal(cycle.next('permission'), 'error');
+  cycle.update(rows('error'));
+  assert.equal(cycle.next('error'), 'error');
+});
+
+test('first next-needs visit includes the focused session when it has highest priority', () => {
+  const cycle = m.createNeedsCycle();
+  const rows = m.alertRows([
+    { id: 'focused', reason: '', unseen: false },
+    { id: 'other', reason: '', unseen: true },
+  ], (id: string) => id, (id: string) => ({ kind: id === 'focused' ? 'needs' : 'notice', label: '' }));
+  cycle.update(rows);
+  assert.equal(cycle.next('focused'), 'focused');
+  assert.equal(cycle.next('focused'), 'other');
 });

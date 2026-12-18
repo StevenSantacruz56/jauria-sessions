@@ -32,7 +32,7 @@ import { terminalTheme, terminalTypography } from './terminal-theme';
 import { shell, icon } from './ui';
 import { paneMarkup, paintPaneHeader } from './pane-header';
 import { NEW_SESSION_OPTION, SessionPicker, sessionPickerOptions } from './session-picker';
-import { AlertsPopover, alertRows, alertAnnouncement, unseenKeys, statusCounts, needsLabel, finishedLabel, workingLabel, quietLabel } from './alerts-popover';
+import { AlertsPopover, alertRows, createNeedsCycle, alertAnnouncement, unseenKeys, statusCounts, needsLabel, finishedLabel, workingLabel, quietLabel } from './alerts-popover';
 import { renderSessionTabs, sessionTabs } from './top-bar';
 import { mountPulsoPanel } from './pulso-panel';
 import { programStateLabel, type ProgramState } from './program-status';
@@ -179,6 +179,7 @@ function loadSidebarProjects() {
   });
 }
 let currentActivity = new Map<string, { kind: ActivityKind; label: string }>();
+const needsCycle = createNeedsCycle();
 let announcedAlerts = new Set<string>();
 let stopTarget: string | null = null;
 let stopGeneration:number|null=null;
@@ -887,6 +888,7 @@ function refresh() {
   $('#session-alerts').title = `${alertLabel}. ${total - unseen} ya vistas o atendidas.\n` + alerts.map(a => `${views.get(a.id)?.session.title}: ${a.reason}`).join('\n') + (hidden ? `\ny ${hidden} más sin listar` : '');
   // Same priority as the sidebar: action, notices, unseen finish, working, waiting, no report.
   const rows = alertRows(alerts, id => views.get(id)?.session.title, id => activityById.get(id));
+  needsCycle.update(rows);
   const firstAlert = rows[0];
   if (!total && alertsPopover.isOpen) {
     // The bell is already hidden: focus inside the popover goes to the terminal or the palette button, never body.
@@ -2639,6 +2641,15 @@ function commandContext(): AppCommandContext {
       togglePalette: () => palette?.toggle(), newSession: () => openNew(), searchSessions: focusSessionSearch, toggleSplit: () => setSplit(!split), focusOtherPane,
       showPulso, leavePulso, newProject: function newProjectAction() { if (!pulsoNavigationAllowed(newProjectAction)) return; showPulso(); pulsoPanel?.newProject(); },
       openSettings, openUsage: openTelemetry, markAlertsSeen, resetSidebar, toggleSection, createFixtures: smoke ? createFixtures : undefined,
+      nextNeeds() {
+        const current = stageView === 'terminal' ? view?.session.id : stageView === 'history' ? historyId : null;
+        const id = needsCycle.next(current ?? null);
+        if (id) this.openSession(id);
+        else {
+          const hidden = source.hiddenUnseen();
+          notice(hidden ? `Hay ${hidden} ${hidden === 1 ? 'sesión con avisos sin listar' : 'sesiones con avisos sin listar'}. Marca como vistos los avisos listados para que aparezcan.` : 'Ninguna sesión te necesita.');
+        }
+      },
       openSession: function openSessionAction(id) { if (views.has(id) && pulsoNavigationAllowed(() => openSessionAction(id))) selectSession(id); },
       toggleGrouping, showFilter, setTheme: applyTheme, rename: openRename, interrupt: focusInterruptControl,
       stop: id => { const target = views.get(id); if (target) openStopConfirmation(target); },

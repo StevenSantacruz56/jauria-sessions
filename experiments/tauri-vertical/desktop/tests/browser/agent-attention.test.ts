@@ -430,6 +430,64 @@ try {
         });
       });
 
+      await t.test('⌘⇧J and the palette cycle between split panes without moving either session', async () => {
+        await fixture({ runner: true }, async page => {
+          await open(page);
+          const terminal = (pane: number) => page.locator(`.pane:nth-child(${pane}) .xterm-helper-textarea`);
+          await terminal(1).focus();
+          await page.keyboard.press('Meta+Shift+j');
+          await page.locator('#notice[data-kind="info"]:visible').waitFor();
+          assert.equal(await page.locator('#notice-text').textContent(), 'Ninguna sesión te necesita.');
+          assert.equal(await terminal(1).evaluate(node => node === document.activeElement), true);
+
+          await page.locator('#toggle-split').click();
+          await terminal(2).waitFor({ state: 'attached' });
+          await fx(page, "f.agent('background',{state:'blocked'}); f.agent('foreground',{state:'error'});");
+          await page.waitForFunction(() => document.querySelector('#status-needs-text')?.textContent === '2 te necesitan');
+          await terminal(1).focus();
+          await page.keyboard.press('Meta+Shift+j');
+          assert.equal(await terminal(1).evaluate(node => node === document.activeElement), true, 'first visit includes the focused needs session');
+          await page.keyboard.press('Meta+Shift+p');
+          await page.locator('.command-palette-search').fill('siguiente sesión');
+          const action = page.locator('[data-item-id="action:next-needs"]');
+          assert.equal(await action.locator('kbd').textContent(), '⌘⇧J');
+          await page.keyboard.press('Enter');
+          assert.equal(await terminal(2).evaluate(node => node === document.activeElement), true, 'palette visits the other needs session');
+          await page.keyboard.press('Meta+Shift+j');
+          assert.equal(await terminal(1).evaluate(node => node === document.activeElement), true, 'shortcut wraps to the first session');
+          assert.equal(await page.locator('#session-0').getAttribute('data-session-id'), 'foreground');
+          assert.equal(await page.locator('#session-1').getAttribute('data-session-id'), 'background');
+          assert.equal(await fx(page, "return f.calls.includes('input');"), false);
+        });
+      });
+
+      await t.test('first ⌘⇧J visits the focused needs alert before a lower priority notice', async () => {
+        await fixture({ runner: true }, async page => {
+          await open(page);
+          const terminal = page.locator('.pane:nth-child(1) .xterm-helper-textarea');
+          await fx(page, "f.agent('foreground',{state:'blocked'}); f.raise('foreground','needs',null); f.agent('background',{state:'idle',finishedUnseen:false,pending:{bell:{seq:1,frame:null}}});");
+          await page.waitForFunction(() => document.querySelector('#status-needs-text')?.textContent === '2 te necesitan');
+          await terminal.focus();
+          await page.keyboard.press('Meta+Shift+j');
+          assert.equal(await page.locator('.pane:nth-child(1) .pane-session-button').getAttribute('data-session-id'), 'foreground');
+          await page.keyboard.press('Meta+Shift+j');
+          assert.equal(await page.locator('.pane:nth-child(1) .pane-session-button').getAttribute('data-session-id'), 'background');
+        });
+      });
+
+      await t.test('⌘⇧J reports capped runner alerts when only a finish is listed', async () => {
+        await fixture({ runner: true, closed: 1, maxAgents: 1 }, async page => {
+          await open(page);
+          await fx(page, "f.agent('closed-0',{state:'blocked',pending:{needs:{seq:1,frame:null}}}); f.agent('background',{}); document.querySelector('#connect').click();");
+          await page.waitForFunction(() => (window as any).agentFixture.connectCount === 2);
+          await page.waitForFunction(() => document.querySelector<HTMLElement>('#session-alerts')?.dataset.unread === '2');
+          assert.deepEqual(await page.evaluate(() => (window as any).agentFixture.listed()), ['background']);
+          await page.keyboard.press('Meta+Shift+j');
+          await page.locator('#notice[data-kind="info"]:visible').waitFor();
+          assert.equal(await page.locator('#notice-text').textContent(), 'Hay 1 sesión con avisos sin listar. Marca como vistos los avisos listados para que aparezcan.');
+        });
+      });
+
       await t.test('split stage: the second visible pane is attended too (automatic seen, no unread, no macOS), unless covered', async () => {
         await fixture({ runner: true }, async page => {
           await open(page);
