@@ -30,6 +30,14 @@ Estados de sesión que dicen la causa, sesiones cortadas al apagar el runner en 
 - **Con un runner que ofrece `session_tail_start`**, una sesión cerrada reproduce solo sus últimos 4 MiB, con una primera línea «[Salida anterior omitida: N MiB · Cargar todo]». «Cargar todo» (enlace en esa línea, botón en Historial y en el menú del panel) vuelve a pintar todo desde el principio. Con un runner anterior se reproduce todo, como en 1.4.2.
 - **Una página vacía que dice que hay más** (`{events: [], hasMore: true}`) es una respuesta inválida y no un bucle sin pausa; **solo se reintentan los fallos pasajeros del puente** («Runner no respondió a tiempo», «Runner no disponible», «No se pudo enviar al runner»): una respuesta del runner como `Unknown session` falla a la primera.
 
+### Terminal
+
+- **Las tablas de Claude Code se ven continuas.** Los terminales a la vista se dibujan con el renderizador WebGL de xterm (`@xterm/addon-webgl` 0.18.0, MIT, la versión de xterm 5.5.0), que pinta los caracteres de caja (U+2500–U+257F) con glifos propios: las líneas verticales empalman entre filas y los cruces ┼/┤ ya no se quiebran. Con el renderizador DOM cada fila se dibuja como texto y esos caracteres no llenaban la celda. Venía de 1.4.0.
+- **Un contexto WebGL solo por terminal a la vista**: el panel enfocado, el otro panel si está dividido o la vista Historial (como mucho 2 a la vez, tope 4). Las pestañas ocultas, Pulso y las vistas cerradas no tienen contexto; al ocultar o cerrar una vista se libera en el momento (`WEBGL_lose_context`), sin esperar al recolector. WebKit no admite más de unos 16 por página.
+- **Si WebGL falla se vuelve al DOM sin perder nada.** Sin WebGL2 (o si el complemento falla al crearse), la ventana sigue con el DOM hasta reabrir Jauría. Si el navegador retira un contexto, ese terminal vuelve al DOM y lo reintenta la próxima vez que se muestre; a la tercera pérdida la ventana se queda en DOM.
+- **Configuración → Apariencia → Dibujo del terminal**: «Acelerado (WebGL)», por defecto, o «Compatible (DOM)», sin recompilar y aplicado al momento (preferencia local `aw-terminal-renderer` de esta app, no del perfil).
+- Al volver de WebGL a DOM se recalculan las columnas de los paneles visibles, incluso tras una pérdida de contexto. Configuración anuncia el renderizador efectivo si WebGL no está disponible.
+
 ### Retención (runner)
 
 - El borrado automático vuelve a comprobar que no hay sesiones abiertas con el bloqueo de escritura tomado, antes de borrar una sesión terminada grande; ya no puede coincidir con una sesión de Codex que arranque justo en ese intervalo (residual B1 de 1.4.2).

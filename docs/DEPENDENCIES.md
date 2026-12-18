@@ -7,6 +7,7 @@ El código propio usa GPL-3.0-only. Las licencias de la tabla pertenecen a cada 
 | @tauri-apps/api | 2.12.4 | Apache-2.0 OR MIT | [registro](https://www.npmjs.com/package/@tauri-apps/api/v/2.12.4) |
 | @tauri-apps/plugin-notification | 2.8.1 | Apache-2.0 OR MIT | [registro](https://www.npmjs.com/package/@tauri-apps/plugin-notification/v/2.8.1) |
 | @xterm/addon-fit | 0.10.0 | MIT | [registro](https://www.npmjs.com/package/@xterm/addon-fit/v/0.10.0) |
+| @xterm/addon-webgl | 0.18.0 | MIT | [registro](https://www.npmjs.com/package/@xterm/addon-webgl/v/0.18.0) |
 | @xterm/xterm | 5.5.0 | MIT | [registro](https://www.npmjs.com/package/@xterm/xterm/v/5.5.0) |
 | @tauri-apps/cli | 2.12.4 | Apache-2.0 OR MIT | [registro](https://www.npmjs.com/package/@tauri-apps/cli/v/2.12.4) |
 | playwright | 1.65.0 | Apache-2.0 | [registro](https://www.npmjs.com/package/playwright/v/1.65.0) |

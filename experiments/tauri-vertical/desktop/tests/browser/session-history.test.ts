@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { chromium, webkit, type Page } from 'playwright';
 import { createServer } from 'vite';
+import { useDomRenderer } from './workbench-fixture.ts';
 
 const server = await createServer({ configFile: false, logLevel: 'error', server: { host: '127.0.0.1', port: 0, hmr: false } });
 await server.listen();
@@ -204,6 +205,7 @@ try {
       t.after(() => browser.close());
       async function open(options: Options) {
         const page = await browser.newPage({ viewport: { width: 1220, height: 800 } }); t.after(() => page.close());
+        await useDomRenderer(page); // reads `.xterm-rows`
         await install(page, options); await page.goto(url);
         await page.waitForFunction(() => document.querySelector('#connection-state')?.textContent === 'Conectado');
         await page.waitForFunction(() => (window as any).archiveFixture.firstLive !== null, undefined, { timeout: 20000 });

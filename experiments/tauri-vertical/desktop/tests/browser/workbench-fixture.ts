@@ -166,6 +166,13 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
   }, options);
 }
 
+/**
+ * 1.4.3: the shown terminals draw with WebGL by default. A suite that reads the
+ * text or the style of `.xterm-rows` asks for the DOM renderer explicitly, with
+ * the same local preference as Configuración → Dibujo del terminal.
+ */
+export const useDomRenderer = (page: Page) => page.addInitScript(() => { try { localStorage.setItem('aw-terminal-renderer', 'dom'); } catch { /* opaque origin */ } });
+
 export async function workbenchReady(page: Page, url: string) {
   await page.goto(url);
   await page.waitForFunction(() => document.querySelector('#connection-state')?.textContent === 'Conectado');

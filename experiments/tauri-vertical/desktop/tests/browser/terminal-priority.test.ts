@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { chromium, webkit, type Page } from 'playwright';
 import { createServer } from 'vite';
+import { useDomRenderer } from './workbench-fixture.ts';
 
 const server = await createServer({ configFile:false, server:{ host:'127.0.0.1', port:0, hmr:false } });
 await server.listen();
@@ -87,6 +88,7 @@ try {
     const browser=await engine.launch(engine===chromium?{channel:'chrome'}:{});
     const page=await browser.newPage({viewport:{width:1220,height:800}});
     try {
+      await useDomRenderer(page); // reads `.xterm-rows`
       await install(page);await page.goto(url);
       await page.waitForFunction(()=>document.querySelector('#connection-state')?.textContent==='Conectado');
       await page.waitForFunction(()=>!(document.querySelector('.xterm-helper-textarea') as HTMLTextAreaElement | null)?.disabled);
