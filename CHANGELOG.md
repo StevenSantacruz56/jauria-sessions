@@ -4,6 +4,10 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 ## [Unreleased]
 
+## [1.4.4]
+
+- **Nueva sesión.** Si otra sesión tiene reservada la carpeta, el diálogo muestra su nombre y el botón «Ir a la sesión». Con un runner anterior se explica el bloqueo sin identificar la sesión.
+
 ## [1.4.3] - 2026-12-11
 
 Estados de sesión que dicen la causa, sesiones cortadas al apagar el runner en Interrumpidas, versión y commit visibles, y el historial de una sesión cerrada que abre en lo último. Compatibilidad y verificación en [las notas de 1.4.3](docs/RELEASE_1.4.3.md).

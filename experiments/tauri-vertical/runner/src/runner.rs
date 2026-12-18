@@ -486,7 +486,7 @@ impl Runner {
             ensure!(line.len() <= MAX_REQUEST && line.last() == Some(&b'\n'), "request too large or missing newline");
             self.request(serde_json::from_slice(&line)?)
         })();
-        let value = match response { Ok(value) => json!({"ok":true,"result":value}), Err(e) => json!({"ok":false,"error":e.to_string()}) };
+        let value = match response { Ok(value) => json!({"ok":true,"result":value}), Err(e) => error_response(&e) };
         serde_json::to_writer(&mut stream, &value)?;
         stream.write_all(b"\n")?;
         Ok(())
@@ -1134,13 +1134,30 @@ impl Runner {
 fn occupied_slots(sessions:&[Value])->usize {
     sessions.iter().filter(|s|!matches!(s["status"].as_str(),Some("exited"|"stopped"|"failed"|"interrupted"|"released"))).count()
 }
+#[derive(Debug)]
+struct WorkspaceOccupied(String);
+impl std::fmt::Display for WorkspaceOccupied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("working directory already has an active or unverified session; use a separate worktree")
+    }
+}
+
+fn error_response(error: &anyhow::Error) -> Value {
+    let mut response = json!({"ok":false,"error":error.to_string()});
+    if let Some(WorkspaceOccupied(id)) = error.downcast_ref::<WorkspaceOccupied>() {
+        if validate_id(id).is_ok() { response["blockingSessionId"] = json!(id); }
+    }
+    response
+}
+
 fn ensure_workspace_available(workspace: &Path, sessions: &[Value]) -> Result<()> {
     for previous in sessions {
         if !matches!(previous["status"].as_str(),Some("exited"|"stopped"|"failed"|"interrupted"|"released")) {
             if let Some(existing) = previous["workspace"].as_str() {
                 let existing = Path::new(existing);
-                ensure!(!workspace.starts_with(existing) && !existing.starts_with(workspace),
-                    "working directory already has an active or unverified session; use a separate worktree");
+                if workspace.starts_with(existing) || existing.starts_with(workspace) {
+                    bail!(WorkspaceOccupied(previous["id"].as_str().unwrap_or_default().to_owned()));
+                }
             }
         }
     }
@@ -1325,6 +1342,20 @@ mod tests {
     #[test]
     fn discovered_inventory_pid_never_becomes_signal_authority() {
         for stopping in [false,true] {check_inventory_uncertainty(true, stopping);}
+    }
+
+    #[test]
+    fn workspace_conflict_returns_only_the_blocking_id_with_the_legacy_error() {
+        let sessions = [
+            json!({"id":"closed","status":"released","workspace":"/repo"}),
+            json!({"id":"writer","title":"private","status":"needs_attention","workspace":"/repo"}),
+        ];
+        let error = ensure_workspace_available(Path::new("/repo/sub"), &sessions).unwrap_err();
+        assert_eq!(error_response(&error), json!({
+            "ok":false, "blockingSessionId":"writer",
+            "error":"working directory already has an active or unverified session; use a separate worktree"
+        }));
+        assert_eq!(error_response(&anyhow::anyhow!("other")), json!({"ok":false,"error":"other"}));
     }
 
     #[test]
