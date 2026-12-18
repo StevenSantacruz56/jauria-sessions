@@ -215,3 +215,18 @@ test('entries: sessions that need you first, open sessions with project or folde
   assert.deepEqual(drafted.map((e: any) => [e.id, e.disabledReason]), [['board:p', 'Guarda o descarta el borrador de Pulso'], ['board:', 'Guarda o descarta el borrador de Pulso'], ['board-more', null], ['phase:f', 'Guarda o descarta el borrador de Pulso']],
     'a draft disables board changes and phases; «Más proyectos…» only shows Pulso');
 });
+
+test('next-needs is available even with no alerts and uses only ⌘⇧J', () => {
+  const log: string[] = [];
+  const action = command(context({}, log), 'next-needs');
+  assert.equal(m.matchShortcut(key('J', { metaKey: true, shiftKey: true }), true), 'next-needs');
+  for (const event of [key('j', { metaKey: true }), key('j', { ctrlKey: true, shiftKey: true }), key('w', { metaKey: true })])
+    assert.equal(m.matchShortcut(event, true), null);
+  assert.equal(action.shortcut, 'next-needs');
+  assert.equal(m.shortcutHint(action.shortcut, true), '⌘⇧J');
+  assert.equal(m.shortcutAria(action.shortcut, true), 'Meta+Shift+J');
+  assert.equal(action.label, 'Ir a la siguiente sesión que me necesita');
+  assert.equal(action.unavailable(), null);
+  action.run();
+  assert.deepEqual(log, ['nextNeeds']);
+});

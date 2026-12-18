@@ -16,6 +16,8 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 - **Nueva sesión.** Si otra sesión tiene reservada la carpeta, el diálogo muestra su nombre y el botón «Ir a la sesión». Con un runner anterior se explica el bloqueo sin identificar la sesión.
 
+- **Ir a la siguiente sesión que me necesita** (⌘⇧J o desde la paleta) recorre las sesiones por prioridad de aviso. En Dividir, si la sesión ya está visible, enfoca su panel. Si no hay ninguna pendiente, aparece un aviso breve.
+
 ## [1.4.3] - 2026-12-11
 
 Estados de sesión que dicen la causa, sesiones cortadas al apagar el runner en Interrumpidas, versión y commit visibles, y el historial de una sesión cerrada que abre en lo último. Compatibilidad y verificación en [las notas de 1.4.3](docs/RELEASE_1.4.3.md).

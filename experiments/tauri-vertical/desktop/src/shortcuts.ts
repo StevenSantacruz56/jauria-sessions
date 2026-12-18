@@ -9,13 +9,14 @@
  * only (any other modifier lets the key through to its target, e.g. the PTY).
  * The palette is ⌘⇧P on macOS and Ctrl+Shift+P elsewhere.
  */
-export type ShortcutId = 'new-session' | 'search-sessions' | 'settings' | 'command-palette';
+export type ShortcutId = 'new-session' | 'search-sessions' | 'settings' | 'command-palette' | 'next-needs';
 
 type ShortcutSpec = { key: string; shift: boolean; mac: string; other: string; aria: { mac: string; other: string }; platformPrimary: boolean };
 const specs: Record<ShortcutId, ShortcutSpec> = {
   'new-session': { key: 'n', shift: false, mac: '⌘N', other: '⌘N', aria: { mac: 'Meta+N', other: 'Meta+N' }, platformPrimary: false },
   'search-sessions': { key: 'k', shift: false, mac: '⌘K', other: '⌘K', aria: { mac: 'Meta+K', other: 'Meta+K' }, platformPrimary: false },
   settings: { key: ',', shift: false, mac: '⌘,', other: '⌘,', aria: { mac: 'Meta+,', other: 'Meta+,' }, platformPrimary: false },
+  'next-needs': { key: 'j', shift: true, mac: '⌘⇧J', other: '⌘⇧J', aria: { mac: 'Meta+Shift+J', other: 'Meta+Shift+J' }, platformPrimary: false },
   // Only this one follows the platform's primary modifier; on macOS Ctrl+Shift+P stays a terminal key.
   'command-palette': { key: 'p', shift: true, mac: '⌘⇧P', other: 'Ctrl+Shift+P', aria: { mac: 'Meta+Shift+P', other: 'Control+Shift+P' }, platformPrimary: true },
 };
@@ -93,14 +94,17 @@ export function createShortcutHandler(options: ShortcutHandlerOptions): (event: 
 }
 
 /**
- * Window listeners. The palette chord is taken in the capture phase, before
- * any target (xterm's textarea, a Codex field, the session picker) sees it, so
- * it never reaches the PTY. The other shortcuts keep their previous rules:
+ * Window listeners. The palette and next-session chords are taken in the capture phase, before
+ * any target (xterm's textarea, a Codex field, the session picker) sees them, so
+ * neither reaches the PTY. The other shortcuts keep their previous rules:
  * ⌘, works everywhere; the rest are ignored while typing in a field, and
  * terminals receive them through xterm's custom key handler instead.
  */
 export function installShortcutListeners(target: Window, handle: (event: KeyboardEvent) => boolean, mac: boolean): () => void {
-  const capture = (event: KeyboardEvent) => { if (matchShortcut(event, mac) === 'command-palette') handle(event); };
+  const capture = (event: KeyboardEvent) => {
+    const id = matchShortcut(event, mac);
+    if (id === 'command-palette' || id === 'next-needs') handle(event);
+  };
   const bubble = (event: KeyboardEvent) => {
     if (event.key === ',' && handle(event)) return;
     if ((event.target as HTMLElement | null)?.closest?.('.terminal-view, input, textarea, select, [contenteditable]')) return;
