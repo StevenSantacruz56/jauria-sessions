@@ -4,6 +4,10 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 ## [Unreleased]
 
+### Bandeja de decisiones
+
+- La campana muestra una fila por causa y sesión, con filtros para decisiones, turnos y procesos, acceso por teclado y «Marcar visto» por fila. Conserva el orden durante la visita y señala las sesiones que el runner dejó sin listar. Los permisos vistos permanecen pendientes hasta que `codex_state` confirme su resolución.
+
 ### Estados y procedencia
 
 - La actividad distingue «Necesita tu decisión», «Turno terminado» y «Proceso cerrado» como hechos independientes, con motivo y procedencia. Un turno pendiente permanece visible si el agente vuelve a trabajar; el cierre se confirma con el estado final del runner. OSC 7501 se presenta como señal declarada desde el terminal, sin atribuirla a Claude.

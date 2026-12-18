@@ -37,12 +37,13 @@ export function activityFacts(session: WorkspaceSession & { transport?: string }
   const structured = session.transport === 'app-server';
   const signal = structured ? 'evento estructurado de Codex' : 'señal declarada desde el terminal (OSC 7501)';
   const need = agent?.state === 'blocked' || agent?.state === 'error' || !!agent?.pending.needs || has(':program:needs');
+  // Runner pending.permission records an unread arrival, not an outstanding request.
   const permission = has(':permissions:');
   if (permission) facts.push({ kind: 'needs', label: 'Necesita tu decisión', reason: alert?.allRequestsSeen ? seenPending : 'Permiso pendiente', origin: structured ? 'solicitud estructurada de Codex' : 'origen sin confirmar' });
   if (need) facts.push({ kind: 'needs', label: 'Necesita tu decisión', reason: agent?.state === 'error' ? 'El agente informó un error' : 'El agente solicita atención', origin: signal });
   if (agent?.pending.finished || programFinished || has(':program:done')) facts.push({ kind: 'finished', label: 'Turno terminado', reason: 'El agente terminó su turno', origin: signal });
   if (session.status === 'released') facts.push({ kind: 'closed', label: 'Plaza liberada', reason: endCause(session.status), origin: 'liberación confirmada por Jauría' });
-  else if (agent?.pending.ended || has(':signal:ended') || processClosed(session.status)) facts.push({ kind: 'closed', label: 'Proceso cerrado', reason: endCause(session.status, session.detail) || endReason(session), origin: processClosed(session.status) ? 'estado final confirmado por el runner' : 'origen sin confirmar' });
+  else if (agent?.pending.ended || has(':signal:ended') || processClosed(session.status)) facts.push({ kind: 'closed', label: 'Proceso cerrado', reason: exitFailure(session).failed ? endReason(session) : endCause(session.status, session.detail) || endReason(session), origin: processClosed(session.status) ? 'estado final confirmado por el runner' : 'origen sin confirmar' });
   return facts;
 }
 function unreported(session: WorkspaceSession) {

@@ -227,6 +227,49 @@ try {
         });
       });
 
+      await t.test('decision tray filters causes, marks a painted row and restores keyboard focus', async () => {
+        await fixture({ runner: true, closed: 1 }, async page => {
+          await open(page);
+          await fx(page, `f.agent('foreground',{state:'blocked'}); f.raise('foreground','needs',null); f.raise('foreground','finished',null);`);
+          await page.waitForFunction(() => document.querySelector<HTMLElement>('#session-alerts')?.dataset.total === '3');
+          await page.locator('#session-alerts').click();
+          await page.waitForFunction(() => document.querySelectorAll('#attention-list .alerts-row').length >= 4);
+          assert.match(await page.locator('#attention-list').textContent() ?? '', /Necesita tu decisión/);
+          assert.match(await page.locator('#attention-list').textContent() ?? '', /Turno terminado/);
+          assert.match(await page.locator('#attention-list').textContent() ?? '', /Proceso cerrado/);
+          await page.locator('[data-decision-filter="needs"]').click();
+          assert.equal(await page.locator('#attention-list .alerts-row').count(), 1);
+          const mark = page.locator('#attention-list .alerts-row [data-mark-row]:visible');
+          await mark.focus(); await page.keyboard.press('Enter');
+          await page.waitForFunction(() => (window as any).agentFixture.marks.some((items: any[]) => items.some(i => i.id === 'foreground' && i.through === 1)));
+          assert.equal(await page.locator('#attention-banner').evaluate(node => node.contains(document.activeElement)), true, 'keyboard focus stays in the tray');
+          await page.locator('[data-decision-filter="all"]').click();
+          assert.match(await page.locator('#attention-list').textContent() ?? '', /Turno terminado/);
+          await page.keyboard.press('Escape');
+          assert.equal(await page.locator('#session-alerts').evaluate(node => node === document.activeElement), true);
+          await page.locator('#session-alerts').click();
+          await page.locator('[data-decision-filter="closed"]').click();
+          assert.match(await page.locator('#attention-list').textContent() ?? '', /Proceso cerrado/);
+        });
+      });
+
+      await t.test('an unread permission arrival in the second pane stays available from the bell', async () => {
+        await fixture({ runner: true }, async page => {
+          await open(page);
+          await page.locator('#toggle-split').click();
+          await page.waitForFunction(() => document.querySelector('.pane:nth-child(2) .pane-heading')?.textContent?.includes('Claude background'));
+          await fx(page, `f.raise('background','permission',null);`);
+          await page.locator('#session-alerts').click();
+          const item = page.locator('#attention-list [data-alert-id="background:notice"]');
+          await item.waitFor();
+          assert.match(await item.textContent() ?? '', /Solicitud de permiso sin ver/);
+          await item.locator('[data-session-id="background"]').focus();
+          await page.keyboard.press('Enter');
+          assert.equal(await page.locator('.pane:nth-child(1) .pane-session-button').getAttribute('data-session-id'), 'foreground');
+          assert.equal(await page.locator('.pane:nth-child(2) .pane-session-button').getAttribute('data-session-id'), 'background');
+        });
+      });
+
       await t.test('no provider signal and reported idle have distinct text and shapes', async () => {
         await fixture({ runner: true }, async page => {
           await open(page);
@@ -248,18 +291,19 @@ try {
           const bell = page.locator('#session-alerts');
           const ids = () => page.locator('#attention-list .alerts-row').evaluateAll(rows => rows.map(r => r.getAttribute('data-alert-id')));
           await bell.click();
-          assert.deepEqual(await ids(), ['background']);
-          const button = await page.locator('#attention-list button').elementHandle();
+          assert.deepEqual(await ids(), ['background:finished']);
+          const button = await page.locator('#attention-list .alerts-row-open').elementHandle();
           await fx(page, `f.agent('foreground',{state:'blocked'}); f.raise('foreground','needs',null);`);
-          await page.locator('#attention-list [data-alert-id="foreground"]').waitFor();
+          await page.locator('#attention-list [data-alert-id="foreground:needs"]').waitFor();
           assert.equal(await button.evaluate(node => node.isConnected), true);
-          assert.deepEqual(await ids(), ['background', 'foreground']);
+          assert.deepEqual(await ids(), ['background:finished', 'foreground:needs']);
           assert.equal(await page.locator('#open-attention-session').getAttribute('data-session-id'), 'background');
           await fx(page, `f.raise('background','bell',null);`);
-          await page.locator('#attention-list [data-alert-id="background"] [data-state="notice"]').waitFor();
-          assert.deepEqual(await ids(), ['background', 'foreground']);
+          await page.locator('#attention-list [data-alert-id="background:notice"] [data-state="notice"]').waitFor();
+          // PR 3 lists the terminal notice as a second cause of the same session.
+          assert.deepEqual(await ids(), ['background:finished', 'foreground:needs', 'background:notice']);
           await bell.click(); await bell.click();
-          assert.deepEqual(await ids(), ['foreground', 'background']);
+          assert.deepEqual(await ids(), ['foreground:needs', 'background:notice', 'background:finished']);
           assert.equal(await page.locator('#open-attention-session').getAttribute('data-session-id'), 'foreground');
         });
       });

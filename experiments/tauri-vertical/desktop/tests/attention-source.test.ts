@@ -16,6 +16,26 @@ const nativeOutput = join(temporary, 'native-attention.mjs');
 await build({ entryPoints: ['src/native-attention.ts'], bundle: true, platform: 'node', format: 'esm', outfile: nativeOutput });
 const { NativeAttention } = await import(pathToFileURL(nativeOutput).href);
 
+test('row acknowledgement keeps an independent local cause', () => {
+  const attention = new SessionAttention();
+  const s = { id: 'local', title: 'Local', kind: 'terminal', status: 'running', transport: 'pty', cwd: null, rows: 24, cols: 80 };
+  attention.list([s]);
+  attention.signal(s.id, 'bell'); attention.signal(s.id, 'notification');
+  const before = attention.list([s])[0];
+  attention.seeKeys(s.id, before.keys.filter((key: string) => key.endsWith(':signal:bell')));
+  assert.deepEqual(attention.list([s])[0].keys, ['local:signal:notification']);
+});
+
+test('older runner marks a tray row locally without an RPC', () => {
+  const source = new WindowAttentionSource(new SessionAttention());
+  const s = { id: 'old', title: 'Old', kind: 'terminal', status: 'running', transport: 'pty', cwd: null, rows: 24, cols: 80 };
+  source.list([s]);
+  source.signal(s.id); source.program(s.id, 'state=working', false); source.program(s.id, 'state=done', false);
+  const before = source.list([s])[0];
+  source.markKeys(s.id, before.keys.filter((key: string) => key.endsWith(':signal:bell')), [s]);
+  assert.equal(source.tracker.finishedUnseen(s.id), true);
+});
+
 type Any = any;
 const session = (id = 's1', status = 'running', extra: Any = {}) => ({ id, title: id, kind: 'claude', status, transport: 'pty', cwd: null, rows: 24, cols: 80, ...extra });
 const agent = (over: Any = {}) => ({ epoch: 77, state: null, changedAt: 1000, stateFrame: null, turnOpen: false, turnStartedAt: null, turnEndedAt: null,
@@ -88,6 +108,30 @@ function harness(options: Any = {}) {
     assert.deepEqual(calls, [{ items: [{ id: 's1', epoch: 77, through: 3 }] }]);
     source.paint(['s1']); await settle();
     assert.equal(calls.length, 1, 'nothing new to mark: no second call');
+  });
+
+  test('marking a painted cause cannot consume an alert N+1 received later', async () => {
+    const { source, calls, settle } = harness();
+    const s = session();
+    source.ingestStatus(status([{ id: s.id, agent: agent({ alertSeq: 1, pending: { permission: { seq: 1, frame: null } } }) }]));
+    source.paint([]);
+    source.ingest(s.id, agent({ alertSeq: 2, pending: { permission: { seq: 1, frame: null }, finished: { seq: 2, frame: null } } }));
+    source.markKeys(s.id, ['s1:agent:permission:77:1'], [s]); await settle();
+    assert.deepEqual(calls[0], { items: [{ id: s.id, epoch: 77, through: 1 }] });
+    source.paint([]);
+    assert.equal(source.pending(s.id).some(([kind]: [string]) => kind === 'finished'), true);
+  });
+
+  test('marking a later row cannot consume an earlier pending decision', async () => {
+    const { source, calls, settle } = harness();
+    const s = session();
+    source.ingestStatus(status([{ id: s.id, agent: agent({ alertSeq: 2, pending: { permission: { seq: 1, frame: null }, finished: { seq: 2, frame: null } } }) }]));
+    source.paint([]);
+    source.markKeys(s.id, ['s1:agent:finished:77:2'], [s]); await settle();
+    assert.deepEqual(calls, []);
+    assert.equal(source.pending(s.id).length, 2);
+    source.markKeys(s.id, ['s1:agent:permission:77:1'], [s]); await settle();
+    assert.deepEqual(calls[0], { items: [{ id: s.id, epoch: 77, through: 1 }] });
   });
 
   test('a newer agent that arrives between painting and marking: through/epoch stay the painted ones, the new alert stays pending', async () => {
@@ -394,6 +438,7 @@ function harness(options: Any = {}) {
     const [item] = source.list([s]);
     assert.match(item.reason, /Solicitud de permiso sin ver · generación anterior, caducado/);
     assert.equal(source.activity(s, item).kind, 'notice', 'without codex_state it never claims a pending permission');
+    assert.equal(source.activity(s, item).facts.some((fact: Any) => fact.reason === 'Permiso pendiente'), false);
   });
 
   test('stale snapshots never lower sequences; parseAgent rejects malformed records', () => {
