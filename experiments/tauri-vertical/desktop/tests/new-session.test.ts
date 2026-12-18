@@ -1,7 +1,7 @@
 /** «Nueva sesión» rules: capacity line, blocked reasons, recent folders and the Claude same-folder warning. */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { capacityText, claudeFolderConflict, folderLabel, isMissingFolderError, readRecentFolders, recentFoldersKey, rememberRecentFolder, startBlockedReason, type StartContext } from '../src/new-session.ts';
+import { capacityText, claudeFolderConflict, folderConflict, folderConflictText, folderLabel, isMissingFolderError, readRecentFolders, recentFoldersKey, rememberRecentFolder, startBlockedReason, type StartContext } from '../src/new-session.ts';
 
 const ok: StartContext = { connected: true, connecting: false, replaying: false, busy: false, occupied: 3, limit: 8, folder: '/Users/s', folderMissing: false, provider: 'claude', tool: 'available', terminalSupported: true };
 const memory = () => { const data = new Map<string, string>(); return { getItem: (k: string) => data.get(k) ?? null, setItem: (k: string, v: string) => { data.set(k, v); }, data }; };
@@ -51,4 +51,14 @@ test('Claude same-folder warning only for a live Claude Code session in that fol
   assert.equal(claudeFolderConflict(sessions, 'codex', '/w'), false);
   assert.equal(claudeFolderConflict(sessions, 'claude', '/old'), false);
   assert.equal(claudeFolderConflict(sessions, 'claude', '/c'), false);
+});
+
+test('folder conflict uses only the runner id and supports the old message without guessing a session', () => {
+  const legacy = 'working directory already has an active or unverified session; use a separate worktree';
+  assert.deepEqual(folderConflict(Object.assign(new Error('busy'), { blockingSessionId: 'open-2' })), { id: 'open-2' });
+  assert.deepEqual(folderConflict(new Error(legacy)), {});
+  assert.deepEqual(folderConflict(Object.assign(new Error(legacy), { blockingSessionId: '/private/path' })), {});
+  assert.equal(folderConflict(new Error('working directory is unavailable')), null);
+  assert.equal(folderConflictText('Mi proyecto'), 'La sesión «Mi proyecto» tiene reservada esta carpeta.');
+  assert.match(folderConflictText(), /^Otra sesión tiene reservada esta carpeta/);
 });

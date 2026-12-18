@@ -12,6 +12,10 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 - **«Vista, sigue pendiente».** Las aprobaciones y preguntas de Codex en modo conversación que ya viste siguen pidiendo tu atención mientras Codex confirme que esperan respuesta.
 - **«Sin señal del proveedor»** distingue el anillo vacío de una sesión sin información del agente de la raya de «En espera».
 
+### Sesiones
+
+- **Nueva sesión.** Si otra sesión tiene reservada la carpeta, el diálogo muestra su nombre y el botón «Ir a la sesión». Con un runner anterior se explica el bloqueo sin identificar la sesión.
+
 ## [1.4.3] - 2026-12-11
 
 Estados de sesión que dicen la causa, sesiones cortadas al apagar el runner en Interrumpidas, versión y commit visibles, y el historial de una sesión cerrada que abre en lo último. Compatibilidad y verificación en [las notas de 1.4.3](docs/RELEASE_1.4.3.md).

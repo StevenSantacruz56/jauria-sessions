@@ -43,7 +43,7 @@ import { SidebarProjects, projectProgressLabel } from './sidebar-projects';
 import { statusLabel, providerLabel, matchesSession, type SessionFilter } from './workspace';
 import { CommandPalette, type PaletteItem } from './command-palette';
 import { appCommands, newSessionUnavailable, paletteEntries, type AppCommandContext, type Theme } from './app-commands';
-import { capacityText, claudeFolderConflict, folderLabel, isMissingFolderError, providerNames, readRecentFolders, rememberRecentFolder, startBlockedReason, type Provider, type ToolState } from './new-session';
+import { capacityText, claudeFolderConflict, folderConflict, folderConflictText, folderLabel, isMissingFolderError, providerNames, readRecentFolders, rememberRecentFolder, startBlockedReason, type Provider, type ToolState } from './new-session';
 import { createShortcutHandler, installShortcutListeners, isMacPlatform, shortcutAria, shortcutHint } from './shortcuts';
 import { claimFloating, release as releaseFloating } from './floating';
 import { clampShare, clampWidth, defaultSidebarLayout, effectiveSidebarWidth, maxSidebarWidth, projectsMaxHeight, projectsShare, readSidebarLayout, sameLayout, saveSidebarLayout, separatorKey, sidebarOverlayBelow, sidebarWidth, type SidebarLayout } from './sidebar-layout';
@@ -331,12 +331,39 @@ function syncNewSessionDialog(occupied: number, sessions: Session[]) {
   const startButton = $<HTMLButtonElement>('#start-session');
   startButton.hidden = !!pendingLink; startButton.disabled = !!reason || working;
   controlText('#start-session', openingSession ? 'Abriendo sesión…' : 'Abrir sesión');
-  startButton.setAttribute('aria-describedby', reason ? 'start-blocked-text' : 'session-capacity');
+  startButton.setAttribute('aria-describedby', `${reason ? 'start-blocked-text' : 'session-capacity'}${$('#new-session-error').hidden ? '' : ' new-session-error'}`);
   $('#session-conflict').hidden = !claudeFolderConflict(sessions, provider, selectedDirectory);
   for (const id of ['cancel-session', 'cancel-session-x']) $<HTMLButtonElement>(`#${id}`).disabled = working;
 }
 function setSessionDirectory(directory: string) {
   selectedDirectory = directory; folderMissing = false; $('#folder-error').hidden = true; $('#new-session-error').hidden = true; renderFolderOptions(); refresh();
+}
+async function showFolderConflict(id?: string) {
+  const error = $('#new-session-error');
+  let blocker: Session | undefined;
+  if (id) {
+    try {
+      const status = await request<RunnerStatus>('status', {});
+      updateStatus(status);
+      const current = status.sessions.find(session => session.id === id);
+      if (current && !isClosed(current.status)) blocker = current;
+    } catch { /* Keep the folder explanation. */ }
+  }
+  error.textContent = folderConflictText(blocker?.title);
+  if (blocker) {
+    const go = document.createElement('button');
+    go.type = 'button'; go.className = 'secondary'; go.textContent = 'Ir a la sesión';
+    go.onclick = () => {
+      if (busyAction) return;
+      const current = views.get(blocker.id)?.session;
+      if (!current || isClosed(current.status)) { error.textContent = 'La sesión ya no está activa. Vuelve a intentarlo.'; return; }
+      newDialog.close(); selectSession(blocker.id);
+    };
+    error.append(' ', go);
+  }
+  error.hidden = false;
+  $<HTMLButtonElement>('#start-session').setAttribute('aria-describedby', 'session-capacity new-session-error');
+  error.querySelector('button')?.focus();
 }
 function closeNew() { if (busyAction) return; newDialog.close(); dialogReturn?.focus(); }
 function lifecycleOf(session: Session) { return category(session.status, isRetired(session.id)); }
@@ -774,8 +801,8 @@ function dismissNotice() {
 function announce(value: string) { text('#app-announcer', value); }
 function message(e: unknown) { return e instanceof Error ? e.message : String(e); }
 async function request<T = unknown>(op: string, args: object): Promise<T> {
-  const response = await invoke<{ ok: boolean; result: T; error?: string }>('runner_request', { op, args });
-  if (!response.ok) throw new Error(response.error ?? 'El runner rechazó la operación.');
+  const response = await invoke<{ ok: boolean; result: T; error?: string; blockingSessionId?: string }>('runner_request', { op, args });
+  if (!response.ok) throw Object.assign(new Error(response.error ?? 'El runner rechazó la operación.'), { blockingSessionId: response.blockingSessionId });
   return response.result;
 }
 function isLive(session: Session) { return isLiveStatus(session.status); }
@@ -2094,6 +2121,8 @@ $('#new-session-form').addEventListener('submit', event => {
       let started: string;
       try { started = await start(`${kind}-${crypto.randomUUID()}`, kind, title, panes[focusedPane], folder); }
       catch (e) {
+        const conflict = folderConflict(e);
+        if (conflict) { await showFolderConflict(conflict.id); return; }
         if (isMissingFolderError(message(e))) { folderMissing = true; text('#folder-error', 'Esta carpeta ya no existe. Elige otra carpeta.'); $('#folder-error').hidden = false; $<HTMLSelectElement>('#session-folder').focus(); return; }
         throw e;
       }

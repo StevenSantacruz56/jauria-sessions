@@ -63,13 +63,13 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
       normalTerminalVersion: 1, sessionRenameVersion: 1, ...(options.nativeResume ? { nativeResumeVersion: 1, pulsoBoardCardsVersion: 1 } : {}), telemetryVersion: 1, codexVersion: 1, terminalSessionVersion: 1, claudeNativeConfigVersion: 1, terminalStreamVersion: undefined, nativePermissionsVersion: 1,
       ...(options.settingsVersion === null ? {} : { settingsVersion: options.settingsVersion ?? 2, settings }), ...(retention ? { retention } : {}), ...(options.historyUsage ? { historyUsageVersion: 1 } : {}), ...(options.historyAutoPurge ? { historyAutoPurgeVersion: 1 } : {}), sessions, lastSeq: events.length });
     let retention: any = options.retention;
-    let failNextStart: string | false = false; let stopMode: 'stopped' | 'needs_attention' | 'hang' | 'reject' = 'stopped';
+    let failNextStart: { error: string; blockingSessionId?: string } | false = false; let stopMode: 'stopped' | 'needs_attention' | 'hang' | 'reject' = 'stopped';
     let telemetry: any = options.telemetry ?? {};
     let tools: any[] = [{ tool: 'claude', available: true, version: '2.1.325 (Claude Code)', path: '/synthetic/bin/claude' }, { tool: 'codex', available: false }];
     w.workbench = { out, resizes, inputs, calls, native, sessions, links, linkCalls, resumeMode(mode: typeof resumeMode) { resumeMode = mode; },
       setTelemetry(value: any) { telemetry = value; }, setRetention(value: any) { retention = value; }, get retention() { return retention; },
       remove(id: string) { const index = sessions.findIndex(s => s.id === id); if (index >= 0) sessions.splice(index, 1); }, get settings() { return settings; },
-      setStatus(id: string, value: string) { sessions.find(s => s.id === id).status = value; }, failStart(error = 'No se pudo abrir la carpeta sintética.') { failNextStart = error; },
+      setStatus(id: string, value: string) { sessions.find(s => s.id === id).status = value; }, setTitle(id: string, value: string) { sessions.find(s => s.id === id).title = value; }, failStart(error = 'No se pudo abrir la carpeta sintética.', blockingSessionId?: string) { failNextStart = { error, blockingSessionId }; },
       /** Nueva sesión: CLI probe result, the folder «Elegir otra carpeta…» returns, links that fail. */
       setTools(list: any[]) { tools = list; }, archive(id: string) { (projects.find(p => p.id === id) as any).archived = true; }, nextDirectory: null as string | null, failLinks: [...(options.failLinks ?? [])], stopMode(mode: typeof stopMode) { stopMode = mode; } };
     w.__TAURI_INTERNALS__ = { metadata: { currentWindow: { label: 'main' } }, async invoke(cmd: string, a: any) {
@@ -156,7 +156,7 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
         }
         if (a.op === 'start' && w.workbench.holdStart) { w.workbench.holdStart = false; await new Promise(resolve => { w.workbench.releaseStart = resolve; }); }
         if (a.op === 'start') {
-          if (failNextStart) { const error = failNextStart; failNextStart = false; return { ok: false, error }; }
+          if (failNextStart) { const failure = failNextStart; failNextStart = false; return { ok: false, ...failure }; }
           const s = { id: a.args.id, title: a.args.title, kind: a.args.kind, cwd: a.args.cwd ?? null, status: 'starting', rows: a.args.rows, cols: a.args.cols };
           sessions.push(s); return { ok: true, result: structuredClone(s) };
         }

@@ -61,6 +61,56 @@ try {
         assert.equal(await page.locator('#new-codex-status').innerText(), 'CLI disponible'); assert.equal(await page.locator('#provider-help').isHidden(), true);
       });
 
+      await t.test('a reserved folder names the writer and opens it without another start', async () => {
+        const page = await open(); await openDialog(page);
+        const error = page.locator('#new-session-error');
+        const go = error.getByRole('button', { name: 'Ir a la sesión' });
+        await wb(page, "w.failStart('working directory already has an active or unverified session; use a separate worktree')");
+        await page.locator('#start-session').click();
+        await error.waitFor(); assert.match(await error.innerText(), /Otra sesión tiene reservada/);
+        assert.equal(await go.count(), 0);
+        const id = await page.locator('#session-0').getAttribute('data-session-id') === 'open-0' ? 'open-1' : 'open-0';
+        await wb(page, `w.failStart('busy', '${id}')`);
+        await page.locator('#start-session').click();
+        await go.waitFor();
+        assert.ok((await error.innerText()).includes(id === 'open-0' ? 'Sesión abierta 1' : 'Sesión abierta 2'));
+        assert.doesNotMatch(await error.innerText(), /synthetic|busy/);
+        await go.click();
+        assert.equal(await page.locator('#new-session-dialog').isVisible(), false);
+        assert.equal(await page.locator('#session-0').getAttribute('data-session-id'), id);
+        assert.equal(await startCalls(page), 2);
+      });
+
+      await t.test('a blocker reopened elsewhere replaces a closed local session and its old title', async () => {
+        const page = await open(); await openDialog(page);
+        await wb(page, "w.setStatus('closed-0', 'running'); w.setTitle('closed-0', 'Sesión reanudada'); w.failStart('busy', 'closed-0')");
+        await page.locator('#start-session').click();
+        const error = page.locator('#new-session-error');
+        const go = error.getByRole('button', { name: 'Ir a la sesión' });
+        await go.waitFor();
+        assert.match(await error.innerText(), /Sesión reanudada/);
+        assert.doesNotMatch(await error.innerText(), /Historial 1|busy/);
+        await go.click();
+        assert.equal(await page.locator('#session-0').getAttribute('data-session-id'), 'closed-0');
+        assert.equal(await startCalls(page), 1);
+      });
+
+      await t.test('keyboard conflict focuses the recovery action and describes the failed submit', async () => {
+        const page = await open();
+        await page.locator('#new-session').focus(); await page.keyboard.press('Enter');
+        await page.locator('#new-session-dialog[open]').waitFor();
+        await page.waitForFunction(() => (document.querySelector('#session-folder') as HTMLSelectElement)?.value === '/synthetic-home');
+        await wb(page, "w.failStart('busy', 'open-0')");
+        await page.locator('#start-session').focus(); await page.keyboard.press('Enter');
+        const go = page.locator('#new-session-error').getByRole('button', { name: 'Ir a la sesión' });
+        await go.waitFor();
+        assert.equal(await go.evaluate(button => document.activeElement === button), true);
+        assert.match(await page.locator('#start-session').getAttribute('aria-describedby') ?? '', /new-session-error/);
+        await page.keyboard.press('Enter');
+        assert.equal(await page.locator('#session-0').getAttribute('data-session-id'), 'open-0');
+        assert.equal(await startCalls(page), 1);
+      });
+
       await t.test('folders: home first, another folder, recents per profile, a missing folder beside the field', async () => {
         const page = await open(); await openDialog(page);
         assert.equal(await page.locator('#session-folder option').first().innerText(), 'Mi carpeta personal · /synthetic-home');

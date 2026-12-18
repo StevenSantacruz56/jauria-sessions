@@ -38,6 +38,19 @@ export function isMissingFolderError(message: string): boolean {
   return /working directory is unavailable|working directory must be a directory/.test(message);
 }
 
+/** Only the runner knows which worktree is reserved. Older runners send just the message. */
+export function folderConflict(error: unknown): { id?: string } | null {
+  if (!(error instanceof Error)) return null;
+  const id = 'blockingSessionId' in error && error.blockingSessionId;
+  if (typeof id === 'string' && /^[a-zA-Z0-9-]{1,64}$/.test(id)) return { id };
+  return error.message.startsWith('working directory already has an active or unverified session') ? {} : null;
+}
+
+export function folderConflictText(title?: string): string {
+  return title ? `La sesión «${title}» tiene reservada esta carpeta.`
+    : 'Otra sesión tiene reservada esta carpeta. Elige otra carpeta o vuelve a intentarlo cuando quede libre.';
+}
+
 /** Warning, not a block: another live Claude Code session already works in this folder. */
 export function claudeFolderConflict(sessions: { kind: string; cwd: string | null; status: string }[], provider: Provider | null, folder: string | null): boolean {
   return provider === 'claude' && !!folder && sessions.some(s => s.kind === 'claude' && s.cwd === folder && ['starting', 'running'].includes(s.status));
