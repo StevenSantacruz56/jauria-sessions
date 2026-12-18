@@ -300,7 +300,7 @@ test('real browser: attention totals, unseen header and Dock stay consistent', {
           // 1.4.0: the seen historical failure leaves the alerts; the pending permissions stay, seen.
           await counts(page, 1, 0);
           await page.locator('#attention-filter').click(); // Sidebar list of sessions with alerts.
-          assert.match(await page.locator('#session-list').textContent() ?? '', /Visto.*2 permisos pendientes/s);
+          assert.match(await page.locator('#session-list').textContent() ?? '', /Vista, sigue pendiente.*2 permisos pendientes/s);
           const reads = await page.evaluate(() => (window as any).attentionFixture.snapshot().permissionReads);
           await page.waitForFunction(n => (window as any).attentionFixture.snapshot().permissionReads > n, reads);
           await counts(page, 1, 0);
@@ -335,7 +335,7 @@ test('real browser: attention totals, unseen header and Dock stay consistent', {
           // Change the runner's history state and note the reads so far in one step: the next read carries it.
           const reads = await page.evaluate(() => { const f = (window as any).attentionFixture; f.history('foreground', 'limited', 'quota'); return f.snapshot().statusReads as number; });
           await statusReadsAfter(page, reads);
-          assert.equal(await pane.locator('.session-state').textContent(), 'Abierta');
+          assert.equal(await pane.locator('.session-state').textContent(), 'Sin señal del proveedor');
           assert.equal(await page.locator('#notice').isVisible(), false);
           await counts(page, 1, 0);
           // The local history note moved from the retired Información panel to the pane menu.

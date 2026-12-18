@@ -16,7 +16,7 @@ const server = await createServer({ configFile: false, logLevel: 'error', server
 await server.listen();
 const url = server.resolvedUrls!.local[0];
 
-async function install(page: Page, options: { codex?: boolean } = {}) {
+async function install(page: Page, options: { codex?: boolean; pending?: boolean } = {}) {
   await page.addInitScript(options => {
     const w = window as any;
     const sessions = [
@@ -30,9 +30,10 @@ async function install(page: Page, options: { codex?: boolean } = {}) {
     const projects = [{ id: 'plan', title: 'Integrar Pulso en Jauría', plan: '', mainSessionId: 'live', revision: 1, archived: false, createdAt: '2026-11-14T10:00:00Z', updatedAt: '2026-11-14T10:00:00Z' }];
     const items = [{ id: 'phase', projectId: 'plan', title: 'Validar la paleta sintética', note: '', status: 'doing', position: 0, revision: 2, archived: false, createdAt: '2026-11-14T10:00:00Z', updatedAt: '2026-11-14T10:00:00Z' }];
     const calls: any[] = []; const pulso: any[] = []; const resizes: any[] = []; const inputs: any[] = []; let rev = 3;
+    let pending = !!options.pending;
     const status = () => structuredClone({ pid: 7, generation: 'palette', pulsoVersion: 1, pulsoBoardVersion: 1, pulsoAvailable: true, normalTerminalVersion: 1,
       sessionRenameVersion: 1, settingsVersion: 1, settings: { schemaVersion: 1, maxConcurrentSessions: options.codex ? 4 : 2, maxSupportedSessions: 8 }, sessions, lastSeq: 0 });
-    w.paletteFixture = { calls, pulso, resizes, inputs, failMoves: false };
+    w.paletteFixture = { calls, pulso, resizes, inputs, failMoves: false, setPending(value: boolean) { pending = value; } };
     w.__TAURI_INTERNALS__ = { metadata: { currentWindow: { label: 'main' } }, async invoke(cmd: string, a: any) {
       if (cmd === 'connect_runner') return { dataDir: '/synthetic', socket: '/synthetic.sock', status: status(), smoke: false };
       if (cmd === 'probe_tools') return [];
@@ -62,7 +63,8 @@ async function install(page: Page, options: { codex?: boolean } = {}) {
         if (a.op === 'events') return { ok: true, result: { events: [], lastSeq: 0, hasMore: false } };
         if (a.op === 'resize') { resizes.push(structuredClone(a.args)); return { ok: true, result: { cols: a.args.cols, rows: a.args.rows } }; }
         if (a.op === 'input') { inputs.push(structuredClone(a.args)); return { ok: true, result: {} }; }
-        if (a.op === 'codex_state') return { ok: true, result: { sessionId: a.args.id, generation: 1, status: 'running', nativeThreadId: 'synthetic', turns: [], pendingRequestCount: 0, requests: [] } };
+        if (a.op === 'codex_state') return { ok: true, result: { sessionId: a.args.id, generation: 1, status: 'running', nativeThreadId: 'synthetic', turns: [], pendingRequestCount: pending ? 1 : 0,
+          requests: pending ? [{ id: 'question', method: 'item/tool/requestUserInput', turnId: 't', attemptId: 'a', generation: 1, status: 'pending' }] : [] } };
       }
       throw new Error(`Unexpected synthetic RPC ${cmd}:${a?.op ?? ''}`);
     }, transformCallback() { return 1; }, unregisterCallback() {} };
@@ -334,6 +336,32 @@ try {
           await page.waitForFunction(() => (document.querySelector('#pulso-panel-host') as HTMLElement).hidden);
           await page.waitForFunction(() => !!document.activeElement?.closest('.pane:nth-child(1) .terminal-view'), undefined, { timeout: 2000 });
           assert.equal((await fixture(page)).inputs, inputs, 'navigating Pulso from the palette sent nothing to the PTY');
+        });
+
+        await t.test('opening a Codex question keeps it pending in the conversation and bell', async () => {
+          const codex = await browser.newPage();
+          try {
+            await install(codex, { codex: true, pending: true }); await ready(codex);
+            const chat = codex.locator('#session-list .session-item[data-session-id="chat"]');
+            await chat.filter({ hasText: 'Permiso pendiente' }).click();
+            await codex.locator('.codex-conversation-permission').getByText('Vista, sigue pendiente').waitFor();
+            await codex.locator('#session-alerts').click();
+            assert.match(await codex.locator('#attention-list').innerText(), /Vista, sigue pendiente/);
+            assert.equal(await chat.getAttribute('data-activity'), 'needs');
+          } finally { await codex.close(); }
+        });
+
+        await t.test('a question arriving while its conversation is open becomes seen without another selection', async () => {
+          const codex = await browser.newPage();
+          try {
+            await install(codex, { codex: true }); await ready(codex);
+            await codex.locator('#session-list .session-item[data-session-id="chat"]').click();
+            await codex.locator('.pane:nth-child(1) .codex-host textarea').waitFor();
+            await codex.evaluate(() => (window as any).paletteFixture.setPending(true));
+            await codex.locator('.codex-conversation-permission').getByText('Vista, sigue pendiente').waitFor();
+            assert.equal(await codex.locator('#session-list .session-item[data-session-id="chat"]').getAttribute('data-unseen'), 'false');
+            assert.equal((await codex.evaluate(() => (window as any).paletteFixture.calls as string[])).some(op => op.includes('approve') || op.includes('resolve')), false);
+          } finally { await codex.close(); }
         });
 
         await t.test('a held ⌘⇧P over a Codex conversation field types nothing into it', async () => {

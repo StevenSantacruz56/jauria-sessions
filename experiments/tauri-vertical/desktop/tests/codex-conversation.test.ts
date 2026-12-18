@@ -349,3 +349,17 @@ test('empty text: an open conversation invites a message; a closed one (Historia
   assert.equal(empty().hidden, true, 'the purge line already explains it');
   assert.match(f.byClass('codex-conversation-partial')[0].textContent, /eliminada/);
 });
+
+test('seen applies only to the matching pending question and generation, without answering', async t => {
+  const f = fixture(t);
+  f.snapshot = ready('a', { requests: [permission(), permission({ id: 'q', method: 'item/tool/requestUserInput' })] });
+  await f.selected();
+  const statuses = () => f.byClass('codex-conversation-permission').map(row => row.textContent.includes('Vista, sigue pendiente'));
+  assert.deepEqual(statuses(), [false, false]);
+  f.view.select({ id: 'a', status: 'running' }, ['1:q', '2:permission']);
+  assert.deepEqual(statuses(), [false, true]);
+  f.snapshot.requests[1].status = 'resolved';
+  await f.poll();
+  assert.deepEqual(statuses(), [false, false]);
+  assert.equal(f.sent('codex_permission').length, 0);
+});

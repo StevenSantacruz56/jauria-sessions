@@ -41,7 +41,7 @@ function summary(v: unknown, id: string): Summary {
   return s as Summary;
 }
 export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm: Rpc): {
-  select(session: CodexSession | null): void; applyEvent(event: CodexEvent): void; saveDraft(id:string):unknown;restoreDraft(id:string,value:unknown):void; dispose(): void;
+  select(session: CodexSession | null, seen?: readonly string[]): void; applyEvent(event: CodexEvent): void; saveDraft(id:string):unknown;restoreDraft(id:string,value:unknown):void; dispose(): void;
 } {
   const root = el('section', '', 'codex-conversation'); root.setAttribute('aria-label', 'Conversación Codex'); root.hidden = true;
   const header = el('header', '', 'codex-conversation-toolbar');
@@ -58,6 +58,7 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
   const hint = el('p', 'Enter: nueva línea · ⌘/Ctrl + Enter: enviar. La aceptación de la tarea se registra en Revisión.', 'codex-conversation-muted');
   const cache = new Map<string, State>(); let current: State | null = null, disposed = false, reading = false, epoch = 0, composing = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let seenRequests: readonly string[] = [];
   let turnSignature = '', permissionSignature = '';
   const entryNodes = new Map<string, { root: HTMLElement; title: HTMLElement; body: HTMLElement }>();
   function button(text: string, action: () => void): HTMLButtonElement {
@@ -160,7 +161,7 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
     // Never replace or rewrite the composer during polling: preserve focus/IME.
     const ts = JSON.stringify(v?.turns ?? []);
     if (ts !== turnSignature) { turnSignature = ts; turns.replaceChildren(); for (const t of v?.turns ?? []) turns.append(el('p', `Turno ${t.turnId} · ${t.status==='running' && !t.nativeTurnId?'Turno solicitado':label(t.status)}${t.outcome ? ` · ${label(t.outcome)}` : ''}`, 'codex-conversation-muted')); }
-    const ps = JSON.stringify([v?.generation, v?.requests, [...s.details], [...s.requestErrors], s.busy, s.online]);
+    const ps = JSON.stringify([v?.generation, v?.requests, seenRequests, [...s.details], [...s.requestErrors], s.busy, s.online]);
     if (ps !== permissionSignature) { permissionSignature = ps; renderPermissions(s); }
     const nearBottom = history.scrollHeight - history.scrollTop - history.clientHeight < 48;
     for (const [key, nodes] of entryNodes) if (!s.entries.has(key)) { nodes.root.remove(); entryNodes.delete(key); }
@@ -182,6 +183,8 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
     permissions.replaceChildren(); permissions.hidden = !s.summary?.requests.length;
     for (const r of s.summary?.requests ?? []) {
       const row = el('article', '', 'codex-conversation-permission'); row.append(el('h4', 'Codex solicita permiso'), el('p', `${r.method} · Turno ${r.turnId}`));
+      if (s.online && r.status === 'pending' && r.generation === s.summary?.generation && seenRequests.includes(`${r.generation}:${r.id}`))
+        row.append(el('p', 'Vista, sigue pendiente'));
       const d = s.details.get(r.id), supported = r.method === 'item/commandExecution/requestApproval';
       if (!supported) row.append(el('p', 'Este tipo de solicitud solo admite denegación en esta aplicación.'));
       if (d) { const detail = el('pre', (JSON.stringify(d.payload, null, 2) ?? 'Sin metadatos').replace(/[^\x20-\x7e\n\r\t]/g,c=>`\\u${c.charCodeAt(0).toString(16).padStart(4,'0')}`)); detail.tabIndex = 0; row.append(detail); }
@@ -259,8 +262,11 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
   return {
     saveDraft(id){const s=cache.get(id);return s?{draft:s.draft,pending:s.pending?{...s.pending}:null}:null;},
     restoreDraft(id,value){const v=obj(value);const s=state(id);if(typeof v.draft==='string')s.draft=v.draft.slice(0,120000);const p=obj(v.pending);if(p.id===id && ['commandId','turnId','attemptId','prompt'].every(k=>typeof p[k]==='string') && Number.isSafeInteger(p.generation) && Number(p.generation)>0)s.pending=p as unknown as Submission;},
-    select(session) {
-      if (disposed || session?.id === current?.id) return;
+    select(session, seen = []) {
+      if (disposed) return;
+      const changed = seen.length !== seenRequests.length || seen.some((key, i) => key !== seenRequests[i]);
+      seenRequests = seen;
+      if (session?.id === current?.id) { if (current && changed) paint(); return; }
       stopTimer(); epoch++; current = session ? state(session.id) : null; root.hidden = !current; composing = false;
       entryNodes.clear(); history.replaceChildren(); turns.replaceChildren(); permissions.replaceChildren(); turnSignature = ''; permissionSignature = '';
       if (!current) { input.value = ''; return; }

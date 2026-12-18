@@ -1,6 +1,6 @@
 import type { Attention } from './attention';
 import { programStateLabel, type ProgramState } from './program-status';
-import { statusLabel, type WorkspaceSession } from './workspace';
+import { isProviderSession, statusLabel, type WorkspaceSession } from './workspace';
 
 /**
  * A confirmed process end that failed: status `failed`, or `exited` with a
@@ -25,6 +25,12 @@ export function endReason(session: { status: string; detail?: { [key: string]: u
 }
 
 export type ActivityKind ='needs' | 'notice' | 'finished' | 'working' | 'idle' | 'unreported';
+const noSignal = 'Sin señal del proveedor';
+export const seenPending = 'Vista, sigue pendiente';
+function unreported(session: WorkspaceSession) {
+  const label = session.status === 'running' && isProviderSession(session) ? noSignal : statusLabel(session.status);
+  return { kind: 'unreported' as const, label, detail: 'Progreso no informado' };
+}
 export const activitySections: readonly { kind: ActivityKind; label: string }[] = [
   { kind: 'needs', label: 'Necesitan tu acción' },
   { kind: 'notice', label: 'Avisos' },
@@ -32,7 +38,7 @@ export const activitySections: readonly { kind: ActivityKind; label: string }[] 
   { kind: 'finished', label: 'Turno terminado' },
   { kind: 'working', label: 'En curso' },
   { kind: 'idle', label: 'En espera' },
-  { kind: 'unreported', label: 'Sin estado del agente' },
+  { kind: 'unreported', label: noSignal },
 ];
 
 /** Program progress is explicit. A live PTY alone is never called working. */
@@ -49,8 +55,10 @@ export function sessionActivity(
     kind: 'needs', label: program === 'error' ? 'Error del agente' : 'Solicita atención',
     detail: alert?.reason ?? programStateLabel(program),
   };
-  if (has(':permissions:')) return { kind: 'needs', label: 'Permiso pendiente', detail: alert!.reason };
+  if (has(':signal:ended') && exitFailure(session).failed) return { kind: 'needs', label: 'Proceso falló', detail: endReason(session) };
   if (has(':state:')) return { kind: 'needs', label: statusLabel(session.status), detail: alert!.reason };
+  if (alert?.allRequestsSeen) return { kind: 'needs', label: seenPending, detail: alert.reason };
+  if (has(':permissions:')) return { kind: 'needs', label: 'Permiso pendiente', detail: alert!.reason };
   if (has(':unconfirmed')) return { kind: 'needs', label: 'Sin confirmar', detail: alert!.reason };
   if (has(':signal:bell') || has(':signal:notification')) return { kind: 'notice', label: 'Aviso del terminal', detail: alert!.reason };
   if (has(':signal:ended')) return exitFailure(session).failed ? { kind: 'needs', label: 'Proceso falló', detail: endReason(session) } : { kind: 'finished', label: 'Proceso terminó', detail: alert!.reason };
@@ -61,7 +69,7 @@ export function sessionActivity(
     return { kind: 'working', label: 'Trabajando', detail: duration ? `Desde hace ${duration}` : 'Estado informado por el agente' };
   }
   if (program === 'idle' || program === 'done') return { kind: 'idle', label: 'En espera', detail: 'Sin trabajo declarado' };
-  return { kind: 'unreported', label: statusLabel(session.status), detail: 'Progreso no informado' };
+  return unreported(session);
 }
 
 /** Duration of a closed turn, from the runner's monotonic `lastTurnMs`. */
@@ -83,11 +91,12 @@ export function agentActivity(session: WorkspaceSession, alert: Attention | unde
   const since = (at: number | null) => { if (at === null) return ''; const m = Math.max(0, Math.floor((now - at) / 60000)); return m < 1 ? '<1 min' : m < 60 ? `${m} min` : `${Math.floor(m / 60)} h`; };
   const working = () => { const d = since(agent?.turnStartedAt ?? agent?.changedAt ?? null); return d ? `Desde hace ${d}` : 'Estado informado por el agente'; };
   if (state === 'blocked' || state === 'error' || pending.needs) return { kind: 'needs', label: state === 'error' ? 'Error del agente' : 'Solicita atención', detail: alert?.reason ?? programStateLabel(state ?? 'blocked') };
-  if (has(':permissions:')) return { kind: 'needs', label: 'Permiso pendiente', detail: alert!.reason };
+  if (pending.ended && exitFailure(session).failed) return { kind: 'needs', label: 'Proceso falló', detail: endReason(session) };
   if (has(':state:')) return { kind: 'needs', label: statusLabel(session.status), detail: alert!.reason };
+  if (alert?.allRequestsSeen && !pending.permission) return { kind: 'needs', label: seenPending, detail: alert.reason };
+  if (has(':permissions:')) return { kind: 'needs', label: 'Permiso pendiente', detail: alert!.reason };
   if (has(':unconfirmed')) return { kind: 'needs', label: 'Sin confirmar', detail: alert!.reason };
   // A failed end needs the person; a clean one is «terminó».
-  if (pending.ended && exitFailure(session).failed) return { kind: 'needs', label: 'Proceso falló', detail: endReason(session) };
   if (pending.bell || pending.notify) return { kind: 'notice', label: 'Aviso del terminal', detail: alert?.reason ?? '' };
   if (pending.permission) return { kind: 'notice', label: 'Permiso sin ver', detail: alert?.reason ?? '' };
   if (pending.ended) return { kind: 'finished', label: 'Proceso terminó', detail: alert?.reason ?? '' };
@@ -95,5 +104,5 @@ export function agentActivity(session: WorkspaceSession, alert: Attention | unde
   if (state === 'working') return { kind: 'working', label: 'Trabajando', detail: working() };
   if (state === 'idle' || state === 'done') return { kind: 'idle', label: 'En espera',
     detail: agent?.lastTurnMs != null ? `Último turno: ${turnDuration(agent.lastTurnMs)}` : agent?.turnInterrupted ? 'Último turno cortado por un reinicio del runner' : 'Sin trabajo declarado' };
-  return { kind: 'unreported', label: statusLabel(session.status), detail: 'Progreso no informado' };
+  return unreported(session);
 }

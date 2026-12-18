@@ -87,7 +87,14 @@ test('state grouping reuses the activity sections in their priority order', () =
   const kinds: Record<string, ActivityKind> = { a: 'idle', b: 'working', c: 'needs', d: 'unreported', e: 'notice', f: 'finished' };
   const groups = groupAgents(Object.keys(kinds).map(id => session(id)), 'state', id => kinds[id]);
   assert.deepEqual(groups.map(g => [g.kind, g.name]), [
-    ['needs', 'Necesitan tu acción'], ['notice', 'Avisos'], ['finished', 'Turno terminado'], ['working', 'En curso'], ['idle', 'En espera'], ['unreported', 'Sin estado del agente'],
+    ['needs', 'Necesitan tu acción'], ['notice', 'Avisos'], ['finished', 'Turno terminado'], ['working', 'En curso'], ['idle', 'En espera'], ['unreported', 'Sin señal del proveedor'],
+  ]);
+});
+
+test('a terminal without an agent report has its own state heading', () => {
+  const groups = groupAgents([{ ...session('provider'), kind: 'claude' }, { ...session('shell'), kind: 'terminal' }], 'state', () => 'unreported');
+  assert.deepEqual(groups.map(group => [group.name, group.sessions.map(s => s.id)]), [
+    ['Sin señal del proveedor', ['provider']], ['Estado no informado', ['shell']],
   ]);
 });
 

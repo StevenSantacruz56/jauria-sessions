@@ -343,6 +343,10 @@ export class RunnerAttentionSource implements AttentionSource {
   private explicit(id: string) {
     const a = this.painted.get(id); const pending = this.pending(id, a);
     if (!a || !pending.length) return;
+    // A permission alert may arrive before the first codex_state poll.
+    const permission = a.pending.permission;
+    if (permission?.requestId && permission.generation !== undefined)
+      this.base.seeRequest(id, `${permission.generation}:${permission.requestId}`);
     this.mark(id, a, a.alertSeq, pending);
   }
   /**
@@ -361,7 +365,8 @@ export class RunnerAttentionSource implements AttentionSource {
       const consumed = this.hooks.consumedFrame(id);
       const pending = this.pending(id, a);
       // A frame alert once xterm consumed its frame; a process end (no frame) once this window saw it happen here.
-      const ready = (kind: AgentAlertKind, p: AgentAlert) => p.frame !== null ? consumed !== null && consumed >= p.frame
+      const ready = (kind: AgentAlertKind, p: AgentAlert) => kind === 'permission' && p.generation !== undefined && this.base.visibleRequestsSeen(id, p.generation)
+        ? true : p.frame !== null ? consumed !== null && consumed >= p.frame
         : (kind === 'ended' && this.endedOnScreen.has(id)) || this.seenOnScreen.has(agentKey(id, kind, a.epoch, p.seq));
       const blocked = pending.filter(([kind, p]) => !ready(kind, p)).map(([, p]) => p.seq);
       const through = blocked.length ? Math.min(...blocked) - 1 : a.alertSeq;
