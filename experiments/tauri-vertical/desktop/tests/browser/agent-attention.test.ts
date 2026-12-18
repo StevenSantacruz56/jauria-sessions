@@ -205,6 +205,27 @@ try {
         } finally { await context.close(); }
       };
 
+      await t.test('decision, finished turn and closed process keep distinct labels and origins', async () => {
+        await fixture({ runner: true, closed: 1 }, async page => {
+          await open(page);
+          await fx(page, `f.agent('foreground',{state:'blocked'});`);
+          await page.locator('#attention-filter').click();
+          await page.waitForFunction(() => document.querySelector<HTMLElement>('#session-list [data-session-id="foreground"] .session-item-meta')?.textContent?.includes('Necesita tu decisión'));
+          const decision = await row(page, 'foreground').locator('.session-item-meta').textContent() ?? '';
+          const visible = await row(page, 'foreground').locator('.session-item-meta').evaluate(el => ({ hidden: el.classList.contains('sr-only'), width: el.getBoundingClientRect().width, text: (el as HTMLElement).innerText }));
+          assert.equal(visible.hidden, false, 'la causa y procedencia deben verse sin hover');
+          assert.ok(visible.width > 100);
+          assert.match(visible.text, /Necesita tu decisión.*OSC 7501/s);
+          const turn = await row(page, 'background').locator('.session-item-meta').textContent() ?? '';
+          const closed = await row(page, 'closed-0').locator('.session-item-meta').textContent() ?? '';
+          assert.match(decision, /Necesita tu decisión.*OSC 7501/);
+          assert.doesNotMatch(decision, /hook de Claude/);
+          assert.match(turn, /Turno terminado.*OSC 7501/);
+          assert.match(closed, /Proceso cerrado.*estado final confirmado por el runner/);
+          assert.doesNotMatch(closed, /Turno terminado/);
+        });
+      });
+
       await t.test('no provider signal and reported idle have distinct text and shapes', async () => {
         await fixture({ runner: true }, async page => {
           await open(page);

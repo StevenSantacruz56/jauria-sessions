@@ -18,7 +18,7 @@
 import { SessionAttention, type Attention, type AttentionSession, type ExternalCause } from './attention';
 export { SessionAttention };
 import { parseProgramStatus, ProgramStatusTracker, type ProgramState } from './program-status';
-import { agentActivity, endReason, exitFailure, sessionActivity, type ActivityKind } from './session-activity';
+import { activityFacts, agentActivity, endReason, exitFailure, sessionActivity, type ActivityFact, type ActivityKind } from './session-activity';
 import { isLiveStatus } from './session-lifecycle';
 
 export type DisplayState = Exclude<ProgramState, 'clear'>;
@@ -31,7 +31,7 @@ export type AgentRecord = {
   alertSeq: number; seenSeq: number; pending: Partial<Record<AgentAlertKind, AgentAlert>>;
 };
 export type AgentAttentionSummary = { hasMore: boolean; pendingSessions: number; pendingAlerts: number; durable: boolean };
-export type Activity = { kind: ActivityKind; label: string; detail: string };
+export type Activity = { kind: ActivityKind; label: string; detail: string; facts: ActivityFact[] };
 type MarkItem = { id: string; epoch: number; through: number };
 type MarkResponse = { items?: { id?: unknown; agent?: unknown; rejected?: unknown }[]; durable?: unknown };
 
@@ -115,7 +115,8 @@ export class WindowAttentionSource implements AttentionSource {
   }
   list(sessions: readonly AttentionSession[]) { return this.base.list(sessions); }
   activity(session: AttentionSession, alert: Attention | undefined, now = Date.now()) {
-    return sessionActivity(session, alert, this.tracker.display(session.id), this.tracker.changedAt(session.id), now);
+    return { ...sessionActivity(session, alert, this.tracker.display(session.id), this.tracker.changedAt(session.id), now),
+      facts: activityFacts(session, alert, null, this.tracker.finishedUnseen(session.id)) };
   }
   display(id: string) { return this.tracker.display(id); }
   since(id: string) { return this.tracker.changedAt(id); }
@@ -303,7 +304,8 @@ export class RunnerAttentionSource implements AttentionSource {
   }
   activity(session: AttentionSession, alert: Attention | undefined, now = Date.now()) {
     const a = this.agent(session.id);
-    return agentActivity(session, alert, a ? { ...a, pending: Object.fromEntries(this.pending(session.id, a)) } : null, now);
+    const current = a ? { ...a, pending: Object.fromEntries(this.pending(session.id, a)) } : null;
+    return { ...agentActivity(session, alert, current, now), facts: activityFacts(session, alert, current) };
   }
   display(id: string): DisplayState | null {
     const a = this.agent(id); if (!a) return null;

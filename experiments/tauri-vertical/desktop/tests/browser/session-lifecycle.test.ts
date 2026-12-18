@@ -151,9 +151,22 @@ try {
         await page.waitForFunction(() => /No se inició/.test(document.querySelector('.pane:nth-child(1) .pane-recovery')?.textContent ?? ''));
         await page.locator('button[data-filter="closed"]').click();
         assert.deepEqual(await listIds(page, '#session-list .session-item'), ['freed']);
+        assert.equal(await page.locator('#status-finished').isHidden(), true, 'a historical release is not a finished turn');
+        const freedRow = page.locator('#session-list .session-item[data-session-id="freed"]');
+        assert.match(await freedRow.innerText(), /Se liberó la plaza.*liberación confirmada por Jauría/s);
+        assert.doesNotMatch(await freedRow.innerText(), /Proceso cerrado|estado final confirmado por el runner/);
         await page.locator('#session-list .session-item[data-session-id="freed"]').click();
         await page.locator('#history-view').waitFor();
         assert.match(await page.locator('#history-state').innerText(), /^Terminada · Se liberó la plaza · solo lectura/);
+      });
+
+      await t.test('a historical exited session stays out of the finished counter and turn group', async () => {
+        const page = await open({ open: 0, closed: 1 });
+        assert.equal(await page.locator('#status-finished').isHidden(), true);
+        await page.locator('button[data-filter="closed"]').click();
+        await page.locator('#agent-grouping').click();
+        assert.equal(await page.locator('#session-list .session-group[data-activity="finished"]').count(), 0);
+        assert.match(await page.locator('#session-list .session-group[data-activity="closed"]').innerText(), /closed-0|Proceso cerrado/i);
       });
 
       await t.test('no free slot: Continuar conversación says why and starts nothing', async () => {
@@ -361,7 +374,7 @@ try {
       await t.test('back from Historial, a pane that showed the session (it ended on screen) shows it again (Codex ronda 2, 5)', async () => {
         const page = await open();
         await page.evaluate(() => (window as any).workbench.setStatus('open-0', 'exited'));
-        await page.waitForFunction(() => document.querySelector('.pane:nth-child(1) .session-state')?.textContent === 'Terminada');
+        await page.waitForFunction(() => document.querySelector('.pane:nth-child(1) .session-state')?.textContent === 'Proceso cerrado');
         const resizes = await resizeCount(page);
         await page.locator('#open-pulso').click(); await page.locator('#pulso-panel-host').waitFor();
         await page.locator('button[data-filter="closed"]').click();

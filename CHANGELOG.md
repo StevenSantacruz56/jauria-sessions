@@ -4,6 +4,10 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 ## [Unreleased]
 
+### Estados y procedencia
+
+- La actividad distingue «Necesita tu decisión», «Turno terminado» y «Proceso cerrado» como hechos independientes, con motivo y procedencia. Un turno pendiente permanece visible si el agente vuelve a trabajar; el cierre se confirma con el estado final del runner. OSC 7501 se presenta como señal declarada desde el terminal, sin atribuirla a Claude.
+
 ### Rendimiento
 
 - Presupuesto local y comparador reproducible frente a 1.4.4 para cambio de sesión, latencia de atención, CPU/RAM en reposo y contextos WebGL activos, con el escenario de 12 sesiones y hasta 8 vivas.

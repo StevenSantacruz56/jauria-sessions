@@ -87,7 +87,7 @@ try {
       await t.test('an end nobody asked for keeps the pane, labels it and offers Cerrar', async () => {
         const page = await open(2);
         await page.evaluate(() => (window as any).workbench.setStatus('open-0', 'exited'));
-        await page.waitForFunction(() => document.querySelector('.pane:nth-child(1) .session-state')?.textContent === 'Terminada');
+        await page.waitForFunction(() => document.querySelector('.pane:nth-child(1) .session-state')?.textContent === 'Proceso cerrado');
         assert.equal(await paneSession(page), 'open-0', 'the pane stays to read the last output');
         assert.equal(await page.locator('.pane:nth-child(1) .history-banner').isVisible(), true);
         const close = page.locator('.pane:nth-child(1) .pane-close');

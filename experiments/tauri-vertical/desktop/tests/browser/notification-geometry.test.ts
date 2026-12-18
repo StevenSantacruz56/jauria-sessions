@@ -379,7 +379,7 @@ try {
               // (a) An alert and a blocked state in pane 2 do not move pane 1 (nor pane 2).
               await page.evaluate(() => { const f = (window as any).geometryFixture; f.focus(false); f.output('background bell\r\n\x07', 'background'); f.output('\x1b]7501;state=blocked\x07', 'background'); });
               await page.waitForFunction(() => !(document.querySelector('#session-alerts') as HTMLElement).hidden);
-              await page.waitForFunction(() => document.querySelector('.pane:nth-child(2) .session-state')?.textContent === 'Solicita atención');
+              await page.waitForFunction(() => document.querySelector('.pane:nth-child(2) .session-state')?.textContent === 'Necesita tu decisión');
               await same('alert and blocked state in the second pane');
               await page.evaluate(() => (window as any).geometryFixture.focus(true));
               const choose = async (id: string) => {

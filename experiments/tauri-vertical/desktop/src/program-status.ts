@@ -104,8 +104,7 @@ export class ProgramStatusTracker {
     const changed = previous?.state !== state;
     const finishesWork = (state === 'done' || state === 'idle') &&
       (previous?.state === 'working' || previous?.state === 'blocked' || previous?.state === 'error');
-    const finishedUnseen = state === 'working' || isAlert(state) ? false
-      : (finishesWork && !attended) || (previous?.finishedUnseen ?? false);
+    const finishedUnseen = (finishesWork && !attended) || (previous?.finishedUnseen ?? false);
     this.#states.set(id, { state, since: changed ? Date.now() : previous.since, finishedUnseen });
     if (this.#states.size > this.#limit) {
       const oldest = this.#states.keys().next().value;
@@ -125,7 +124,7 @@ export class ProgramStatusTracker {
   display(id: string): TrackedProgramState | null {
     const tracked = this.#states.get(id);
     if (!tracked) return null;
-    return tracked.state === 'blocked' || tracked.state === 'error' ? tracked.state
+    return tracked.state === 'blocked' || tracked.state === 'error' || tracked.state === 'working' ? tracked.state
       : tracked.finishedUnseen ? 'done' : tracked.state === 'done' ? 'idle' : tracked.state;
   }
 

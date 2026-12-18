@@ -391,7 +391,8 @@ try{
       await page.locator('.session-group[data-project="none"] .session-item[data-session-id="related"]').waitFor();
       assert.deepEqual(await page.locator('#session-list .group-heading > span:first-child').allTextContents(),['Integrar Pulso en Jauria','Sin proyecto']);
       const related=page.locator('.session-item[data-session-id="related"]');const main=page.locator('.session-item[data-session-id="main"]');
-      assert.equal(Math.round((await related.boundingBox())!.height),30,'one-line 30px agent rows');
+      assert.equal(Math.round((await related.boundingBox())!.height),45,'the visible context adds a second line');
+      assert.equal(await related.locator('.session-item-meta').isVisible(),true,'session context is visible without hovering');
       assert.equal(await related.locator('.agent-indicator').getAttribute('data-shape'),'ring','an open process without a declared state never spins');
       assert.equal(await related.locator('.session-item-state-label').textContent(),'Sin señal del proveedor');
       assert.equal(await related.locator('.provider-badge').getAttribute('data-provider'),'codex');
@@ -466,7 +467,7 @@ try{
       assert.equal(await page.locator('[data-filter="open"]').getAttribute('aria-pressed'),'true','Por estado stays inside Abiertas');
       await page.locator('.session-group[data-activity="needs"]').waitFor();
       // The priority alert reaches the pane heading, the status bar and the bell's list (no message rail since 1.4).
-      assert.equal(await page.locator('.pane').first().locator('.session-state').textContent(),'Solicita atención');
+      assert.equal(await page.locator('.pane').first().locator('.session-state').textContent(),'Necesita tu decisión');
       assert.equal(await page.locator('#status-needs-text').textContent(),'1 te necesita');
       await page.locator('#session-alerts').click();
       assert.match(await page.locator('#attention-list .alerts-row').first().textContent() ?? '', /Plan sintético · Integración.*Solicita atención/);
