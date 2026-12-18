@@ -445,7 +445,7 @@ export function mountPulsoPanel(options: PulsoPanelOptions): { show(): void; hid
     if(state==='working')return{kind:'working',label:programStateLabel(state)};
     if(state==='blocked'||state==='error')return{kind:'needs',label:programStateLabel(state)};
     if(state==='done'||state==='idle')return{kind:'idle',label:programStateLabel(state)};
-    return{kind:'unreported',label:isLivePulsoSession(s)?'Sin estado del agente':'Sesión finalizada'};
+    return{kind:'unreported',label:isLivePulsoSession(s)?'Sin señal del proveedor':'Sesión finalizada'};
   }
   /** Idempotent: only changed text and attributes are written, so each status can call it. */
   function paintCardSession(slot:HTMLElement):boolean{

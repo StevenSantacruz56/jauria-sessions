@@ -205,6 +205,43 @@ try {
         } finally { await context.close(); }
       };
 
+      await t.test('no provider signal and reported idle have distinct text and shapes', async () => {
+        await fixture({ runner: true }, async page => {
+          await open(page);
+          const indicator = row(page, 'foreground').locator('.agent-indicator');
+          await fx(page, `f.agent('foreground',{state:null,turnOpen:false});`);
+          await page.locator('.pane-heading .session-state').first().filter({ hasText: 'Sin señal del proveedor' }).waitFor();
+          assert.equal(await indicator.getAttribute('data-shape'), 'ring');
+          assert.equal(await indicator.getAttribute('title'), 'Sin señal del proveedor');
+          await fx(page, `f.agent('foreground',{state:'idle'});`);
+          await page.locator('.pane-heading .session-state').first().filter({ hasText: 'En espera' }).waitFor();
+          assert.equal(await indicator.getAttribute('data-shape'), 'dash');
+          assert.equal(await indicator.getAttribute('title'), 'En espera');
+        });
+      });
+
+      await t.test('an open bell keeps its order and primary target until reopened', async () => {
+        await fixture({ runner: true }, async page => {
+          await open(page);
+          const bell = page.locator('#session-alerts');
+          const ids = () => page.locator('#attention-list .alerts-row').evaluateAll(rows => rows.map(r => r.getAttribute('data-alert-id')));
+          await bell.click();
+          assert.deepEqual(await ids(), ['background']);
+          const button = await page.locator('#attention-list button').elementHandle();
+          await fx(page, `f.agent('foreground',{state:'blocked'}); f.raise('foreground','needs',null);`);
+          await page.locator('#attention-list [data-alert-id="foreground"]').waitFor();
+          assert.equal(await button.evaluate(node => node.isConnected), true);
+          assert.deepEqual(await ids(), ['background', 'foreground']);
+          assert.equal(await page.locator('#open-attention-session').getAttribute('data-session-id'), 'background');
+          await fx(page, `f.raise('background','bell',null);`);
+          await page.locator('#attention-list [data-alert-id="background"] [data-state="notice"]').waitFor();
+          assert.deepEqual(await ids(), ['background', 'foreground']);
+          await bell.click(); await bell.click();
+          assert.deepEqual(await ids(), ['foreground', 'background']);
+          assert.equal(await page.locator('#open-attention-session').getAttribute('data-session-id'), 'foreground');
+        });
+      });
+
       await t.test('runner pendings show at once in bell, status bar and sidebar, with no native notice; duration is the runner turn', async () => {
         await fixture({ runner: true }, async page => {
           await open(page);

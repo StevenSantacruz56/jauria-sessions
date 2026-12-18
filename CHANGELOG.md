@@ -4,6 +4,14 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 ## [Unreleased]
 
+## [1.4.4]
+
+### Avisos y estado de los agentes
+
+- **La campana conserva el orden mientras está abierta.** Cada fila se actualiza en su sitio y los avisos nuevos se añaden al final. Al volver a abrirla se aplica la prioridad actual.
+- **«Vista, sigue pendiente».** Las aprobaciones y preguntas de Codex en modo conversación que ya viste siguen pidiendo tu atención mientras Codex confirme que esperan respuesta.
+- **«Sin señal del proveedor»** distingue el anillo vacío de una sesión sin información del agente de la raya de «En espera».
+
 ## [1.4.3] - 2026-12-11
 
 Estados de sesión que dicen la causa, sesiones cortadas al apagar el runner en Interrumpidas, versión y commit visibles, y el historial de una sesión cerrada que abre en lo último. Compatibilidad y verificación en [las notas de 1.4.3](docs/RELEASE_1.4.3.md).

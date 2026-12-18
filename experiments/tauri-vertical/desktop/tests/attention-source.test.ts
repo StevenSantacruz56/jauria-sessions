@@ -421,3 +421,62 @@ function harness(options: Any = {}) {
     assert.equal(w.program('s1', 'title=x', false), false);
   });
 }
+
+test('Codex: seeing a pending request never resolves it or marks its replacement seen', async () => {
+  for (const runner of [true, false]) {
+    const base = new SessionAttention();
+    const source = runner ? new RunnerAttentionSource(base, { canMark: () => false }) : new WindowAttentionSource(base);
+    const s = session('cx', 'running', { transport: 'app-server', kind: 'codex', codex: { generation: 2 } });
+    const poll = (ids: string[]) => base.poll([s], async () => ({ sessionId: s.id, generation: 2,
+      requests: ids.map(id => ({ id, generation: 2, status: 'pending' })) }), () => true);
+    const activity = () => source.activity(s, source.list([s])[0]);
+    if (runner) source.ingest(s.id, agent({ alertSeq: 1, pending: { permission: { seq: 1, generation: 2, requestId: 'a' } } }));
+    source.paint([]);
+    await poll(['a']);
+    assert.equal(activity().label, 'Permiso pendiente');
+    source.select(s.id, [s]);
+    await poll(['a']);
+    assert.equal(activity().label, 'Vista, sigue pendiente');
+    assert.equal(activity().kind, 'needs');
+    assert.equal(source.list([s])[0].unseen, false);
+    base.invalidate();
+    assert.notEqual(activity().label, 'Vista, sigue pendiente');
+    await poll(['b']);
+    assert.equal(activity().label, 'Permiso pendiente');
+    source.markAll([s]);
+    assert.equal(activity().label, 'Vista, sigue pendiente');
+    s.codex.generation++;
+    assert.notEqual(activity().label, 'Vista, sigue pendiente');
+    s.codex.generation--;
+    await poll([]);
+    assert.deepEqual(source.list([s]), []);
+  }
+});
+
+test('a request arriving in the visible conversation is seen without selecting again', async () => {
+  const base = new SessionAttention();
+  const s = session('visible', 'running', { transport: 'app-server', kind: 'codex', codex: { generation: 3 } });
+  await base.poll([s], async () => ({ sessionId: s.id, generation: 3, requests: [{ id: 'new', generation: 3, status: 'pending' }] }), () => true);
+  assert.equal(base.list([s])[0].allRequestsSeen, undefined);
+  base.seeVisibleRequests(s.id, 3);
+  assert.equal(base.list([s])[0].allRequestsSeen, true);
+  assert.equal(base.pendingPermissions(s.id), 1);
+  base.seeVisibleRequests(s.id, 4);
+  assert.equal(base.pendingPermissions(s.id), 1);
+});
+
+test('a runner alert seen before codex_state needs a matching, live pending request', async () => {
+  const base = new SessionAttention();
+  const source = new RunnerAttentionSource(base, { canMark: () => false });
+  const s = session('cx', 'running', { transport: 'app-server', kind: 'codex', codex: { generation: 2 } });
+  source.ingest(s.id, agent({ alertSeq: 1, pending: { permission: { seq: 1, generation: 2, requestId: 'a' } } }));
+  source.paint([]);
+  source.markAll([s]);
+  assert.deepEqual(source.list([s]), []);
+  const poll = (count: number) => base.poll([s], async () => ({ sessionId: s.id, generation: 2, pendingRequestCount: count,
+    requests: [{ id: 'a', generation: 2, status: 'pending' }] }), () => true);
+  await poll(2);
+  assert.equal(source.activity(s, source.list([s])[0]).label, 'Permiso pendiente', 'partial list');
+  await poll(1);
+  assert.equal(source.activity(s, source.list([s])[0]).label, 'Vista, sigue pendiente');
+});

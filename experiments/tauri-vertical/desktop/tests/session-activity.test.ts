@@ -37,11 +37,26 @@ try {
   });
   test('a live PTY is unreported until the agent declares its state', () => {
     assert.deepEqual(sessionActivity(session, undefined, null), {
-      kind: 'unreported', label: 'Abierta', detail: 'Progreso no informado',
+      kind: 'unreported', label: 'Sin señal del proveedor', detail: 'Progreso no informado',
     });
     assert.equal(sessionActivity(session, undefined, 'working').kind, 'working');
     assert.equal(sessionActivity(session, undefined, 'working', 0, 125_000).detail, 'Desde hace 2 min');
-    assert.equal(sessionActivity(session, undefined, 'idle').kind, 'idle');
+    assert.equal(sessionActivity(session, undefined, 'idle').label, 'En espera');
+    assert.equal(agentActivity(session, undefined, null).label, 'Sin señal del proveedor');
+    assert.equal(agentActivity(session, undefined, { state: 'idle', pending: {} }).label, 'En espera');
+    for (const s of [{ ...session, kind: 'terminal' }, { ...session, status: 'starting' }, { ...session, status: 'released' }])
+      assert.notEqual(agentActivity(s, undefined, null).label, 'Sin señal del proveedor');
+  });
+  test('a newer error, need or failed end outranks an already seen pending request', () => {
+    const seen = { ...alert(['permissions:1'], '1 permiso pendiente'), allRequestsSeen: true };
+    const runner = (state: string | null, pending: Record<string, unknown> = {}) => ({ state, changedAt: null, turnStartedAt: null, lastTurnMs: null, turnInterrupted: false, pending });
+    assert.equal(sessionActivity(session, seen, 'error').label, 'Error del agente');
+    assert.equal(sessionActivity(session, seen, 'blocked').label, 'Solicita atención');
+    assert.equal(agentActivity(session, seen, runner('error')).label, 'Error del agente');
+    assert.equal(agentActivity(session, seen, runner(null, { needs: { seq: 2 } })).label, 'Solicita atención');
+    const failed = { ...session, status: 'exited', detail: { exitCode: 2 } };
+    assert.equal(sessionActivity(failed, { ...seen, keys: [...seen.keys, 's:signal:ended'] }, null).label, 'Proceso falló');
+    assert.equal(agentActivity(failed, seen, runner(null, { ended: { seq: 2 } })).label, 'Proceso falló');
   });
   test('action, notice and completion remain distinct', () => {
     assert.equal(sessionActivity(session, alert(['signal:bell'], 'Campana'), 'blocked').kind, 'needs');

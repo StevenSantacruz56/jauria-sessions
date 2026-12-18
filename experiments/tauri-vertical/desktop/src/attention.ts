@@ -5,8 +5,9 @@ import type { ProgramState } from './program-status';
 export type AttentionSession = WorkspaceSession & { transport?: string; codex?: { generation: number }; programState?: ProgramState | null; programFinishedUnseen?: boolean; detail?: { [key: string]: unknown } | null };
 type Session = AttentionSession;
 type Observation = { generation: number; count: number; keys: string[]; stale: boolean };
+const permissionKey = (p: Observation) => `permissions:${p.generation}:${p.count}:${JSON.stringify(p.keys)}`;
 /** `urgent`: a new cause that needs the person although its key says «ended» (a failed process): macOS «Necesita tu atención». */
-export type Attention = { id: string; reason: string; unseen: boolean; stale: boolean; keys: string[]; unseenKeys?: string[]; urgent?: boolean };
+export type Attention = { id: string; reason: string; unseen: boolean; stale: boolean; keys: string[]; unseenKeys?: string[]; urgent?: boolean; seenRequests?: string[]; allRequestsSeen?: boolean };
 /** A cause owned by another source (runner 1.4 E): its own unseen flag, never the window baseline. Full key, empty reason = no text. */
 export type ExternalCause = { key: string; reason: string; unseen: boolean; urgent?: boolean };
 export type ExternalCauses = { causes(session: Session): ExternalCause[]; permissionsSeen?: boolean };
@@ -14,6 +15,8 @@ export type ExternalCauses = { causes(session: Session): ExternalCause[]; permis
 /** Window-local observations. Acknowledgement never changes custody or permissions. */
 export class SessionAttention {
   private permissions = new Map<string, Observation>();
+  // A quiet baseline is not evidence that the person saw a request.
+  private seenRequests = new Map<string, Set<string>>();
   private signals = new Map<string, Set<string>>();
   private seen = new Set<string>();
   private initialized = new Set<string>();
@@ -54,12 +57,28 @@ export class SessionAttention {
     values.add(kind); this.signals.set(id, values);
   }
   invalidate() { for (const p of this.permissions.values()) p.stale = true; }
+  seeRequest(id: string, key: string) {
+    const seen = this.seenRequests.get(id) ?? new Set<string>();
+    seen.add(key); this.seenRequests.set(id, seen);
+  }
   pendingPermissions(id: string): number { return this.permissions.get(id)?.count ?? 0; }
+  /** A fresh request already visible in the open conversation is seen, but remains pending. */
+  seeVisibleRequests(id: string, generation: number): void {
+    const p = this.permissions.get(id);
+    if (!p || p.stale || p.generation !== generation || !p.count) return;
+    for (const key of p.keys) this.seeRequest(id, key);
+    this.seen.add(`${id}:${permissionKey(p)}`);
+  }
+  visibleRequestsSeen(id: string, generation: number): boolean {
+    const p = this.permissions.get(id);
+    return !!p && !p.stale && p.generation === generation && p.count > 0 && p.keys.length === p.count && p.keys.every(key => this.seenRequests.get(id)?.has(key));
+  }
   list(sessions: readonly Session[], external?: ExternalCauses): Attention[] {
     const next = new Set<string>();
     const result: Attention[] = [];
     const ids = new Set(sessions.map(s => s.id));
     const baseline: [string, string][] = [];
+    for (const id of this.seenRequests.keys()) if (!ids.has(id)) this.seenRequests.delete(id);
     for (const id of this.permissions.keys()) if (!ids.has(id)) this.permissions.delete(id);
     for (const s of sessions) {
       const reasons: string[] = [], keys: string[] = [];
@@ -72,10 +91,12 @@ export class SessionAttention {
       if (lifecycleIncident(s.status, s.detail) && !(ended && (this.retired(s.id) || this.acknowledged.get(s.id) === s.status))) add(`state:${s.status}`, s.status === 'needs_attention' ? 'Estado de sesión incierto · revisar custodia o recuperación' : ended ? `${statusLabel(s.status)} · ${interruptionDetail(s.status, s.detail)}` : statusLabel(s.status));
       const p = s.transport === 'app-server' ? this.permissions.get(s.id) : undefined;
       const stale = !!p && (p.stale || p.generation !== s.codex?.generation);
+      const seenRequests = p && !stale && isLiveStatus(s.status)
+        ? p.keys.filter(key => key.startsWith(`${p.generation}:`) && this.seenRequests.get(s.id)?.has(key)) : [];
       if (stale && !p?.count) add('unconfirmed', 'Estado de permisos sin confirmar');
       // With the runner, «arrived and not seen» is its pending.permission, not a window diff.
-      if (p?.count && external?.permissionsSeen) this.seen.add(`${s.id}:permissions:${p.generation}:${p.count}:${JSON.stringify(p.keys)}`);
-      if (p?.count) add(`permissions:${p.generation}:${p.count}:${JSON.stringify(p.keys)}`, `${p.count} ${p.count === 1 ? 'permiso pendiente' : 'permisos pendientes'}${p.generation !== s.codex?.generation ? ' · generación anterior, caducado' : stale ? ' · sin confirmar' : ''}`);
+      if (p?.count && external?.permissionsSeen) this.seen.add(`${s.id}:${permissionKey(p)}`);
+      if (p?.count) add(permissionKey(p), `${p.count} ${p.count === 1 ? 'permiso pendiente' : 'permisos pendientes'}${p.generation !== s.codex?.generation ? ' · generación anterior, caducado' : stale ? ' · sin confirmar' : ''}`);
       if (s.programState === 'blocked' || s.programState === 'error') add('program:needs', s.programState === 'error' ? 'El agente informó un error' : 'El agente solicita atención');
       if (s.programFinishedUnseen) add('program:done', 'El agente terminó su turno');
       let urgent = false;
@@ -104,7 +125,8 @@ export class SessionAttention {
       // Uncertainty is per cause: a stale permission read only makes the row stale when nothing
       // else in it is new (a runner alert or a lifecycle incident stays a confirmed alert).
       const uncertain = (k: string) => k === `${s.id}:unconfirmed` || k.startsWith(`${s.id}:permissions:`);
-      if (keys.length) result.push({ id: s.id, reason: reasons.join(' · '), unseen: unseenKeys.length > 0, stale: stale && unseenKeys.every(uncertain), keys, unseenKeys, ...(urgent ? { urgent } : {}) });
+      if (keys.length) result.push({ id: s.id, reason: reasons.join(' · '), unseen: unseenKeys.length > 0, stale: stale && unseenKeys.every(uncertain), keys, unseenKeys,
+        ...(seenRequests.length ? { seenRequests, allRequestsSeen: seenRequests.length === p?.count } : {}), ...(urgent ? { urgent } : {}) });
     }
     for (const key of this.seen) if (!next.has(key)) this.seen.delete(key);
     if (this.baselineIncidents && sessions.length) {
@@ -118,6 +140,9 @@ export class SessionAttention {
   }
   see(items: readonly Attention[]) {
     for (const item of items) {
+      const p = this.permissions.get(item.id);
+      if (p && !p.stale && item.keys.includes(`${item.id}:${permissionKey(p)}`))
+        for (const key of p.keys) this.seeRequest(item.id, key);
       for (const key of item.keys) {
         this.seen.add(key);
         const lifecycle = /:state:(interrupted|failed)$/.exec(key);
@@ -149,8 +174,10 @@ export class SessionAttention {
         if (!current()) return;
         const first = this.permissionBaseline.get(s.id) !== v.generation;
         const p = { generation: v.generation!, count, keys: pending.map(r => `${r.generation}:${r.id}`).sort(), stale: false };
+        const seen = this.seenRequests.get(s.id);
+        if (seen) this.seenRequests.set(s.id, new Set(p.keys.filter(key => seen.has(key))));
         this.permissions.set(s.id, p); this.permissionBaseline.set(s.id, v.generation!);
-        if (first && count) this.seen.add(`${s.id}:permissions:${p.generation}:${count}:${JSON.stringify(p.keys)}`);
+        if (first && count) this.seen.add(`${s.id}:${permissionKey(p)}`);
       } catch { if (current()) { const p = this.permissions.get(s.id); if (p) p.stale = true; else this.permissions.set(s.id, { generation: s.codex?.generation ?? 0, count: 0, keys: [], stale: true }); } }
     } };
     await Promise.all([worker(), worker()]);

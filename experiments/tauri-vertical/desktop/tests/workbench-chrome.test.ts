@@ -14,7 +14,7 @@ const src = (name: string) => JSON.stringify(new URL(`../src/${name}`, import.me
 await writeFile(entry, [
   `export { sessionPickerOptions, filterPickerOptions, movePickerIndex, NEW_SESSION_OPTION, pickerGroupLabels } from ${src('session-picker.ts')};`,
   `export { sessionTabs } from ${src('top-bar.ts')};`,
-  `export { alertRows, statusCounts, needsLabel, finishedLabel, workingLabel, quietLabel, alertAnnouncement, unseenKeys } from ${src('alerts-popover.ts')};`,
+  `export { visitRows, alertRows, statusCounts, needsLabel, finishedLabel, workingLabel, quietLabel, alertAnnouncement, unseenKeys } from ${src('alerts-popover.ts')};`,
   `export { providerBadge } from ${src('agent-list.ts')};`,
 ].join('\n'));
 const output = join(temporary, 'chrome.mjs');
@@ -122,4 +122,13 @@ test('a second identical alert with a new runner sequence is announced (H11)', (
   const known = m.unseenKeys([row(1)]);
   assert.equal(m.alertAnnouncement(known, [row(1)]), null, 'the same alert is not repeated');
   assert.equal(m.alertAnnouncement(known, [row(2)]), 'Nuevo aviso: Sesión a · Aviso del terminal.', 'same text, new sequence: announced');
+});
+
+test('bell visit keeps ranks, updates metadata, drops missing rows and appends arrivals', () => {
+  const ranks = new Map();
+  const rows = (ids: string, label: string) => [...ids].map(id => ({ id, label }));
+  m.visitRows(rows('ab', 'old'), ranks);
+  assert.deepEqual(m.visitRows(rows('cba', 'new'), ranks), rows('abc', 'new'));
+  assert.deepEqual(m.visitRows(rows('ca', 'new'), ranks), rows('ac', 'new'));
+  assert.deepEqual(m.visitRows(rows('cba', 'new'), new Map()), rows('cba', 'new'));
 });

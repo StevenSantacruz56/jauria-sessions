@@ -79,7 +79,7 @@ export function projectSessionIndex(projects: readonly AgentProject[], links: re
 export type AgentGroup<T> = { key: string; name: string; kind: ActivityKind | null; projectId: string | null; sessions: T[] };
 export const unassignedProjectLabel = 'Sin proyecto';
 
-export function groupAgents<T extends { id: string }>(
+export function groupAgents<T extends { id: string; kind?: string }>(
   sessions: readonly T[],
   grouping: AgentGrouping,
   kindOf: (id: string) => ActivityKind,
@@ -87,8 +87,16 @@ export function groupAgents<T extends { id: string }>(
   index: ReadonlyMap<string, string> = new Map(),
 ): AgentGroup<T>[] {
   if (grouping === 'state') {
-    return activitySections.map(section => ({ key: `state:${section.kind}`, name: section.label, kind: section.kind, projectId: null,
-      sessions: sessions.filter(session => kindOf(session.id) === section.kind) })).filter(group => group.sessions.length);
+    return activitySections.flatMap((section): AgentGroup<T>[] => {
+      const matching = sessions.filter(session => kindOf(session.id) === section.kind);
+      if (section.kind !== 'unreported') return matching.length ? [{ key: `state:${section.kind}`, name: section.label, kind: section.kind, projectId: null, sessions: matching }] : [];
+      const providers = matching.filter(session => session.kind !== 'terminal');
+      const terminals = matching.filter(session => session.kind === 'terminal');
+      return [
+        { key: 'state:unreported', name: section.label, kind: section.kind, projectId: null, sessions: providers },
+        { key: 'state:unreported:terminal', name: 'Estado no informado', kind: section.kind, projectId: null, sessions: terminals },
+      ].filter(group => group.sessions.length);
+    });
   }
   const groups: AgentGroup<T>[] = projects.map(project => ({ key: `project:${project.id}`, name: project.title, kind: null, projectId: project.id,
     sessions: sortAgents(sessions.filter(session => index.get(session.id) === project.id), kindOf) }));

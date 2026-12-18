@@ -393,7 +393,7 @@ try{
       const related=page.locator('.session-item[data-session-id="related"]');const main=page.locator('.session-item[data-session-id="main"]');
       assert.equal(Math.round((await related.boundingBox())!.height),30,'one-line 30px agent rows');
       assert.equal(await related.locator('.agent-indicator').getAttribute('data-shape'),'ring','an open process without a declared state never spins');
-      assert.equal(await related.locator('.session-item-state-label').textContent(),'Abierta');
+      assert.equal(await related.locator('.session-item-state-label').textContent(),'Sin señal del proveedor');
       assert.equal(await related.locator('.provider-badge').getAttribute('data-provider'),'codex');
       await page.evaluate(()=>(window as any).pulsoFixture.output('\x1b]7501;state=working\x07'));
       await page.waitForFunction(()=>document.querySelector('.session-item[data-session-id="main"] .agent-indicator')?.getAttribute('data-shape')==='spinner');

@@ -36,7 +36,7 @@ import { AlertsPopover, alertRows, alertAnnouncement, unseenKeys, statusCounts, 
 import { renderSessionTabs, sessionTabs } from './top-bar';
 import { mountPulsoPanel } from './pulso-panel';
 import { programStateLabel, type ProgramState } from './program-status';
-import type { ActivityKind } from './session-activity';
+import { seenPending, type ActivityKind } from './session-activity';
 import { paintAgentIndicator, providerBadge, compactDuration, groupAgents, projectSessionIndex, readAgentGrouping, saveAgentGrouping, type AgentGrouping } from './agent-list';
 import { SidebarProjects, projectProgressLabel } from './sidebar-projects';
 import { statusLabel, providerLabel, matchesSession, type SessionFilter } from './workspace';
@@ -193,7 +193,11 @@ const runnerAttention = new RunnerAttentionSource(attention, { request: (op, arg
 let source: AttentionSource = windowAttention;
 let programRefresh:ReturnType<typeof setTimeout>|undefined;
 function scheduleProgramRefresh(){if(programRefresh!==undefined)return;programRefresh=setTimeout(()=>{programRefresh=undefined;if(connected&&!disposed)refresh();},100);}
-function programLabel(id:string){const state=source.display(id);return state?programStateLabel(state):'';}
+function programLabel(id: string) {
+  const state = source.display(id), activity = currentActivity.get(id);
+  if (activity?.kind === 'unreported' || activity?.label === seenPending) return activity.label;
+  return state ? programStateLabel(state) : '';
+}
 function attentionSessions(): Session[] { return source.sessions([...views.values()].map(v => v.session)); }
 const resizeTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const finalStatus = isClosed;
@@ -861,6 +865,10 @@ function refresh() {
   // focus event occurs (for example, a process on screen exits). Persistent causes stay.
   const attended = attendedSessions();
   for (const id of attended) source.consumeActivity(id);
+  for (const id of attended) {
+    const session = views.get(id)?.session;
+    if (session?.transport === 'app-server' && session.codex) attention.seeVisibleRequests(id, session.codex.generation);
+  }
   source.paint(attended);
   const alerts = source.list(sessions);
   // Runner hasMore: sessions with pending alerts that status did not list.
@@ -897,10 +905,10 @@ function refresh() {
   // The popover floats over the workbench; showing or hiding it never resizes a pane.
   $('#attention-banner').hidden = !alertsPopover.isOpen || !total;
   $('#attention-banner').dataset.open = String(alertsPopover.isOpen && !!total);
-  alertsPopover.render(rows, hidden);
+  const firstVisible = alertsPopover.render(rows, hidden);
   text('#attention-summary', total ? `${total} ${total === 1 ? 'aviso' : 'avisos'}; ${unseen} sin ver.` : 'Sin avisos nuevos.');
-  $('#open-attention-session').dataset.sessionId = firstAlert?.id ?? '';
-  $('#open-attention-session').setAttribute('aria-label', firstAlert ? `Abrir sesión ${firstAlert.title}` : 'Abrir sesión');
+  $('#open-attention-session').dataset.sessionId = firstVisible?.id ?? '';
+  $('#open-attention-session').setAttribute('aria-label', firstVisible ? `Abrir sesión ${firstVisible.title}` : 'Abrir sesión');
   $('#see-attention').hidden = unseen === 0;
   // Polite announcement of new unseen alerts; the live region is visually hidden.
   const announcement = connected && !replaying ? alertAnnouncement(announcedAlerts, rows) : null;
@@ -994,7 +1002,7 @@ function refresh() {
   }
   const focusedView = activeView();
   text('#terminal-size', focusedView?.session.transport === 'app-server' ? 'Conversación' : focusedView ? `${focusedView.term.cols} × ${focusedView.term.rows}` : '—');
-  for(const view of views.values())view.chat?.select(connected && !replaying && !historyPending(view.session) && ((stageView==='terminal' && panes.some((pane,index)=>pane.id===view.session.id && (index===0||split))) || (reading && historyId===view.session.id))?view.session:null);
+  for(const view of views.values())view.chat?.select(connected && !replaying && !historyPending(view.session) && ((stageView==='terminal' && panes.some((pane,index)=>pane.id===view.session.id && (index===0||split))) || (reading && historyId===view.session.id))?view.session:null, alertById.get(view.session.id)?.seenRequests);
   const hasVisibleSession = panes.some((pane, index) => !!pane.id && (index === 0 || split));
   $('#welcome').hidden = hasVisibleSession || stageView !== 'terminal';
   $('#panes').hidden = !hasVisibleSession || stageView !== 'terminal';
@@ -1084,7 +1092,7 @@ function refresh() {
     if (time.textContent !== duration) time.textContent = duration;
     const state = button.querySelector('.session-item-state-label')!;
     if (state.textContent !== activity.label) state.textContent = activity.label;
-    const meta = `${providerLabel(s.kind)} · ${alert ? `${alert.unseen ? 'Sin ver · ' : 'Visto · '}${alert.reason}` : activity.detail}`;
+    const meta = `${providerLabel(s.kind)} · ${alert ? `${alert.unseen ? 'Sin ver · ' : activity.label === seenPending ? '' : 'Visto · '}${alert.reason}` : activity.detail}`;
     const description = button.querySelector('.session-item-meta')!;
     if (description.textContent !== meta) description.textContent = meta;
     const tooltip = `${s.title} · ${activity.label} · ${s.cwd ?? providerLabel(s.kind)}${alert ? ` · ${alert.reason}` : ''}`;

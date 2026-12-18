@@ -277,6 +277,7 @@ kbd { font-family: inherit; font-size: 11px; font-weight: 400; color: var(--dim)
 .provider-badge[data-provider="claude"] { --provider-logo: url("/brand/proveedores/claude.svg"); background: var(--provider-claude); }
 .provider-badge[data-provider="codex"] { --provider-logo: url("/brand/proveedores/codex.svg"); }
 .agent-indicator { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; width: 12px; height: 12px; border-radius: 50%; color: var(--state-paused); }
+.agent-indicator[data-tone="unreported"] { color: var(--muted); }
 .agent-indicator[data-tone="working"] { color: var(--state-working); }
 .agent-indicator[data-tone="attention"] { color: var(--state-attention); }
 .agent-indicator[data-tone="ready"] { color: var(--state-ready); }
@@ -402,6 +403,7 @@ h1 { font-size: 16px; line-height: 1.4; letter-spacing: -.02em; font-weight: 600
 .session-directory { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--terminal-muted); font: 11px/1.4 "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; user-select: text; }
 .pane-status { display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; min-width: 0; max-width: min(190px, 30%); height: 18px; padding: 0 6px; border-radius: var(--radius-control); color: var(--terminal-muted); }
 .pane-status .agent-indicator { color: var(--terminal-muted); }
+.pane-status .agent-indicator[data-tone="paused"] { color: var(--terminal-text); }
 .pane-status .agent-indicator[data-tone="working"] { color: var(--terminal-working); }
 .pane-status .agent-indicator[data-tone="attention"] { color: var(--terminal-attention); }
 .pane-status .agent-indicator[data-tone="ready"] { color: var(--terminal-ready); }
