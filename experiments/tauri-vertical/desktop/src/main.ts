@@ -22,6 +22,8 @@ import './telemetry.css';
 import { invoke } from '@tauri-apps/api/core';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
+import { WebglAddon } from '@xterm/addon-webgl';
+import { TerminalRenderers, readTerminalRenderer, rendererStorage, saveTerminalRenderer, webgl2Available, type TerminalRenderer } from './terminal-renderer';
 import '@xterm/xterm/css/xterm.css';
 import './style.css';
 import { OrderedInput } from './input';
@@ -115,6 +117,22 @@ let probeInFlight: Promise<void> | null = null;
 /** The dialog was opened with a tool already chosen (Empezar de nuevo aquí): a late CLI check does not switch it. */
 let newDialogPreset = false;
 let stageView: 'terminal' | 'pulso' | 'history' = 'terminal';
+/**
+ * WebGL renderer (1.4.3) for the terminals on screen only: the focused pane,
+ * the other pane when split, or the Historial view (at most 2 at once; cap 4).
+ * Everything else (other tabs, Pulso, hidden or closed views) stays on DOM with
+ * no context. See terminal-renderer.ts for the fallbacks.
+ */
+let terminalRenderer: TerminalRenderer = readTerminalRenderer(rendererStorage());
+const renderers = new TerminalRenderers({
+  create: () => new WebglAddon(),
+  available: () => webgl2Available(document),
+  enabled: terminalRenderer === 'webgl',
+  cap: 4,
+  rendererChanged: (id, term) => { const view = views.get(id); if (view?.term === term) scheduleResize(view); },
+  changed: (live, state) => { const node = document.querySelector<HTMLElement>('#workbench'); if (node) { node.dataset.webglTerminals = String(live); node.dataset.terminalRenderer = state; } },
+  warn: (text, error) => console.warn(text, error ?? ''),
+});
 // Vista Historial (1.4.0): the Terminada being read in the stage; never a pane.
 let historyId: string | null = null;
 // «Descartar» and «continuada» (view metadata per profile): those Interrumpidas are Terminadas.
@@ -1137,6 +1155,22 @@ function refresh() {
   }
   if (planning) pulsoPanel?.syncLive();
   palette?.refresh();
+  syncRenderers();
+}
+function shownTerminals(): View[] {
+  if (stageView === 'history') { const view = historyView(); return view && view.host.isConnected ? [view] : []; }
+  if (stageView !== 'terminal') return [];
+  const order = focusedPane === 1 && split ? [1, 0] : [0, 1];
+  return order.filter(index => index === 0 || split).map(index => panes[index].id ? views.get(panes[index].id!) : undefined)
+    .filter((view): view is View => !!view && view.session.transport !== 'app-server' && view.host.isConnected);
+}
+function syncRenderers() {
+  const shown = shownTerminals();
+  renderers.sync(shown.map(view => [view.session.id, view.term]));
+}
+function setTerminalRenderer(value: TerminalRenderer) {
+  terminalRenderer = value; saveTerminalRenderer(rendererStorage(), value);
+  renderers.setEnabled(value === 'webgl'); syncRenderers();
 }
 function assign(pane: Pane, id: string | null) {
   if (pane.id === id) return;
@@ -2011,6 +2045,7 @@ async function connect() {
     backgroundNativeError = undefined;
     const previousSelection = panes.map(p => p.id);
     for (const pane of panes) assign(pane, null);
+    renderers.releaseAll();
     for (const view of views.values()) { if(view.chat)codexDrafts.set(view.session.id,view.chat.saveDraft(view.session.id)); view.chat?.dispose(); view.disposal(); view.term.dispose(); view.host.remove(); }
     views.clear();windowAttention.reset();runnerAttention.reset();source=windowAttention;programSeen.clear();if(programRefresh!==undefined){clearTimeout(programRefresh);programRefresh=undefined;} stopping.clear(); stopFlights.clear(); stopUncertain.clear(); bindingKnown.clear(); bindingReads.clear(); archiveUnavailable = false; archivePollAt = 0; archiveHasMore = false; announcedAlerts = new Set(); sidebarKey = ''; renderedSeq = 0; runner = null; statusAt = 0; archives.clear(); deferredOpen.clear();
     const config = await invoke<{ dataDir: string; socket: string; status: RunnerStatus; app?: { version?: unknown; commit?: unknown }; smoke: boolean }>('connect_runner');
@@ -2592,6 +2627,7 @@ const settingsPanel = mountSettings({
   aboutControls: $('#settings-about-controls'),
   versionBlock: $('#settings-version'),
   terminalFont: { ...terminalFontSize, get: () => terminalFont, set: size => setTerminalFont(size) },
+  terminalRenderer: { get: () => terminalRenderer, set: setTerminalRenderer, state: () => renderers.state },
   grouping: { get: () => grouping, set: value => { if (value !== grouping) toggleGrouping(); } },
   resetSidebar,
 

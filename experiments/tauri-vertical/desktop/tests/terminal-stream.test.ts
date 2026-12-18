@@ -333,6 +333,7 @@ const watchCover=(page:any)=>page.evaluate(()=>{
   const w=window as any;const log:any[]=[];w.__coverLog=log;w.__coverObserver?.disconnect();
   if(w.__coverClick)document.removeEventListener('click',w.__coverClick,true);
   const pane=document.querySelector('.pane:nth-child(1)')!;let covered=false,rows=0,rowsBeforeCover=0;
+  if(!pane.querySelector('.xterm-rows'))throw new Error('watchCover needs the DOM renderer (aw-terminal-renderer=dom)');
   const rowsText=()=>pane.querySelector('.xterm-rows')?.textContent??'';let initial=rowsText();
   const inRows=(target:Node)=>!!pane.querySelector('.xterm-rows')?.contains(target);
   const handle=(list:MutationRecord[])=>{for(const m of list){
@@ -370,6 +371,8 @@ test('real browser: the gap notice closes for good, says the cause and «Reconst
   const browser=await (process.env.TERMINAL_STREAM_ENGINE==='webkit' ? webkit.launch({headless:true}) : chromium.launch({headless:true,channel:'chrome'})).catch(async error=>{await server.close();throw error;});
   try {
     const page=await browser.newPage({viewport:{width:1220,height:800}});
+    // watchCover reads `.xterm-rows` mutations: the DOM renderer, explicitly (1.4.3 draws with WebGL by default).
+    await page.addInitScript(()=>{try{localStorage.setItem('aw-terminal-renderer','dom');}catch{}});
     const errors:string[]=[];page.on('pageerror',e=>errors.push(e.message));
     await page.addInitScript(()=>{
       const w=window as any;
@@ -466,6 +469,8 @@ test('real browser: a session trimmed by the runner shows one line, then its ret
   try {
     for (const lazy of [false, true]) {
       const page=await browser.newPage({viewport:{width:1220,height:800}});
+      // watchCover reads `.xterm-rows` mutations: the DOM renderer, explicitly (1.4.3 draws with WebGL by default).
+      await page.addInitScript(()=>{try{localStorage.setItem('aw-terminal-renderer','dom');}catch{}});
       const errors:string[]=[];page.on('pageerror',e=>errors.push(e.message));
       await page.addInitScript(lazy=>{
         const w=window as any;

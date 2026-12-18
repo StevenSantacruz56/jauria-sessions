@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { chromium, webkit, type Page } from 'playwright';
 import { createServer } from 'vite';
-import { installWorkbench, rect, resizeCount, workbenchReady, type WorkbenchOptions } from './workbench-fixture.ts';
+import { installWorkbench, rect, resizeCount, useDomRenderer, workbenchReady, type WorkbenchOptions } from './workbench-fixture.ts';
 import { appVersion } from '../../src/app-version.ts';
 
 const server = await createServer({ configFile: false, logLevel: 'error', server: { host: '127.0.0.1', port: 0, hmr: false } });
@@ -24,8 +24,9 @@ try {
     await test(`${engine.name()}: settings in the app`, async t => {
       const browser = await engine.launch(engine === chromium ? { channel: 'chrome' } : {});
       t.after(() => browser.close());
-      async function open(options: WorkbenchOptions = {}, width = 1220, height = 800) {
+      async function open(options: WorkbenchOptions = {}, width = 1220, height = 800, dom = false) {
         const page = await browser.newPage({ viewport: { width, height } }); t.after(() => page.close());
+        if (dom) await useDomRenderer(page);
         await installWorkbench(page, { open: 2, closed: 1, projects: 2, ...options }); await workbenchReady(page, url);
         return page;
       }
@@ -83,7 +84,7 @@ try {
       });
 
       await t.test('terminal font: one resize per visible terminal, applied to xterm, remembered per profile; 13 px is the default', async () => {
-        const page = await open();
+        const page = await open({}, 1220, 800, true); // reads the style of `.xterm-rows`
         await page.locator('#toggle-split').click(); await page.waitForTimeout(500);
         const resizes = await resizeCount(page);
         const font = () => page.evaluate(() => Array.from(document.querySelectorAll<HTMLElement>('.pane .xterm-rows')).map(n => getComputedStyle(n).fontSize));
