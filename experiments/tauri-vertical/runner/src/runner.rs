@@ -233,6 +233,8 @@ impl CodexJob {
 
 #[path="runner_orchestration.rs"] mod runner_orchestration;
 
+#[path="runner_launch.rs"] pub(crate) mod runner_launch;
+
 pub struct Runner {
     data_dir: PathBuf,
     socket: PathBuf,
@@ -253,6 +255,7 @@ pub struct Runner {
     confirmation: Mutex<()>,
     authority: Mutex<crate::orchestration::Authority>,
     admissions: Mutex<crate::orchestration::Admissions>,
+    #[cfg(test)] pending_launches: Mutex<Vec<runner_launch::Initial>>,
     #[cfg(test)] test_dialog: Mutex<Box<dyn Fn(&str)->Result<(bool,Duration)>+Send>>,
     #[cfg(test)] fixture_claude: bool,
     status_cache: Mutex<Value>,
@@ -359,6 +362,7 @@ impl Runner {
         let retention=Arc::new(crate::auto_purge::Wake::default());
         terminal_streams.set_retention_wake(retention.clone());
         let runner=Self {data_dir, socket, token, generation, terminal_streams, settings, pulso, attention, retention, retention_worker:Mutex::new(None), confirmation:Mutex::new(()),authority:Default::default(),admissions:Default::default(),
+            #[cfg(test)] pending_launches:Default::default(),
             #[cfg(test)] fixture_claude:false,
             #[cfg(test)] test_dialog:Mutex::new(Box::new(|_|bail!("Diálogo no configurado"))),
             status_cache:Mutex::new(Value::Null), _lock:lock, db, owned:Mutex::new(HashMap::new()), mutations:Arc::new(Mutex::new(())), workspace_mutations:Mutex::new(()), quitting:AtomicBool::new(false), quota_cache:Mutex::new(json!({"codex":{"available":false,"error":"Pulsa actualizar para consultar"},"claude":{"available":false,"error":"Sin consultar"}})), quota_refreshing:AtomicBool::new(false), quota_task:Mutex::new(None),codex_jobs:Mutex::new(HashMap::new()), resources:Mutex::new(crate::resources::ResourcesSampler::default()),
@@ -378,7 +382,7 @@ impl Runner {
     fn refresh_status_cache(&self, db: &Store) {
         let value=(|| -> Result<Value> {
             self.admissions.lock().unwrap().observe(&db.0)?;
-            Ok(json!({"pid":std::process::id(),"generation":self.generation,"sessions":db.sessions()?,"lastSeq":db.last_seq()?,"statusVersion":2,"orchestrationVersion":1,"pulsoVersion":1,"pulsoBoardVersion":1,"pulsoAvailable":self.pulso.as_ref().is_some_and(|p|p.available()),"nativeResumeVersion":1,"terminalSessionVersion":1,"normalTerminalVersion":1,"claudeNativeConfigVersion":1,"terminalStreamVersion":1,"nativePermissionsVersion":1,"runnerVersion":env!("CARGO_PKG_VERSION"),"runnerCommit":env!("JAURIA_RUNNER_COMMIT"),"telemetryVersion":1,"codexVersion":1,"retention":db.retention()?}))
+            Ok(json!({"pid":std::process::id(),"generation":self.generation,"sessions":db.sessions()?,"lastSeq":db.last_seq()?,"statusVersion":2,"orchestrationVersion":1,"orchestrationLaunchVersion":1,"pulsoVersion":1,"pulsoBoardVersion":1,"pulsoAvailable":self.pulso.as_ref().is_some_and(|p|p.available()),"nativeResumeVersion":1,"terminalSessionVersion":1,"normalTerminalVersion":1,"claudeNativeConfigVersion":1,"terminalStreamVersion":1,"nativePermissionsVersion":1,"runnerVersion":env!("CARGO_PKG_VERSION"),"runnerCommit":env!("JAURIA_RUNNER_COMMIT"),"telemetryVersion":1,"codexVersion":1,"retention":db.retention()?}))
         })();
         if let Ok(value)=value {
             *self.status_cache.lock().unwrap()=value;
@@ -1207,9 +1211,14 @@ fn workspace_for(cwd: &Path) -> Result<PathBuf> {
 }
 
 fn git_workspace_for(cwd: &Path) -> Result<Option<PathBuf>> {
-    // rev-parse does not execute repository hooks. Remove ambient GIT_DIR etc.
-    let mut child = std::process::Command::new("/usr/bin/git")
-        .args(["-C"]).arg(cwd).args(["rev-parse","--show-toplevel"])
+    inspect_git(cwd,None)
+}
+
+fn inspect_git(cwd:&Path,pinned:Option<&crate::orchestration::Directory>)->Result<Option<PathBuf>>{
+    // rev-parse must see the same directory as the provider.
+    let mut command=std::process::Command::new("/usr/bin/git");
+    if let Some(dir)=pinned {dir.pin(&mut command)?;} else {command.arg("-C").arg(cwd);}
+    let mut child = command.args(["rev-parse","--show-toplevel"])
         .env_clear().env("PATH","/usr/bin:/bin").env("LANG","C")
         .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped()).spawn().context("inspect selected workspace")?;
@@ -1226,6 +1235,8 @@ fn git_workspace_for(cwd: &Path) -> Result<Option<PathBuf>> {
         Ok(Some(fs::canonicalize(path)?))
     } else {
         let diagnostic=String::from_utf8_lossy(&output.stderr);
+        // The macOS Git shim can prepend this exact warning in a sandbox.
+        let diagnostic=diagnostic.strip_prefix("git: warning: confstr() failed with code 5: couldn't get path of DARWIN_USER_TEMP_DIR; using /tmp instead\n").unwrap_or(&diagnostic);
         ensure!(output.status.code()==Some(128) && diagnostic.starts_with("fatal: not a git repository"),
             "cannot determine Git workspace safely; check Git installation, repository ownership and permissions");
         Ok(None)

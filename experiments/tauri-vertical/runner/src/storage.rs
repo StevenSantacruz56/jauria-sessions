@@ -6,7 +6,7 @@ use std::path::Path;
 pub const PAGE_BYTES: usize = 256 * 1024;
 pub const PAGE_ROWS: usize = 256;
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 pub const SESSION_METADATA_BYTES: usize = 2 * 1024 * 1024;
 // Keep a global safety floor, plus transport-specific nonfinal growth reserves.
 // Native terminal detail is clamped to 32 KiB by the runtime; legacy/structured
@@ -241,6 +241,7 @@ fn validate_layout(db: &Connection, version: i64, existing: bool) -> Result<()> 
     }
     if version>=4 {crate::legacy_tasks::validate_verification_schema(db)?;}
     if version>=5 {crate::codex_store::validate_schema(db)?;}
+    if version>=7 {crate::orchestration_store::validate_launches(db)?;}
     if version>=6 {crate::orchestration_store::validate_schema(db)?;}
     Ok(())
 }
@@ -353,7 +354,7 @@ impl Store {
             tx.execute("UPDATE task_artifacts SET payload=json_set(payload,'$.originalKind','legacy_pre_handoff') WHERE kind='purged' AND json_type(payload,'$.originalKind') IS NULL",[])?;
             tx.pragma_update(None,"user_version",5)?;
             tx.commit()?;
-        } else if version>=6 {
+        } else if version>=7 {
             crate::codex_store::init(&db)?;
         }
         if version < 6 {
@@ -361,9 +362,18 @@ impl Store {
             if version==5 {crate::codex_store::init(&tx)?;}
             tx.execute_batch(crate::orchestration_store::SCHEMA)?;
             validate_layout(&tx,6,true)?;
+            tx.pragma_update(None,"user_version",6)?;
+            tx.commit()?;
+        }
+        if version < 7 {
+            let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if version==6 {crate::codex_store::init(&tx)?;}
+            tx.execute_batch(crate::orchestration_store::LAUNCH_SCHEMA)?;
+            validate_layout(&tx,7,true)?;
             tx.pragma_update(None,"user_version",SCHEMA_VERSION)?;
             tx.commit()?;
         }
+        crate::orchestration_store::reconcile(&db,None,true)?;
         let store=Self(db);
         store.retention()?; // Over-quota profiles open: admission is blocked, recovery is not.
         Ok(store)
@@ -785,10 +795,14 @@ impl Store {
     /// Other windows must know the transport before the first provider frame.
     pub fn insert_codex(&mut self,session:&Value)->Result<Value>{self.insert_inner(session,true,false)}
     fn insert_inner(&mut self,session:&Value,structured:bool,native:bool)->Result<Value>{
+        self.insert_reserved(session,structured,native,|_|Ok(()))
+    }
+    pub fn insert_reserved(&mut self,session:&Value,structured:bool,native:bool,reserve:impl FnOnce(&Connection)->Result<()>)->Result<Value>{
         let id=session["id"].as_str().context("Session id required")?;
         if native { self.ensure_native_capacity()?; } else { self.ensure_capacity()?; }
         let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute("INSERT INTO sessions(id,title,kind,status,pid,rows,cols,cwd,workspace,task_id) VALUES(?,?,?,?,?,?,?,?,?,?)",params![id,session["title"].as_str(),session["kind"].as_str(),session["status"].as_str(),session["pid"].as_i64(),session["rows"].as_i64(),session["cols"].as_i64(),session["cwd"].as_str(),session["workspace"].as_str(),session["taskId"].as_str()])?;
+        reserve(&tx)?;
         let mut event=session.clone();
         let attached=if structured {
             let attached=crate::codex_store::attach_session(&tx,&json!({"sessionId":id,"expectedGeneration":0,"nativeThreadId":null}))?;

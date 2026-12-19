@@ -1,4 +1,4 @@
-type Status = { sessions?: Pick<Session, 'id' | 'status' | 'codex'>[]; generation: string; orchestrationVersion?: number; orchestrationRevision?: number };
+type Status = { sessions?: Pick<Session, 'id' | 'status' | 'codex'>[]; generation: string; orchestrationVersion?: number; orchestrationLaunchVersion?: number; orchestrationRevision?: number };
 type Session = { id: string; kind: string; cwd: string | null; status: string; codex?: { generation: number } };
 export type Tree = {
   revision: number;
@@ -53,6 +53,7 @@ export class Orchestration {
       || this.tree.children.some(c => c.id === session.id)) return null;
     const root = this.tree.roots.find(r => r.id === session.id);
     const enabled = !root?.enabled;
+    if (enabled && status.orchestrationLaunchVersion === 1 && (session.kind !== 'codex' || !session.codex)) return null;
     if (enabled && (!quota || !session.cwd || session.status !== 'running' || !['codex', 'claude'].includes(session.kind))) return null;
     const generation = session.codex ? `${status.generation}:${session.codex.generation}` : status.generation;
     return { id: session.id, generation, enabled, maxChildren: enabled ? quota : root!.maxChildren };

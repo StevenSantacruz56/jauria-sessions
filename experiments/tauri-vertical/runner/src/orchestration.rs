@@ -6,8 +6,7 @@ use anyhow::{Context,Result,ensure};
 use rusqlite::Connection;
 use std::{collections::{HashMap,HashSet},ffi::CString,fs::File,os::unix::{ffi::OsStrExt,fs::MetadataExt,io::{AsRawFd,FromRawFd}},path::{Path,Component}};
 
-/// Keep the descriptor alive through admission. A future launcher must use
-/// fchdir on this descriptor in the child, never reopen the displayed path.
+/// Pinned through both Codex spawns and initial turn admission.
 pub struct Directory(File);
 impl Directory {
     pub fn open(root:&Path, requested:&Path)->Result<Self>{
@@ -36,6 +35,16 @@ impl Directory {
             dir=unsafe{File::from_raw_fd(fd)};
         }
         Ok(Self(dir))
+    }
+    pub fn pin(&self,command:&mut std::process::Command)->Result<()>{
+        use std::os::unix::process::CommandExt;
+        let fd=self.0.try_clone()?;
+        // The closure owns the CLOEXEC fd. Only async-signal-safe work after fork.
+        unsafe {command.pre_exec(move||{
+            if libc::fchdir(fd.as_raw_fd())<0 {return Err(std::io::Error::last_os_error())}
+            Ok(())
+        });}
+        Ok(())
     }
     pub fn identity(&self)->Result<(i64,i64)>{
         let m=self.0.metadata()?;
@@ -283,7 +292,6 @@ impl ProcessGrant {
     }
 
     /// Borrow from Authority::current under admission and live custody.
-    #[allow(dead_code)] // No launch channel until v2.
     pub fn directory(&self,db:&Connection,profile:&Path,requested:&Path,limit:usize)->Result<Directory>{
         let d=&self.decision;
         let (current,root)=Decision::prepare(db,profile,&d.id,d.max,limit)?;

@@ -41,7 +41,7 @@ function summary(v: unknown, id: string): Summary {
   return s as Summary;
 }
 export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm: Rpc): {
-  select(session: CodexSession | null, seen?: readonly string[]): void; applyEvent(event: CodexEvent): void; saveDraft(id:string):unknown;restoreDraft(id:string,value:unknown):void; dispose(): void;
+  select(session: CodexSession | null, seen?: readonly string[], role?: 'root' | 'child'): void; applyEvent(event: CodexEvent): void; saveDraft(id:string):unknown;restoreDraft(id:string,value:unknown):void; dispose(): void;
 } {
   const root = el('section', '', 'codex-conversation'); root.setAttribute('aria-label', 'Conversación Codex'); root.hidden = true;
   const header = el('header', '', 'codex-conversation-toolbar');
@@ -71,6 +71,7 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
   const retryButton = button('Consultar el mismo envío', () => { if (current?.pending) void submit(current, current.pending); });
   const sendButton = el('button', 'Enviar', 'primary'); sendButton.type = 'submit';
   header.append(el('h3', 'Codex'), connection, refreshButton, stopButton, resumeButton);
+  const defaultHint = hint.textContent;
   actions.append(sendButton, retryButton); form.append(field, actions, hint);
   root.append(header, feedback, partial, permissions, turns, history, form); host.append(root);
   function state(id: string): State {
@@ -275,8 +276,11 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
   return {
     saveDraft(id){const s=cache.get(id);return s?{draft:s.draft,pending:s.pending?{...s.pending}:null}:null;},
     restoreDraft(id,value){const v=obj(value);const s=state(id);if(typeof v.draft==='string')s.draft=v.draft.slice(0,120000);const p=obj(v.pending);if(p.id===id && ['commandId','turnId','attemptId','prompt'].every(k=>typeof p[k]==='string') && Number.isSafeInteger(p.generation) && Number(p.generation)>0)s.pending=p as unknown as Submission;},
-    select(session, seen = []) {
+    select(session, seen = [], role) {
       if (disposed) return;
+      const help = role === 'child' ? 'Sesión hija. El historial omite la instrucción inicial. Si la entrega es incierta, consulta el recibo antes de continuar.'
+        : role === 'root' ? 'Puedes pedir a Codex que lance sesiones hijas. Los permisos se revisan en cada sesión.' : defaultHint;
+      if (hint.textContent !== help) hint.textContent = help;
       const changed = seen.length !== seenRequests.length || seen.some((key, i) => key !== seenRequests[i]);
       seenRequests = seen;
       if (session?.id === current?.id) { if (current && changed) updateSeenLabels(); return; }

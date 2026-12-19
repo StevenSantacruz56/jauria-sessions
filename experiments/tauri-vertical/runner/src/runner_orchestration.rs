@@ -8,7 +8,7 @@ impl Runner {
         }
     }
 
-    fn process_generation(&self,session:&Value)->String {
+    pub(super) fn process_generation(&self,session:&Value)->String {
         match session["codex"]["generation"].as_i64() {
             Some(n)=>format!("{}:{n}",self.generation),
             None=>self.generation.clone(),
@@ -17,7 +17,7 @@ impl Runner {
 
     // Caller holds admission. Keep lifecycle pinned through publication. Match
     // telemetry's lifecycle -> jobs order, and Codex's jobs -> DB order.
-    fn with_custody<T>(&self,session:&Value,action:impl FnOnce(&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
+    pub(super) fn with_custody<T>(&self,session:&Value,action:impl FnOnce(&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
         let id=session["id"].as_str().context("Sesión desconocida")?;
         ensure!(session["status"]=="running","Se necesita una sesión activa");
         if let Some(n)=session["codex"]["generation"].as_i64(){
@@ -116,6 +116,7 @@ impl Runner {
             let mut db=self.db.lock().unwrap();
             let tx=db.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             store::revoke(&tx,id)?;
+            tx.execute("UPDATE orchestration_launches SET state='failed',updated_at=unixepoch() WHERE parent_id=? AND state IN ('reserved','starting')",[id])?;
             let stored=tx.query_row("SELECT coalesce((SELECT max_children FROM orchestration_grants WHERE session_id=?1),?2)",
                 rusqlite::params![id,max as i64],|r|r.get::<_,i64>(0))?;
             let max=quota.map(|n|n as i64).unwrap_or(stored);
@@ -132,6 +133,9 @@ impl Runner {
             self.admissions.lock().unwrap().verify(&self.data_dir,id,s["kind"]=="claude")?;
             self.with_custody(&s,|_|Ok(()))?;
             let epoch=self.authority.lock().unwrap().epoch(id);
+            if let Some(channel_epoch)=self.codex_jobs.lock().unwrap().get(id).and_then(|j|j.control.channel_epoch) {
+                ensure!(channel_epoch==epoch+1,"Reconecta Codex o abre otra sesión estructurada para renovar el canal MCP");
+            }
             (decision,dir,epoch,s)
         };
         // No admission, storage or authority lock across a human decision.
@@ -532,6 +536,67 @@ mod tests {
         r.db.lock().unwrap().insert(&json!({"id":"alias","title":"alias","kind":"claude","cwd":cwd,"status":"running","rows":24,"cols":80}))?;
         assert!(enable(&r,"alias").unwrap_err().to_string().contains("hija"));
         r.cleanup_owned();
+        Ok(())
+    }
+
+    #[test]
+    fn launch_concurrent_replay_and_revoke_before_send()->Result<()> {
+        for revoke in [false,true] {
+            let (_tmp,r)=fixture()?;
+            let _worker=codex(&r,"a")?;
+            let scope=runner_launch::Scope{parent:"a".into(),generation:format!("{}:1",r.generation),epoch:1};
+            let request=json!({"provider":"codex","cwd":".","title":"Tarea","prompt":"fixture","idempotencyKey":"one"});
+            let op="orchestration_launch";
+            assert!(r.restricted(&scope,op,&request).is_err());
+            *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+            rpc(&r,"orchestration_set",args(&r,"a",true))?;
+            let mut tasks=vec![];
+            for _ in 0..6 {
+                let (owner,scope,request)=(r.clone(),scope.clone(),request.clone());
+                tasks.push(thread::spawn(move||owner.restricted(&scope,op,&request)));
+            }
+            let first=tasks.pop().unwrap().join().unwrap()?;
+            for task in tasks {assert_eq!(first,task.join().unwrap()?);}
+            assert_eq!(first["state"],"starting");
+            let id=first["sessionId"].as_str().unwrap();
+            let mut conflict=request.clone();
+            conflict["prompt"]=json!("otro");
+            assert!(r.restricted(&scope,op,&conflict).is_err());
+            conflict["idempotencyKey"]=json!("two");
+            assert!(r.restricted(&scope,op,&conflict).is_err());
+            assert_eq!(r.restricted(&scope,"orchestration_children",&json!({}))?["children"].as_array().unwrap().len(),1);
+            let initial=r.pending_launches.lock().unwrap().pop().unwrap();
+            assert!(r.pending_launches.lock().unwrap().is_empty());
+            let (control,_)=crate::codex_runtime::channel(1);
+            control.thread.set("thread".into()).unwrap();
+            {
+                let mut db=r.db.lock().unwrap();
+                crate::codex_store::bind_thread(&db.0,id,1,"thread")?;
+                db.activate(id,77)?;
+            }
+            assert!(rpc(&r,"orchestration_set",args(&r,id,true)).unwrap_err().to_string().contains("hija"));
+            if revoke {rpc(&r,"orchestration_set",args(&r,"a",false))?;}
+            let mut calls=0;
+            let result=initial.submit(&control,|intent|{
+                assert!(matches!(intent,crate::codex_runtime::Intent::Start{..}));
+                calls+=1;
+                Ok(())
+            });
+            if revoke {
+                assert!(result.is_err());
+                assert_eq!(calls,0);
+                assert_eq!(store::receipt(&r.db.lock().unwrap().0,"a","one",None)?.unwrap()["state"],"failed");
+                rpc(&r,"orchestration_set",args(&r,"a",true))?;
+                assert!(r.restricted(&scope,op,&request).is_err());
+            } else {
+                result?;
+                assert_eq!(calls,1);
+                let lost=r.restricted(&scope,"orchestration_receipt",&json!({"idempotencyKey":"one"}))?;
+                assert_eq!(lost["state"],"unknown");
+                assert_eq!(lost,r.restricted(&scope,op,&request)?);
+                assert!(r.pending_launches.lock().unwrap().is_empty());
+            }
+        }
         Ok(())
     }
 }

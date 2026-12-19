@@ -87,3 +87,8 @@ export function folderLabel(folder: string, home: string | null): string {
 export function defaultChildQuota(limit: number) {
   return Number.isInteger(limit) && limit >= 2 && limit <= 8 ? Math.min(2, limit - 1) : 0;
 }
+
+export function canLaunchChildren(status: { orchestrationLaunchVersion?: number; orchestrationVersion?: number; orchestrationRevision?: number; codexVersion?: number; generation: string } | null) {
+  return status?.orchestrationLaunchVersion === 1 && status.codexVersion === 1 && status.orchestrationVersion === 1
+    && Number.isSafeInteger(status.orchestrationRevision) && status.orchestrationRevision! >= 0 && !!status.generation;
+}

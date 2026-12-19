@@ -49,10 +49,10 @@ impl Runner {
                 ensure!(matches!(session["status"].as_str(),Some("exited"|"stopped"|"failed"|"interrupted"|"released")),"Inspecciona y libera la sesión incierta antes de reanudar");
                 #[cfg(test)]
                 if let Some(hook)=&*self.test_hooks.resume_validated.lock().unwrap() { hook()?; }
-                return self.launch_codex(id,&session,Some(current["generation"].as_i64().context("Generación inválida")?));
+                return self.launch_codex(id,&session,Some(current["generation"].as_i64().context("Generación inválida")?),None);
             }
             let _guard=self.mutations.lock().unwrap();
-            return self.launch_codex(id,args,None);
+            return self.launch_codex(id,args,None,None);
         }
         let _guard=self.mutations.lock().unwrap();
         ensure!(!self.quitting.load(Ordering::Acquire),"runner is shutting down");
@@ -135,21 +135,37 @@ impl Runner {
         }
     }
     /// Caller owns workspace -> mutations through registration, never execution.
-    pub(super) fn launch_codex(self:&Arc<Self>,id:&str,args:&Value,resume:Option<i64>)->Result<Value>{
+    pub(super) fn launch_codex(self:&Arc<Self>,id:&str,args:&Value,resume:Option<i64>,initial:Option<runner_launch::Initial>)->Result<Value>{
         ensure!(!self.quitting.load(Ordering::Acquire),"runner is shutting down");
         if resume.is_none(){if let Some(old)=self.db.lock().unwrap().session(id)?{ensure!(old["kind"]=="codex" && old["transport"]=="app-server" && old["title"]==args["title"] && old["cwd"]==args["cwd"],"El ID tiene otro contenido");return Ok(old);}}
         let cwd=fs::canonicalize(args["cwd"].as_str().context("Selecciona una carpeta")?)?;
         ensure!(cwd.is_dir() && cwd.to_str()==args["cwd"].as_str(),"Selecciona una carpeta canónica existente");
-        let workspace=workspace_for(&cwd)?;
+        let workspace=if let Some(i)=&initial {
+            inspect_git(&cwd,Some(&i.directory))?.unwrap_or_else(||cwd.clone())
+        }else{workspace_for(&cwd)?};
         let db=self.db.lock().unwrap();let others=db.sessions_with_live(&self.terminal_streams.sessions())?.into_iter().filter(|s|s["id"]!=id).collect::<Vec<_>>();
-        ensure_workspace_available(&workspace,&others)?;crate::legacy_tasks::ensure_no_live_verification(&db.0,&workspace)?;db.ensure_capacity()?;
+        let links=crate::orchestration_store::links(&db.0)?;
+        let parent=initial.as_ref().map(|i|i.parent()).or_else(||links.iter().find(|l|l["id"]==id).and_then(|l|l["parentId"].as_str()));
+        let child=parent.is_some();
+        if !child {self.admissions.lock().unwrap().verify(&self.data_dir,id,false)?;}
+        // A confirmed family may share its worktree. All unrelated writers
+        // and verification jobs retain their original exclusion.
+        let unrelated=others.iter().filter(|s|{
+            let Some(sid)=s["id"].as_str() else{return true};
+            let root=links.iter().find(|l|l["id"]==sid).and_then(|l|l["parentId"].as_str()).unwrap_or(sid);
+            s["status"]=="needs_attention" || root!=parent.unwrap_or(id)
+        }).cloned().collect::<Vec<_>>();
+        ensure_workspace_available(&workspace,&unrelated)?;crate::legacy_tasks::ensure_no_live_verification(&db.0,&workspace)?;db.ensure_capacity()?;
         ensure!(occupied_slots(&others)<self.settings.limit(),"concurrency limit is {}",self.settings.limit());drop(db);
         let size=dimensions(args)?;let title=args["title"].as_str().context("Falta título")?;ensure!(title.len()<=512,"Título demasiado largo");
-        let mut db=self.db.lock().unwrap();
-        self.admissions.lock().unwrap().admit(&db.0,&self.data_dir,id,None)?;
         let attached=if resume.is_none(){
-            db.insert_codex(&json!({"id":id,"kind":"codex","title":title,"status":"starting","pid":null,"rows":size.rows,"cols":size.cols,"cwd":cwd,"workspace":workspace}))?
+            let session=json!({"id":id,"kind":"codex","title":title,"status":"starting","pid":null,"rows":size.rows,"cols":size.cols,"cwd":cwd,"workspace":workspace});
+            match &initial {
+                Some(i)=>i.insert(&session)?,
+                None=>self.db.lock().unwrap().insert_codex(&session)?,
+            }
         }else{
+            let mut db=self.db.lock().unwrap();
             db.restarting(id)?;
             match ledger::attach_session(&db.0,&json!({"sessionId":id,"expectedGeneration":resume.unwrap(),"nativeThreadId":null})){
                 Ok(v) if v["nativeThreadId"]==args["codex"]["nativeThreadId"]=>v,
@@ -160,8 +176,11 @@ impl Runner {
                 Err(e)=>{db.state(id,"failed",json!({"reason":"Structured connection admission failed before spawn"}))?;return Err(e);}
             }
         };
+        let db=self.db.lock().unwrap();
+        self.admissions.lock().unwrap().admit(&db.0,&self.data_dir,id,None)?;
+        if initial.is_some(){db.0.execute("UPDATE orchestration_launches SET state='starting',updated_at=unixepoch() WHERE child_id=? AND state='reserved'",[id])?;}
         let generation=attached["generation"].as_i64().context("Generación inválida")?;drop(db);
-        let pulso_mcp=if self.settings.pulso_auto_access() {
+        let pulso_mcp=if !child && self.settings.pulso_auto_access() {
             if let Some(service)=self.pulso.as_ref().filter(|service|service.available()) {
                 let session=self.db.lock().unwrap().session(id)?.context("Sesión desconocida")?;
                 let grant_result=if resume.is_some() {service.auto_grant_resume(&session)} else {service.auto_grant(&session)};
@@ -172,16 +191,32 @@ impl Runner {
                 Some(crate::pulso_mcp_config::PulsoMcp::new(std::env::current_exe()?,self.data_dir.join("pulso-grants").join(format!("{id}.json")))?)
             }else{None}
         }else{None};
-        let (control,rx)=codex_runtime::channel(generation);
+        self.expire_orchestration(id);
+        let done=Arc::new(AtomicBool::new(false));
+        let (mut control,rx)=codex_runtime::channel(generation);
+        control.orchestrated_child=child;
+        let channel=if child{None}else{
+            let c=match self.channel(id,generation,done.clone()){
+                Ok(c)=>c,Err(e)=>{self.db.lock().unwrap().state(id,"failed",json!({"reason":"Canal MCP no disponible"}))?;return Err(e)}
+            };
+            control.channel_epoch=Some(self.authority.lock().unwrap().epoch(id)+1);
+            Some(c)
+        };
+        #[cfg(test)]
+        if let Some(i)=initial {
+            ensure!(channel.is_none() && pulso_mcp.is_none(),"La hija heredó un canal");
+            self.pending_launches.lock().unwrap().push(i);
+            return self.db.lock().unwrap().session(id)?.context("Hija ausente")
+        }
         if let Some(thread)=attached["nativeThreadId"].as_str().filter(|s|!s.is_empty()){
             control.thread.get_or_init(||thread.to_owned());
         }
         let worker_control=Control{attention:Some(self.attention.clone()),retention:Some(self.retention.clone()),..control.clone()};
         let owner=self.clone();let sid=id.to_owned();
         let root=cwd.clone();
-        let done=Arc::new(AtomicBool::new(false));let worker_done=done.clone();
+        let worker_done=done.clone();
         let worker=thread::Builder::new().name("jauria-codex".into()).spawn(move||{
-            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||codex_runtime::run(owner.db.clone(),owner.mutations.clone(),worker_control,rx,sid.clone(),cwd,pulso_mcp)));
+            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||codex_runtime::run(owner.db.clone(),owner.mutations.clone(),worker_control,rx,sid.clone(),cwd,pulso_mcp,channel,initial)));
             if let Some(pulso)=&owner.pulso {let _=pulso.revoke_session(&sid);}
             if !matches!(result,Ok(Ok(()))){
                 let mut db=owner.db.lock().unwrap();
@@ -191,13 +226,12 @@ impl Runner {
             }
             // Its persisted end (final or not) may make room for automatic retention.
             // Done first: the pass this wakes must not count this worker as live.
+            if child {let _=crate::orchestration_store::reconcile(&owner.db.lock().unwrap().0,Some(&sid),true);}
             worker_done.store(true,Ordering::Release);
             owner.expire_orchestration(&sid);
             owner.retention.finished();
         });
-        let worker=match worker{Ok(worker)=>worker,Err(e)=>{self.db.lock().unwrap().state(id,"failed",json!({"reason":"Connection worker not started"}))?;return Err(e.into());}};
-        // Even a replayed ledger generation cannot carry a grant to a new worker.
-        self.expire_orchestration(id);
+        let worker=match worker{Ok(worker)=>worker,Err(e)=>{done.store(true,Ordering::Release);self.db.lock().unwrap().state(id,"failed",json!({"reason":"Connection worker not started"}))?;return Err(e.into());}};
         self.codex_jobs.lock().unwrap().insert(id.to_owned(),CodexJob{root,control,worker,done});
         self.db.lock().unwrap().session(id)?.context("Sesión desconocida")
     }

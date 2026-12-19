@@ -202,6 +202,12 @@ fn encode(v: Value) -> Result<Vec<u8>> {
     b.push(b'\n'); Ok(b)
 }
 
+/// No additional writable roots, including the provider's default temp areas.
+pub fn child_policy()->Value {
+    json!({"type":"workspaceWrite","networkAccess":false,"writableRoots":[],
+        "excludeTmpdirEnvVar":true,"excludeSlashTmp":true})
+}
+
 /// Deliberately restricted, observed text-only request subset. Unknown options,
 /// experimental capabilities, auth/model/provider/config overrides and broader
 /// sandbox policies are unsupported. account/read, config/read and account/rateLimits/read
@@ -231,7 +237,7 @@ pub fn request(id: u64, method: &str, params: Value) -> Result<Vec<u8>> {
         "turn/start" => {
             keys(p, &["threadId", "input", "approvalPolicy", "approvalsReviewer", "sandboxPolicy"])?;
             native_id(p, "threadId")?; policy(p)?;
-            if p.get("sandboxPolicy").is_some_and(|v| v != &json!({"type":"readOnly","networkAccess":false}) && v != &json!({"type":"workspaceWrite","networkAccess":false})) {
+            if p.get("sandboxPolicy").is_some_and(|v| v != &json!({"type":"readOnly","networkAccess":false}) && v != &json!({"type":"workspaceWrite","networkAccess":false}) && v != &child_policy()) {
                 return Err(ProtocolError::Unsupported);
             }
             let input = p.get("input").and_then(Value::as_array).ok_or(ProtocolError::Params)?;
@@ -529,6 +535,17 @@ mod tests {
         let mut deep = Value::Null; for _ in 0..50 { deep=json!([deep]); }
         assert!(parse(json!({"id":1,"result":deep})).is_err());
         let err = parse_line(b"SECRET not json").unwrap_err().to_string(); assert!(!err.contains("SECRET"));
+    }
+    #[test]
+    fn child_turn_never_adds_roots_or_approves_permissions(){
+        let mut args=json!({"threadId":"t","input":[{"type":"text","text":"fixture"}],
+            "approvalPolicy":"on-request","approvalsReviewer":"user","sandboxPolicy":child_policy()});
+        assert!(request(1,"turn/start",args.clone()).is_ok());
+        args["sandboxPolicy"]["writableRoots"]=json!(["/"]);
+        assert!(request(1,"turn/start",args.clone()).is_err());
+        args["sandboxPolicy"]=child_policy();
+        args["approvalPolicy"]=json!("never");
+        assert!(request(1,"turn/start",args).is_err());
     }
     #[test]
     fn outgoing_allowlist_and_restricted_parameters() {

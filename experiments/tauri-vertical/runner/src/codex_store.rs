@@ -323,6 +323,13 @@ pub fn get_command(db: &Connection, cid: &str) -> Result<Value> {
 /// Atomically insert a durable command and claim one turn/attempt. Never replay
 /// shouldSend on duplicate, even if the first caller crashed before sending.
 pub fn start_turn(db: &Connection, v: &Value) -> Result<Value> {
+    claim_turn(db,v,false)
+}
+pub fn start_initial(db:&Connection,v:&Value)->Result<Value>{
+    claim_turn(db,v,true)
+}
+pub fn prompt_digest(prompt:&str)->String{format!("sha256:{:x}",Sha256::digest(prompt.as_bytes()))}
+fn claim_turn(db:&Connection,v:&Value,initial:bool)->Result<Value>{
     ensure!(db.is_autocommit(),"start_turn requires autocommit for durable shouldSend");
     keys(v,&["commandId","sessionId","turnId","attemptId","generation","prompt"])?;
     let cid=id(v,"commandId")?; let sid=id(v,"sessionId")?;
@@ -349,7 +356,7 @@ pub fn start_turn(db: &Connection, v: &Value) -> Result<Value> {
         let result=json!({"sessionId":sid,"turnId":tid,"attemptId":aid,"generation":gen_});
         ensure!(canonical(&result)?.len()<=1024,"Encoded command identity exceeds 1 KiB");
         db.execute("INSERT INTO provider_commands VALUES(?,?,'start_turn','claimed',?)",params![cid,digest,canonical(&result)?])?;
-        db.execute("INSERT INTO model_turns VALUES(?,?,?,NULL,'running')",params![tid,sid,prompt])?;
+        db.execute("INSERT INTO model_turns VALUES(?,?,?,NULL,'running')",params![tid,sid,if initial {prompt_digest(prompt)} else {prompt.to_owned()}])?;
         db.execute("INSERT INTO model_attempts VALUES(?,?,?,'running',NULL)",params![aid,tid,gen_])?;
         ensure!(db.execute("UPDATE codex_sessions SET status='running' WHERE session_id=? AND generation=? AND status='idle'",params![sid,gen_])?==1,"Start CAS failed");
         Ok(response(get_command(db,cid)?,true))

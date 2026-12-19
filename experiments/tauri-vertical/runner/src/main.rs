@@ -11,6 +11,9 @@ mod app_settings;
 mod auto_purge;
 mod rpc_contract;
 mod orchestration;
+mod orchestration_client;
+mod orchestration_mcp;
+mod orchestration_mcp_config;
 mod orchestration_store;
 mod legacy_tasks;
 mod pulso;
@@ -29,6 +32,10 @@ fn main() {
 
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--orchestration-mcp") {
+        anyhow::ensure!(args.len()==1,"Argumentos MCP inválidos");
+        return orchestration_mcp::run();
+    }
     if args.first().is_some_and(|a| a == "--pulso-client") {
         return pulso_client::run(&args[1..]);
     }

@@ -125,11 +125,33 @@ mod tests {
     }
 }
 
-// No MCP operations in v1. Restricted operations never enter allowed_args.
+// Restricted operations never enter allowed_args.
 pub fn orchestration_args(args:&Value)->Result<(&str,&str,bool,usize), &'static str>{
     let id=args["id"].as_str().filter(|id|!id.is_empty() && id.len()<=64 && id.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-')).ok_or("ID inválido")?;
     let generation=args["generation"].as_str().filter(|g|!g.is_empty() && g.len()<=128).ok_or("Generación inválida")?;
     let enabled=args["enabled"].as_bool().ok_or("enabled inválido")?;
     let max=args["maxChildren"].as_u64().filter(|n|(1..=7).contains(n)).ok_or("Cuota inválida")?;
     Ok((id,generation,enabled,max as usize))
+}
+
+/// Never merge this allowlist into allowed_args or bridge_fields.
+pub fn restricted_args(op:&str,args:&Value)->Result<(), &'static str>{
+    let keys:&[&str]=match op{
+        "orchestration_launch"=>&["provider","cwd","title","prompt","idempotencyKey"],
+        "orchestration_receipt"=>&["idempotencyKey"],
+        "orchestration_children"=>&[],
+        _=>return Err("Operación restringida desconocida"),
+    };
+    if args.as_object().map(|a|a.len())!=Some(keys.len()){return Err("Argumentos inválidos")}
+    for &k in keys {
+        let s=args[k].as_str().ok_or("Se requiere texto")?;
+        if s.trim().is_empty() || s.contains('\0') || !match k {
+            "provider"=>s=="codex",
+            "prompt"=>s.len()<=16384,
+            "title"=>s.chars().count()<=120 && !s.chars().any(char::is_control),
+            "cwd"=>s.len()<=4096 && !s.chars().any(char::is_control),
+            _=>s.len()<=128,
+        } {return Err("Argumento fuera de límites")}
+    }
+    Ok(())
 }
