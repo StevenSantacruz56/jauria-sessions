@@ -1,6 +1,7 @@
 //! Real authenticated socket, disposable HOME. No provider, GUI or real profile.
 #![allow(dead_code)]
 #[path="../src/orchestration_store.rs"] mod orchestration_store;
+#[path="../src/native_sessions.rs"] mod native_sessions;
 #[path="../src/orchestration.rs"] mod orchestration;
 use anyhow::Result;
 use rusqlite::Connection;
@@ -121,12 +122,13 @@ fn child_never_becomes_a_parent_even_after_purge_revocation_and_restart()->Resul
     let db=seed(&app)?;
     let root=app.path("home").canonicalize()?;
     db.execute("UPDATE sessions SET status='running' WHERE id='parent'",[])?;
-    assert!(orchestration::Decision::prepare(&db,"parent",2,2).is_err());
-    let (decision,_fd)=orchestration::Decision::prepare(&db,"parent",1,2)?;
-    decision.confirmed_for_test().commit(&db,2)?;
+    assert!(orchestration::Decision::prepare(&db,&root,"parent",2,2).is_err());
+    let (decision,_fd)=orchestration::Decision::prepare(&db,&root,"parent",1,2)?;
+    decision.confirm(&|_|Ok((true,Duration::ZERO)))?.record(&db,&root,2)?;
     db.execute("INSERT INTO orchestration_links VALUES('child','parent','parent','codex',?,1)",[root.to_str()])?;
     db.execute_batch("UPDATE sessions SET status='running' WHERE id='child'")?;
-    assert!(orchestration::Decision::prepare(&db,"child",1,2).is_err());
+    let error=orchestration::Decision::prepare(&db,&app.path("data"),"child",1,2).err().unwrap();
+    assert_eq!(error.to_string(),"Una hija no puede orquestar");
     for parent in ["child","fake","parent"] { // granddaughter, invented parent, quota full
         assert!(db.execute("INSERT INTO orchestration_links VALUES('other',?1,?1,'codex',?2,2)",[Some(parent),root.to_str()]).is_err());
     }
@@ -135,7 +137,8 @@ fn child_never_becomes_a_parent_even_after_purge_revocation_and_restart()->Resul
     app.launch();
     let status=app.rpc("status",json!({}));
     let tree=app.rpc("orchestration_tree",json!({}));
-    assert_eq!(tree["roots"][0]["enabled"],true);
+    assert_eq!(tree["roots"][0]["enabled"],false);
+    assert_eq!(tree["roots"][0]["requiresConfirmation"],true);
     assert_eq!(tree["children"][0]["parentId"],"parent");
     rejected(&app,set("child",&status,true,1));
     let purged=app.rpc("purge_history",json!({"id":"child","confirmed":true}));
@@ -173,10 +176,10 @@ fn component_boundaries_symlinks_and_replacement_during_confirmation()->Result<(
     symlink(&sibling,&sub)?;
     assert!(Directory::open(&root,&sub).is_err());
     assert_eq!(held.identity()?,original);
-    let (pending,_held)=Decision::prepare(&db,"parent",1,2)?;
+    let (pending,_held)=Decision::prepare(&db,&root,"parent",1,2)?;
     fs::rename(&root,root.with_file_name("old"))?;
     fs::create_dir(&root)?;
-    assert!(pending.confirmed_for_test().commit(&db,2).is_err());
+    assert!(pending.confirm(&|_|Ok((true,Duration::ZERO)))?.record(&db,&root,2).is_err());
     assert_eq!(orchestration_store::revision(&db)?,0);
     Ok(())
 }
@@ -194,35 +197,37 @@ fn fixture(root:&Path)->Result<Connection> {
 
 #[test]
 fn authority_is_scoped_to_the_real_parent_process_epoch_and_quota()->Result<()> {
-    use orchestration::{Decision,ProcessGrant};
+    use orchestration::{Authority,Decision};
     let tmp=tempfile::tempdir()?;
     let root=tmp.path().canonicalize()?;
+    fs::set_permissions(&root,fs::Permissions::from_mode(0o700))?;
     let db=fixture(&root)?;
     let here=Path::new(".");
-    assert!(ProcessGrant::current(&db,"r","parent").is_err());
-    db.execute_batch("INSERT INTO codex_sessions VALUES('parent',1)")?;
-    Decision::prepare(&db,"parent",1,4)?.0.confirmed_for_test().commit(&db,4)?;
-    let grant=ProcessGrant::current(&db,"r","parent")?;
-    assert!(ProcessGrant::current(&db,"r","other").is_err());
-    assert!(grant.directory(&db,"r",here,3).is_err());
-    grant.directory(&db,"r",here,4)?;
-    assert!(grant.directory(&db,"restart",here,4).is_err());
-    db.execute_batch("UPDATE codex_sessions SET generation=2")?;
-    assert!(grant.directory(&db,"r",here,4).is_err());
-    let current=ProcessGrant::current(&db,"r","parent")?;
-    current.directory(&db,"r",here,4)?;
+    let mut authority=Authority::default();
+    let confirmed=Decision::prepare(&db,&root,"parent",1,4)?.0.confirm(&|_|Ok((true,Duration::ZERO)))?;
+    confirmed.record(&db,&root,4)?;
+    assert!(authority.current("parent","r:1").is_err());
+    authority.publish(confirmed,"r:1");
+    assert!(authority.current("other","r:1").is_err());
+    assert!(authority.current("parent","restart:1").is_err());
+    assert!(authority.current("parent","r:2").is_err());
+    let grant=authority.current("parent","r:1")?;
+    assert!(grant.directory(&db,&root,here,3).is_err());
+    grant.directory(&db,&root,here,4)?;
     db.execute("INSERT INTO orchestration_links VALUES('child','parent','parent','codex',?,1)",[root.to_str()])?;
-    assert!(current.directory(&db,"r",here,8).is_err());
-    assert!(Decision::prepare(&db,"child",1,4).is_err());
+    db.execute_batch("UPDATE orchestration_grants SET max_children=7")?;
+    assert!(grant.directory(&db,&root,here,8).is_err());
+    // A direct link is conclusive even when native profile lookup would fail.
+    let alias=root.join("profile-link");
+    symlink(&root,&alias)?;
+    for (path,max) in [(&root,1),(&alias,1),(&root,4)] {
+        let error=Decision::prepare(&db,path,"child",max,4).err().unwrap();
+        assert_eq!(error.to_string(),"Una hija no puede orquestar","{path:?}, max={max}");
+    }
     assert!(db.execute("INSERT INTO orchestration_links VALUES('other','child','child','codex',?,1)",[root.to_str()]).is_err());
     db.execute_batch("UPDATE sessions SET status='exited' WHERE id='child'")?;
-    current.directory(&db,"r",here,4)?;
-    let pending=Decision::prepare(&db,"parent",2,4)?.0;
-    orchestration_store::revoke(&db,"parent")?;
-    assert!(pending.confirmed_for_test().commit(&db,4).is_err());
-    assert!(current.directory(&db,"r",here,4).is_err());
-    Decision::prepare(&db,"parent",1,4)?.0.confirmed_for_test().commit(&db,4)?;
-    assert!(current.directory(&db,"r",here,4).is_err());
-    assert_eq!(orchestration_store::tree(&db)?["children"][0]["id"],"child");
+    grant.directory(&db,&root,here,4)?;
+    authority.revoke("parent");
+    assert!(authority.current("parent","r:1").is_err());
     Ok(())
 }

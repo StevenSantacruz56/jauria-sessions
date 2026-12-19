@@ -123,6 +123,7 @@ export function projectProgressLabel(project: Pick<SidebarProject, 'done' | 'tot
 export function orchestrationLabel(tree: import('./orchestration').Tree | null, id: string): string {
   const child = tree?.children.find(c => c.id === id);
   if (child) return `Hija de ${child.parentId}`;
-  const root = tree?.roots.find(r => r.id === id && r.enabled);
-  return root ? `Orquestadora · hasta ${root.maxChildren} ${root.maxChildren === 1 ? 'hija' : 'hijas'}` : '';
+  const root = tree?.roots.find(r => r.id === id);
+  if (!root?.enabled) return root?.requiresConfirmation ? 'Orquestación pendiente de reconfirmación' : '';
+  return `Orquestadora · hasta ${root.maxChildren} ${root.maxChildren === 1 ? 'hija' : 'hijas'}`;
 }

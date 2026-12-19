@@ -1,8 +1,8 @@
-type Status = { generation: string; orchestrationVersion?: number; orchestrationRevision?: number };
+type Status = { sessions?: Pick<Session, 'id' | 'status' | 'codex'>[]; generation: string; orchestrationVersion?: number; orchestrationRevision?: number };
 type Session = { id: string; kind: string; cwd: string | null; status: string; codex?: { generation: number } };
 export type Tree = {
   revision: number;
-  roots: { id: string; enabled: boolean; maxChildren: number; rootCwd: string }[];
+  roots: { id: string; enabled: boolean; requiresConfirmation?: boolean; maxChildren: number; rootCwd: string }[];
   children: { id: string; parentId: string; rootId: string; provider: string; canonicalCwd: string }[];
 };
 type Request = <T>(op: string, args: object) => Promise<T>;
@@ -12,9 +12,10 @@ export function supported(status: Status | null): status is Status & { orchestra
     && status.orchestrationRevision! >= 0 && !!status.generation;
 }
 
-/** One read per revision. Ignore late replies from another profile or generation. */
+/** One read per revision and process snapshot. Ignore late replies from another profile or generation. */
 export class Orchestration {
   tree: Tree | null = null;
+  private processes = '';
   private pending = '';
   private serial = 0;
   private generation = '';
@@ -28,8 +29,10 @@ export class Orchestration {
   async load(status: Status, request: Request) {
     if (!supported(status)) { this.reset(); return false; }
     if (status.generation !== this.generation) { this.reset(); this.generation = status.generation; }
-    const key = String(status.orchestrationRevision);
-    if (this.pending === key || (this.tree && this.tree.revision >= status.orchestrationRevision)) return false;
+    // Resumes and exits change effective authority or ancestry without a history write.
+    const processes = JSON.stringify(status.sessions?.map(s => [s.id, s.status, s.codex?.generation]) ?? []);
+    const key = String(status.orchestrationRevision) + processes;
+    if (this.pending === key || (this.tree && this.processes === processes && this.tree.revision >= status.orchestrationRevision)) return false;
     const serial = ++this.serial;
     this.pending = key;
     this.tree = null;
@@ -37,6 +40,7 @@ export class Orchestration {
       const tree = await request<Tree>('orchestration_tree', {});
       if (serial !== this.serial || !Number.isSafeInteger(tree.revision) || tree.revision < status.orchestrationRevision
         || !Array.isArray(tree.roots) || !Array.isArray(tree.children)) return false;
+      this.processes = processes;
       this.tree = tree;
       return true;
     } finally {

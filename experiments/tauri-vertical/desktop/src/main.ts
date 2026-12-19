@@ -1115,7 +1115,9 @@ function refresh() {
         const change = view && orchestration.change(runner, view.session, defaultChildQuota(sessionLimit()));
         button.hidden = !change;
         button.disabled = !change || !connected || connecting || busyAction || replaying;
-        const label = change?.enabled ? 'Marcar como orquestadora…' : 'Revocar autorización de orquestadora';
+        const reconfirm = change && orchestration.tree?.roots.some(r => r.id === change.id && r.requiresConfirmation);
+        const label = !change?.enabled ? 'Revocar autorización de orquestadora'
+          : reconfirm ? 'Reconfirmar como orquestadora…' : 'Marcar como orquestadora…';
         if (button.textContent !== label) button.textContent = label;
         return;
       }

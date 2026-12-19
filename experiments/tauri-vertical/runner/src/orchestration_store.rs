@@ -1,4 +1,4 @@
-//! Persistent human decisions and immutable depth-one ancestry. No event bodies.
+//! Untrusted confirmation history and immutable depth-one ancestry. No event bodies.
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, params};
 use serde_json::{Value,json};
@@ -47,20 +47,15 @@ pub fn validate_schema(db:&Connection)->Result<()> {
 pub fn revision(db:&Connection)->Result<i64>{
     Ok(db.query_row("SELECT coalesce(sum(epoch),0)+(SELECT count(*) FROM orchestration_links) FROM orchestration_grants",[],|r|r.get(0))?)
 }
-pub fn tree(db:&Connection)->Result<Value>{
+pub fn history(db:&Connection)->Result<Vec<Value>>{
     let roots=db.prepare("SELECT session_id,enabled,root_cwd,max_children FROM orchestration_grants ORDER BY session_id")?
-        .query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"enabled":r.get::<_,bool>(1)?,"rootCwd":r.get::<_,String>(2)?,"maxChildren":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        .query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"enabled":false,"requiresConfirmation":r.get::<_,bool>(1)?,"rootCwd":r.get::<_,String>(2)?,"maxChildren":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(roots)
+}
+pub fn links(db:&Connection)->Result<Vec<Value>>{
     let children=db.prepare("SELECT child_id,parent_id,root_id,provider,canonical_cwd FROM orchestration_links ORDER BY parent_id,child_id")?
         .query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"parentId":r.get::<_,String>(1)?,"rootId":r.get::<_,String>(2)?,"provider":r.get::<_,String>(3)?,"canonicalCwd":r.get::<_,String>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(json!({"revision":revision(db)?,"roots":roots,"children":children}))
-}
-
-pub fn is_child(db:&Connection,id:&str)->Result<bool>{
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_links WHERE child_id=?)",[id],|r|r.get(0))?)
-}
-
-pub fn epoch(db:&Connection,id:&str)->Result<i64>{
-    Ok(db.query_row("SELECT coalesce((SELECT epoch FROM orchestration_grants WHERE session_id=?),0)",[id],|r|r.get(0))?)
+    Ok(children)
 }
 
 pub fn revoke(db:&Connection,id:&str)->Result<()> {
@@ -71,8 +66,7 @@ pub fn revoke(db:&Connection,id:&str)->Result<()> {
 pub fn grant(db:&Connection,id:&str,cwd:&str,max:usize,identity:(i64,i64))->Result<()> {
     db.execute("INSERT INTO orchestration_grants VALUES (?,1,?,?,1,unixepoch(),?,?)
         ON CONFLICT(session_id) DO UPDATE SET enabled=1,epoch=epoch+1,updated_at=unixepoch(),
-        max_children=excluded.max_children,root_cwd=excluded.root_cwd,root_dev=excluded.root_dev,root_ino=excluded.root_ino
-        WHERE enabled=0 OR max_children<>excluded.max_children OR root_dev<>excluded.root_dev OR root_ino<>excluded.root_ino",
+        max_children=excluded.max_children,root_cwd=excluded.root_cwd,root_dev=excluded.root_dev,root_ino=excluded.root_ino",
         params![id,cwd,max as i64,identity.0,identity.1])?;
     Ok(())
 }

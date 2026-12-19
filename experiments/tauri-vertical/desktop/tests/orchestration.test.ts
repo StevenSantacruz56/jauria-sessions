@@ -73,3 +73,16 @@ test('el simulador separa el canal restringido, registra llamadas y exige confir
   assert.throws(() => fixture.rpc({ op: 'orchestration_launch' }), /Unknown/);
   assert.throws(() => boundary.orchestrationMcp.rpc('orchestration_set'), /Unknown/);
 });
+
+test('el historial exige reconfirmación y un nuevo proceso invalida el árbol en caché', async () => {
+  const model = new Orchestration();
+  const root = { id: 's', enabled: true, rootCwd: '/a', maxChildren: 2 };
+  const snapshot = (generation: number) => ({ ...status, sessions: [{ ...session, codex: { generation } }] });
+  await model.load(snapshot(1), async <T>() => ({ ...empty, roots: [root] }) as T);
+  const history = { ...root, enabled: false, requiresConfirmation: true };
+  assert.ok(await model.load(snapshot(2), async <T>() => ({ ...empty, roots: [history] }) as T));
+  assert.match(orchestrationLabel(model.tree, 's'), /reconfirmación/);
+  assert.deepEqual(model.change(snapshot(2), snapshot(2).sessions[0], 1),
+    { id: 's', enabled: true, maxChildren: 1, generation: 'one:2' });
+  assert.equal(model.change(snapshot(2), { ...session, status: 'exited' }, 1), null);
+});

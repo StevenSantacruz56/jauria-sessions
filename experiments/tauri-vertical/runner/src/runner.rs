@@ -226,10 +226,12 @@ impl Drop for ClientPermit { fn drop(&mut self){self.0.fetch_sub(1,Ordering::Acq
 /// `done`: the worker finished its work (final state persisted, Pulso revoked)
 /// and is only returning. Set just before it signals retention, so the pass it
 /// wakes never counts it as live while `is_finished()` still says false.
-struct CodexJob {control:crate::codex_runtime::Control,worker:thread::JoinHandle<()>,done:Arc<AtomicBool>}
+struct CodexJob {root:PathBuf,control:crate::codex_runtime::Control,worker:thread::JoinHandle<()>,done:Arc<AtomicBool>}
 impl CodexJob {
     fn live(&self)->bool { !self.done.load(Ordering::Acquire) && !self.worker.is_finished() }
 }
+
+#[path="runner_orchestration.rs"] mod runner_orchestration;
 
 pub struct Runner {
     data_dir: PathBuf,
@@ -249,7 +251,9 @@ pub struct Runner {
     resources: Mutex<crate::resources::ResourcesSampler>,
     terminal_streams: Arc<crate::terminal_stream::TerminalStreams>,
     confirmation: Mutex<()>,
-    revocations: AtomicUsize,
+    authority: Mutex<crate::orchestration::Authority>,
+    #[cfg(test)] test_dialog: Mutex<Box<dyn Fn(&str)->Result<(bool,Duration)>+Send>>,
+    #[cfg(test)] fixture_claude: bool,
     status_cache: Mutex<Value>,
     settings: crate::app_settings::AppSettings,
     pulso: Option<Arc<crate::pulso::Service>>,
@@ -353,7 +357,10 @@ impl Runner {
         };
         let retention=Arc::new(crate::auto_purge::Wake::default());
         terminal_streams.set_retention_wake(retention.clone());
-        let runner=Self {data_dir, socket, token, generation, terminal_streams, settings, pulso, attention, retention, retention_worker:Mutex::new(None), confirmation:Mutex::new(()),revocations:AtomicUsize::new(0),status_cache:Mutex::new(Value::Null), _lock:lock, db, owned:Mutex::new(HashMap::new()), mutations:Arc::new(Mutex::new(())), workspace_mutations:Mutex::new(()), quitting:AtomicBool::new(false), quota_cache:Mutex::new(json!({"codex":{"available":false,"error":"Pulsa actualizar para consultar"},"claude":{"available":false,"error":"Sin consultar"}})), quota_refreshing:AtomicBool::new(false), quota_task:Mutex::new(None),codex_jobs:Mutex::new(HashMap::new()), resources:Mutex::new(crate::resources::ResourcesSampler::default()),
+        let runner=Self {data_dir, socket, token, generation, terminal_streams, settings, pulso, attention, retention, retention_worker:Mutex::new(None), confirmation:Mutex::new(()),authority:Default::default(),
+            #[cfg(test)] fixture_claude:false,
+            #[cfg(test)] test_dialog:Mutex::new(Box::new(|_|bail!("Diálogo no configurado"))),
+            status_cache:Mutex::new(Value::Null), _lock:lock, db, owned:Mutex::new(HashMap::new()), mutations:Arc::new(Mutex::new(())), workspace_mutations:Mutex::new(()), quitting:AtomicBool::new(false), quota_cache:Mutex::new(json!({"codex":{"available":false,"error":"Pulsa actualizar para consultar"},"claude":{"available":false,"error":"Sin consultar"}})), quota_refreshing:AtomicBool::new(false), quota_task:Mutex::new(None),codex_jobs:Mutex::new(HashMap::new()), resources:Mutex::new(crate::resources::ResourcesSampler::default()),
             #[cfg(test)] inventory: Arc::new(session_survivors),
             #[cfg(test)] test_hooks: Default::default(),
         };
@@ -494,50 +501,6 @@ impl Runner {
         Ok(())
     }
 
-    fn set_orchestration(&self,args:&Value)->Result<Value>{
-        let (id,generation,enabled,max)=crate::rpc_contract::orchestration_args(args).map_err(anyhow::Error::msg)?;
-        let check=|db:&Store|->Result<()>{
-            let session=db.session(id)?.context("Sesión desconocida")?;
-            let expected=match session["codex"]["generation"].as_i64(){
-                Some(n)=>format!("{}:{n}",self.generation),None=>self.generation.clone()
-            };
-            ensure!(generation==expected,"La sesión cambió de generación");
-            Ok(())
-        };
-        // Never hold the admission or storage locks while awaiting a human.
-        let fence=self.revocations.load(Ordering::Acquire);
-        let pending=if enabled {
-            let dialog=self.confirmation.try_lock().map_err(|_|anyhow::anyhow!("Ya hay una confirmación pendiente"))?;
-            let (decision,dir)={
-                let db=self.db.lock().unwrap();
-                check(&db)?;
-                crate::orchestration::Decision::prepare(&db.0,id,max,self.settings.limit())?
-            };
-            Some((decision.confirm()?,dir,dialog))
-        }else{None};
-        let _gate=self.mutations.lock().unwrap();
-        ensure!(!self.quitting.load(Ordering::Acquire),"runner is shutting down");
-        let mut db=self.db.lock().unwrap();
-        check(&db)?;
-        let tx=db.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if let Some((decision,_dir,_dialog))=pending{
-            ensure!(self.revocations.load(Ordering::Acquire)==fence,"Autorización cancelada");
-            decision.commit(&tx,self.settings.limit())?;
-            // Re-read the effective process scope before publishing the grant.
-            // No credential leaves this process in orchestrationVersion 1.
-            crate::orchestration::ProcessGrant::current(&tx,&self.generation,id)?;
-        }else{
-            self.revocations.fetch_add(1,Ordering::AcqRel);
-            crate::orchestration_store::revoke(&tx,id)?;
-        }
-        let max=tx.query_row("SELECT coalesce((SELECT max_children FROM orchestration_grants WHERE session_id=?1),?2)",
-            rusqlite::params![id,max as i64],|r|r.get::<_,i64>(0))?;
-        let revision=crate::orchestration_store::revision(&tx)?;
-        tx.commit()?;
-        self.refresh_status_cache(&db);
-        Ok(json!({"id":id,"enabled":enabled,"maxChildren":max,"revision":revision}))
-    }
-
     fn request(self: &Arc<Self>, request: Value) -> Result<Value> {
         ensure!(request["version"] == 1, "unsupported protocol version");
         let supplied = request["token"].as_str().unwrap_or("");
@@ -549,7 +512,7 @@ impl Runner {
         let allowed = crate::rpc_contract::allowed_args(op).context("unknown operation")?;
         ensure!(args.keys().all(|k| allowed.contains(&k.as_str())), "unexpected argument");
         let args = &request["args"];
-        if op=="orchestration_tree" {return crate::orchestration_store::tree(&self.db.lock().unwrap().0);}
+        if op=="orchestration_tree" {return self.orchestration_tree();}
         if op=="orchestration_set" {return self.set_orchestration(args);}
         if op == "get_settings" { return Ok(self.settings.snapshot()); }
         // Seen state only: no mutation gate, no custody, no permission change.
@@ -928,6 +891,14 @@ impl Runner {
             Some(crate::native_sessions::reserve(&self.data_dir,id,kind,&conversation,args["resumeFrom"].as_str())?)
         } else {None};
         let mut cmd = command(kind, id, &cwd)?;
+        #[cfg(test)]
+        if self.fixture_claude && kind=="claude" {
+            cmd=CommandBuilder::new("/bin/sh");
+            cmd.args(["-c","read line","fake-claude"]);
+            cmd.env_clear();
+            cmd.env("HOME",&self.data_dir);
+            cmd.cwd(&cwd);
+        }
         if let Some(binding)=binding {
             cmd.arg(if args["resumeFrom"].is_string() {"--resume"} else {"--session-id"});
             cmd.arg(&binding.conversation_id);
@@ -1004,6 +975,7 @@ impl Runner {
             let _=self.db.lock().unwrap().state(id,"failed",json!({"reason":"native live admission failed; owned child stopped before publication"}));
             return Err(error);
         }
+        self.authority.lock().unwrap().revoke(id);
         self.owned.lock().unwrap().insert(id.to_owned(),owned.clone());
         self.read_output(id.to_owned(),owned.clone(),reader);
         let runner = self.clone();
@@ -1715,7 +1687,7 @@ mod session_preferences_tests {
             thread::sleep(Duration::from_millis(300));
             attention.permission("c1","00000000-0000-4000-8000-000000000007",3);
         });
-        runner.codex_jobs.lock().unwrap().insert("c1".into(),CodexJob{control,worker,done:Default::default()});
+        runner.codex_jobs.lock().unwrap().insert("c1".into(),CodexJob{root:tmp.path().into(),control,worker,done:Default::default()});
         runner.cleanup_owned();
         let db=rusqlite::Connection::open(root.join("data/runner.sqlite"))?;
         let seq:Option<i64>=db.query_row("SELECT permission_seq FROM agent_attention WHERE session_id='c1'",[],|r|r.get(0)).ok();
@@ -2365,8 +2337,7 @@ mod orchestration_tests {
             for id in ["parent","child"] {
                 db.insert(&json!({"id":id,"title":id,"kind":"codex","cwd":root,"status":"running","rows":24,"cols":80}))?;
             }
-            let (decision,_dir)=crate::orchestration::Decision::prepare(&db.0,"parent",1,2)?;
-            decision.confirmed_for_test().commit(&db.0,2)?;
+            crate::orchestration_store::grant(&db.0,"parent",root.to_str().unwrap(),1,(1,1))?;
             db.0.execute("INSERT INTO orchestration_links VALUES('child','parent','parent','codex',?,1)",[root.to_str()])?;
             db.output("child","AQ==")?;
             for id in ["parent","child"] { db.state(id,"exited",json!({}))?; }

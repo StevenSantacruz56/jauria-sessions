@@ -434,7 +434,7 @@ mod tests {
         let (started, running) = mpsc::channel::<()>();
         let flag = done.clone();
         let worker = thread::spawn(move || { let _ = started.send(()); let _ = hold.recv(); flag.store(true, Ordering::Release); let _ = hold.recv(); });
-        r.codex_jobs.lock().unwrap().insert("cx".into(), CodexJob { control, worker, done });
+        r.codex_jobs.lock().unwrap().insert("cx".into(), CodexJob { root: r.data_dir.clone(), control, worker, done });
         running.recv_timeout(Duration::from_secs(5)).expect("worker started");
         assert!(r.has_live_sessions(), "a working worker is live");
         assert_eq!(r.auto_purge_pass()?.sessions, 0);

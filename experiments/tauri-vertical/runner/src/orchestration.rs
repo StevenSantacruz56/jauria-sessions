@@ -3,7 +3,7 @@
 use crate::orchestration_store as store;
 use anyhow::{Context,Result,ensure};
 use rusqlite::Connection;
-use std::{ffi::CString,fs::File,os::unix::{ffi::OsStrExt,fs::MetadataExt,io::{AsRawFd,FromRawFd}},path::{Path,Component}};
+use std::{collections::{HashMap,HashSet},ffi::CString,fs::File,os::unix::{ffi::OsStrExt,fs::MetadataExt,io::{AsRawFd,FromRawFd}},path::{Path,Component}};
 
 /// Keep the descriptor alive through admission. A future launcher must use
 /// fchdir on this descriptor in the child, never reopen the displayed path.
@@ -42,93 +42,177 @@ impl Directory {
     }
 }
 
+// The native reservation is durable across runner restarts. Resolve aliases
+// without inserting new launches (the original parent may already be revoked).
+pub fn children(db:&Connection, profile:&Path)->Result<Vec<serde_json::Value>> {
+    let mut rows=store::links(db)?;
+    inherit_native(db,profile,&mut rows,true)?;
+    Ok(rows)
+}
+
+pub fn history(db:&Connection,profile:&Path)->Result<Vec<serde_json::Value>> {
+    let mut rows=store::history(db)?;
+    inherit_native(db,profile,&mut rows,false)?;
+    Ok(rows)
+}
+
+// A resumed root inherits only a hint. An explicit decision for its local ID
+// takes precedence. Children always inherit the restriction, even after revoke.
+fn inherit_native(db:&Connection,profile:&Path,rows:&mut Vec<serde_json::Value>,child:bool)->Result<()> {
+    if rows.is_empty(){return Ok(())}
+    let mut direct=HashMap::new();
+    let mut conversations=HashMap::new();
+    for row in rows.iter() {
+        let id=row["id"].as_str().unwrap();
+        direct.insert(id.to_owned(),row.clone());
+        if let Some(binding)=crate::native_sessions::load(profile,id)? {
+            conversations.insert(binding.conversation_id.to_ascii_lowercase(),row.clone());
+        }
+    }
+    let mut unrelated=HashSet::new();
+    let mut stmt=db.prepare("SELECT id,cwd FROM sessions WHERE kind='claude' ORDER BY rowid")?;
+    for pair in stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?)))? {
+        let (id,cwd)=pair?;
+        if direct.contains_key(&id){continue}
+        let mut cursor=id.clone();
+        let mut seen=HashSet::new();
+        loop {
+            if unrelated.contains(&cursor) {break}
+            ensure!(seen.insert(cursor.clone()),"Ciclo de reanudación");
+            let Some(binding)=crate::native_sessions::load(profile,&cursor)? else {break};
+            let source=binding.resumed_from;
+            if let Some(parent)=source.as_ref().and_then(|s|direct.get(s))
+                .or_else(||conversations.get(&binding.conversation_id.to_ascii_lowercase())) {
+                if !child && parent["requiresConfirmation"]!=true {break}
+                let mut alias=parent.clone();
+                alias["id"]=serde_json::json!(id);
+                alias[if child {"canonicalCwd"} else {"rootCwd"}]=serde_json::json!(cwd);
+                direct.insert(id.clone(),alias.clone());
+                rows.push(alias);
+                break
+            }
+            let Some(next)=source else {break};
+            cursor=next;
+        }
+        if !direct.contains_key(&id) {unrelated.extend(seen);}
+    }
+    Ok(())
+}
+
 #[derive(PartialEq,Eq)]
 pub struct Decision {
-    id:String, provider:String, cwd:String, max:usize, epoch:i64, identity:(i64,i64)
+    id:String, provider:String, cwd:String, max:usize, identity:(i64,i64)
 }
 impl Decision {
-    pub fn prepare(db:&Connection,id:&str,max:usize,limit:usize)->Result<(Self,Directory)>{
+    pub fn prepare(db:&Connection,profile:&Path,id:&str,max:usize,limit:usize)->Result<(Self,Directory)>{
+        // A persisted link is sufficient to deny, before any native profile I/O.
+        let mut links=store::links(db)?;
+        let direct=links.len();
+        ensure!(!links.iter().any(|c|c["id"]==id),"Una hija no puede orquestar");
+        inherit_native(db,profile,&mut links,true)?;
+        ensure!(!links[direct..].iter().any(|c|c["id"]==id),"Una hija no puede orquestar");
         ensure!(max>0 && max<limit && limit<=8,"La cuota debe dejar una plaza para el padre");
-        ensure!(!store::is_child(db,id)?,"Una hija no puede orquestar");
         let (provider,cwd):(String,String)=db.query_row("SELECT kind,cwd FROM sessions WHERE id=? AND status='running' AND kind IN ('claude','codex')",[id],|r|Ok((r.get(0)?,r.get(1)?))).context("Se necesita una sesión de agente activa")?;
         ensure!(!cwd.chars().any(|c|c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{2028}'|'\u{2029}')),"Carpeta no representable");
         let dir=Directory::open(Path::new(&cwd),Path::new("."))?;
-        Ok((Self{id:id.into(),provider,cwd,max,epoch:store::epoch(db,id)?,identity:dir.identity()?},dir))
+        Ok((Self{id:id.into(),provider,cwd,max,identity:dir.identity()?},dir))
     }
 
-    pub fn confirm(self)->Result<Confirmed>{
+    pub fn confirm(self, #[cfg(test)] dialog:&dyn Fn(&str)->Result<(bool,std::time::Duration)>)->Result<Confirmed>{
         let message=format!("Sesión {}\nProveedor {}\nMáximo de hijas {}\nCarpeta y subcarpetas\n{}",self.id,self.provider,self.max,self.cwd);
-        ensure!(native_confirmation(&message),"Autorización cancelada");
+        #[cfg(not(test))]
+        let start=std::time::Instant::now();
+        #[cfg(test)]
+        let (accepted,elapsed)=dialog(&message)?;
+        #[cfg(not(test))]
+        let (accepted,elapsed)=(native_confirmation(&message),start.elapsed());
+        ensure!(accepted && elapsed.as_secs()<45,"Autorización cancelada");
         Ok(Confirmed(self))
     }
-
-    #[cfg(test)]
-    pub fn confirmed_for_test(self)->Confirmed { Confirmed(self) }
 }
 
-// The socket handler cannot commit a prepared decision without passing through
-// the native dialog. There is no serializable representation of this proof.
 pub struct Confirmed(Decision);
 impl Confirmed {
-    pub fn commit(self,db:&Connection,limit:usize)->Result<()>{
-        let decision=self.0;
-        let (current,_dir)=Decision::prepare(db,&decision.id,decision.max,limit)?;
-        ensure!(decision==current,"Cambió la autorización o la carpeta");
-        store::grant(db,&decision.id,&decision.cwd,decision.max,decision.identity)
+    pub fn record(&self,db:&Connection,profile:&Path,limit:usize)->Result<()>{
+        let d=&self.0;
+        let (current,_dir)=Decision::prepare(db,profile,&d.id,d.max,limit)?;
+        ensure!(*d==current,"Cambió la autorización o la carpeta");
+        store::grant(db,&d.id,&d.cwd,d.max,d.identity)
     }
 }
 
-/// Opaque in-process authority only. No wire representation or agent-facing
-/// issuer in v1. Mint on demand for the current process, never from RPC claims.
-#[derive(PartialEq, Eq)]
+// Only this runner owns the epochs. SQLite cannot mint, restore or widen a grant.
+#[derive(Default)]
+pub struct Authority {
+    epochs:HashMap<String,u64>,
+    active:HashMap<String,ProcessGrant>,
+}
+
+#[derive(PartialEq,Eq)]
 pub struct ProcessGrant {
-    id: String,
-    runner: String,
-    process: Option<i64>,
-    epoch: i64,
-    root: String,
-    identity: (i64,i64),
+    decision:Decision,
+    generation:String,
+    epoch:u64,
+}
+
+impl Authority {
+    pub fn sessions(&self)->impl Iterator<Item=&str> { self.active.keys().map(String::as_str) }
+
+    pub fn epoch(&self,id:&str)->u64 { self.epochs.get(id).copied().unwrap_or_default() }
+
+    pub fn revoke(&mut self,id:&str) {
+        self.active.remove(id);
+        *self.epochs.entry(id.into()).or_default()+=1;
+    }
+
+    pub fn publish(&mut self,confirmed:Confirmed,generation:&str){
+        let decision=confirmed.0;
+        let id=decision.id.clone();
+        self.revoke(&id);
+        let epoch=self.epoch(&id);
+        self.active.insert(id,ProcessGrant{decision,generation:generation.into(),epoch});
+    }
+
+    pub fn current(&self,id:&str,generation:&str)->Result<&ProcessGrant>{
+        self.active.get(id).filter(|g|g.generation==generation && g.epoch==self.epoch(id))
+            .context("Autorización caducada")
+    }
 }
 
 impl ProcessGrant {
-    pub fn current(db:&Connection, runner:&str, id:&str)->Result<Self> {
-        ensure!(!store::is_child(db,id)?, "Una hija no puede orquestar");
-        Ok(db.query_row("SELECT g.epoch,g.root_cwd,g.root_dev,g.root_ino,c.generation
-            FROM orchestration_grants g JOIN sessions s ON s.id=g.session_id
-            LEFT JOIN codex_sessions c ON c.session_id=s.id
-            WHERE g.enabled=1 AND s.id=? AND s.status='running'
-            AND s.kind IN ('codex','claude') AND s.cwd=g.root_cwd", [id], |r|Ok(Self{
-                id:id.into(),runner:runner.into(),epoch:r.get(0)?,root:r.get(1)?,
-                identity:(r.get(2)?,r.get(3)?),process:r.get(4)?
-            }))?)
+    pub fn scope(&self)->(&str,&str,usize){
+        (&self.decision.provider,&self.decision.cwd,self.decision.max)
     }
 
-    /// Call under the admission gate immediately before consuming the grant.
-    /// Only the pinned descriptor may be used, including after a path swap.
+    /// Borrow from Authority::current under admission and live custody.
     #[allow(dead_code)] // No launch channel until v2.
-    pub fn directory(&self,db:&Connection,runner:&str,requested:&Path,limit:usize)->Result<Directory>{
-        ensure!(*self==Self::current(db,runner,&self.id)?,"Autorización caducada");
-        let (max,children,occupied):(i64,i64,i64)=db.query_row(
-            "WITH live AS (SELECT id FROM sessions WHERE status NOT IN ('exited','stopped','failed','interrupted','released')),
-             active AS (SELECT parent_id FROM orchestration_links l LEFT JOIN sessions s ON s.id=l.child_id
-                WHERE s.id IS NULL OR s.id IN live)
-             SELECT max_children,(SELECT count(*) FROM active WHERE parent_id=?1),
-             (SELECT count(*) FROM live)+(SELECT count(*) FROM orchestration_links WHERE child_id NOT IN (SELECT id FROM sessions))
-             FROM orchestration_grants WHERE session_id=?1",[&self.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-        ensure!((1..=8).contains(&limit) && occupied<limit as i64 && children<max,"Cuota agotada");
-        let path=Path::new(&self.root);
-        let root=Directory::open(path,Path::new("."))?;
-        ensure!(root.identity()?==self.identity,"Cambió la carpeta autorizada");
-        root.beneath(path,requested)
+    pub fn directory(&self,db:&Connection,profile:&Path,requested:&Path,limit:usize)->Result<Directory>{
+        let d=&self.decision;
+        let (current,root)=Decision::prepare(db,profile,&d.id,d.max,limit)?;
+        ensure!(*d==current,"Cambió la carpeta autorizada");
+        let live=db.prepare("SELECT id FROM sessions WHERE status NOT IN ('exited','stopped','failed','interrupted','released')")?
+            .query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
+        let mut occupied=live.len();
+        let mut count=0;
+        for row in children(db,profile)? {
+            let id=row["id"].as_str().unwrap();
+            if !live.contains(id) {
+                if db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?)",[id],|r|r.get::<_,bool>(0))? {continue}
+                occupied+=1;
+            }
+            if row["parentId"]==d.id {count+=1;}
+        }
+        ensure!(occupied<limit && count<d.max,"Cuota agotada");
+        root.beneath(Path::new(&d.cwd),requested)
     }
 }
 
-#[cfg(not(target_os="macos"))]
+#[cfg(all(not(test),not(target_os="macos")))]
 fn native_confirmation(_: &str) -> bool { false }
 
 /// Synchronous system dialog. Only the alternate button grants authority.
 /// Default, escape, timeout, no GUI and API failures all deny.
-#[cfg(target_os="macos")]
+#[cfg(all(not(test),target_os="macos"))]
 fn native_confirmation(message: &str) -> bool {
     use std::{ffi::c_void, ptr::null};
     type Ref = *const c_void;
