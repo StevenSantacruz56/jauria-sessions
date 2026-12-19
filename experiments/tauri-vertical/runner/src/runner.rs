@@ -2379,7 +2379,9 @@ mod orchestration_tests {
         assert!(tree["revision"].as_u64().unwrap()>0);
         let purged=rpc(&r,"purge_history",json!({"id":"child","confirmed":true}))?;
         assert_eq!(purged["purgedRanges"],1);
-        assert_eq!(rpc(&r,"orchestration_tree",json!({}))?,tree);
+        let after=rpc(&r,"orchestration_tree",json!({}))?;
+        assert!(after["revision"].as_u64()>tree["revision"].as_u64(),"a purge refreshes the tree");
+        assert_eq!((&after["roots"],&after["children"]),(&tree["roots"],&tree["children"]),"parentage survives the purge");
         let mut args=json!({"id":"parent","generation":r.generation,"enabled":false,"maxChildren":1});
         let mut forged=args.clone();
         forged["enabled"]=json!(true);
