@@ -2,9 +2,11 @@
  * No WebKit, layout, native dialog, process execution or provider is exercised.
  * Run from desktop: node --experimental-strip-types --test tests/*.test.ts
  */
+import { continuation } from '../src/session-lifecycle.ts';
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { setImmediate as nextImmediate } from 'node:timers/promises';
+import { type ArchiveCursor, globalEventApplies } from '../src/history-replay.ts';
 import { mountCodexConversation, type Rpc } from '../src/codex-conversation.ts';
 
 type Data = Record<string, any>;
@@ -61,18 +63,19 @@ const permission = (extra: Data = {}): Data => ({ ...turn(), id: 'permission', m
 function identity(args: Data): Data {
   return { sessionId: args.id, turnId: args.turnId, attemptId: args.attemptId, generation: args.generation };
 }
-function fixture(t: TestContext) {
+function fixture(t: TestContext, backoff = false) {
   const oldDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
   Object.defineProperty(globalThis, 'document', { configurable: true, value: mockDocument });
   t.after(() => { if (oldDocument) Object.defineProperty(globalThis, 'document', oldDocument); else Reflect.deleteProperty(globalThis, 'document'); });
   let timerId = 0, seq = 0;
+  const delays: number[] = [];
   const timers = new Map<number, () => void>();
-  t.mock.method(globalThis, 'setTimeout', (fn: () => void, delay: number) => { assert.equal(delay, 3000); timers.set(++timerId, fn); return timerId; });
+  t.mock.method(globalThis, 'setTimeout', (fn: () => void, delay: number) => { if (!backoff) assert.equal(delay, 3000); delays.push(delay); timers.set(++timerId, fn); return timerId; });
   t.mock.method(globalThis, 'clearTimeout', (id: number) => { timers.delete(id); });
   const host = new MockElement('host');
   const calls: { op: string; args: Data; transport: 'request' | 'confirm' }[] = [];
   const f = {
-    host, timers, calls, snapshot: ready(),
+    host, timers, delays, calls, snapshot: ready(),
     read: (args: Data): unknown => ({ ...f.snapshot, sessionId: args.id }),
     command: (_args: Data): unknown => { throw new Error('Unexpected read-only command query'); },
     mutate: (_op: string, _args: Data): unknown => { throw new Error('Unexpected mutation'); },
@@ -87,7 +90,7 @@ function fixture(t: TestContext) {
       // Explicitly drive form submission; this mock has no browser default actions.
       if (b.type === 'submit') f.nodes('form')[0].dispatch('submit'); else b.dispatch('click');
       await settle(); },
-    selected: async (id = 'a') => { f.view.select({ id, status: 'running' }); await settle(); },
+    selected: async (id = 'a') => { f.view.select({ id, status: 'running', codex: { generation: 1, nativeThreadId: 'native-thread' } }); await settle(); },
     poll: async () => { assert.equal(timers.size, 1); const [id, callback] = [...timers][0]; timers.delete(id); callback(); await settle(); },
     sent: (op: string) => calls.filter(c => c.op === op),
     emit: (method: string, params: Data, kind = 'provider.data') => {
@@ -365,4 +368,133 @@ test('seen applies only to the matching pending question and generation, without
   await f.poll();
   assert.deepEqual(statuses(), [false, false]);
   assert.equal(f.sent('codex_permission').length, 0);
+});
+
+test('recovery only trusts the selected closed generation and reads retained entries without sending', async t => {
+  const f = fixture(t);
+  f.snapshot = ready('a', { status: 'interrupted', connectionStatus: 'interrupted', hasNativeTurns: true });
+  await f.selected();
+  const check = () => f.view.recovery(1, 'native-thread', 'interrupted');
+  assert.equal(check(), 'present');
+  assert.equal(f.view.recovery(2, 'native-thread', 'interrupted'), 'unverified');
+  assert.equal(f.view.recovery(1, 'other', 'interrupted'), 'unverified');
+  f.emit('notice', { text: 'one\ntwo' });
+  assert.deepEqual([...f.view.recentRows('a')], ['two', 'one']);
+  f.view.applyEvent({ seq: 20, sessionId: 'a', kind: 'purged', data: '{}' });
+  assert.deepEqual([...f.view.recentRows('a')], []);
+  f.snapshot.hasNativeTurns = false;
+  await f.poll();
+  assert.equal(check(), 'none');
+  assert.deepEqual(f.calls.map(c => c.op), ['codex_state', 'codex_state']);
+});
+
+test('internal resume rechecks the selected thread, generation and outstanding requests on click', async t => {
+  const f = fixture(t);
+  const interrupted = { status: 'interrupted', hasNativeTurns: true };
+  f.snapshot = ready('a', interrupted);
+  await f.selected();
+  const button = f.button('Continuar conversación');
+  assert.equal(button.disabled, false);
+  for (const codex of [{ generation: 2, nativeThreadId: 'native-thread' }, { generation: 1, nativeThreadId: 'other' }, undefined]) {
+    f.view.select({ id: 'a', status: 'running', codex });
+    assert.equal(button.disabled, true);
+    button.dispatch('click');
+  }
+  await f.selected();
+  assert.equal(button.disabled, false);
+  for (const invalid of [{ nativeThreadId: null }, { requests: [permission()] }, { hasMoreRequests: true }, { hasNativeTurns: false }]) {
+    f.snapshot = ready('a', { ...interrupted, ...invalid });
+    await f.poll();
+    assert.equal(button.hidden, false);
+    assert.equal(button.disabled, true);
+    button.dispatch('click');
+    await settle();
+    assert.equal(f.sent('codex_resume').length, 0);
+  }
+  assert.ok(f.calls.every(call => call.op === 'codex_state'));
+});
+
+test('failed history freezes the draft until retry replays missed provider output exactly once', async t => {
+  const f = fixture(t);
+  await f.selected();
+  f.draft('borrador');
+  const session = { id: 'a', status: 'running' };
+  const rows = [{ seq: 1, sessionId: 'a', kind: 'provider', data: JSON.stringify({ method: 'userPrompt', params: { text: 'anterior' } }) }];
+  const cursor: ArchiveCursor = { state: 'idle', seq: 0, missed: false };
+  let retries = 0;
+  f.view.select(session, [], { auto: false, retry: async () => {
+    retries++;
+    cursor.state = 'loading';
+    for (const row of rows.filter(row => row.seq > cursor.seq)) {
+      f.view.applyEvent(row);
+      cursor.seq = row.seq;
+    }
+    cursor.state = 'done';
+    f.view.select(session);
+  } });
+  assert.equal(f.input().disabled, true);
+  assert.equal(f.button('Enviar').disabled, true);
+  f.nodes('form')[0].dispatch('submit');
+  rows.push({ seq: 2, sessionId: 'a', kind: 'provider', data: JSON.stringify({ method: 'item/agentMessage/delta', params: { itemId: 'm', delta: 'respuesta' } }) });
+  assert.equal(globalEventApplies(cursor, rows[1]), false);
+  assert.equal(cursor.seq, 0);
+  assert.equal(cursor.pendingThrough, 2);
+  await f.click('Reintentar');
+  assert.equal(globalEventApplies(cursor, rows[1]), false);
+  assert.equal(retries, 1);
+  assert.deepEqual(f.nodes('pre').map(n => n.textContent), ['anterior', 'respuesta']);
+  assert.equal(f.input().disabled, false);
+  assert.equal(f.input().value, 'borrador');
+  assert.ok(f.calls.every(c => c.op === 'codex_state'));
+});
+
+test('history retries back off to 30 seconds and stop on deselection, close and disposal', async t => {
+  const f = fixture(t, true);
+  let reads = 0;
+  const session = { id: 'a', status: 'running' };
+  const failure = { auto: true, retry: async () => { reads++; } };
+  f.view.select(session, [], failure);
+  for (let i = 0; i < 7; i++) {
+    f.view.select(session, [], failure);
+    const retry = [...f.timers].filter(([id]) => f.delays[id - 1] !== 3000);
+    assert.equal(retry.length, 1);
+    const [[id, callback]] = retry;
+    f.timers.delete(id);
+    callback();
+    await settle();
+    assert.equal(f.input().disabled, true);
+  }
+  assert.deepEqual(f.delays.filter(ms => ms !== 3000), [1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
+  assert.equal(reads, 7);
+  f.view.select(null);
+  assert.equal(f.timers.size, 0);
+  f.view.select(session, [], failure);
+  assert.equal(f.delays.at(-1), 1000);
+  f.view.select({ ...session, status: 'closed' }, [], { ...failure, auto: false });
+  assert.equal(f.timers.size, 0);
+  f.view.select(session, [], failure);
+  f.view.dispose();
+  assert.equal(f.timers.size, 0);
+  assert.ok(f.calls.every(call => call.op === 'codex_state'));
+});
+
+test('a failed local excerpt keeps Continuar conversación tied to codex_state', async t => {
+  const f = fixture(t);
+  const session = { id: 'a', status: 'interrupted', kind: 'codex', transport: 'app-server',
+    codex: { generation: 1, nativeThreadId: 'native-thread' } };
+  f.snapshot = ready('a', { status: session.status, connectionStatus: session.status, hasNativeTurns: true });
+  const action = () => continuation(session, { nativeResume: false, codex: true },
+    f.view.recovery(1, 'native-thread', session.status)).action;
+  f.view.select(session);
+  await settle();
+  assert.equal(action(), 'continue');
+  f.view.select(session, [], { auto: false, retry: async () => {} });
+  assert.equal(action(), 'continue');
+  await settle();
+  assert.equal(action(), 'continue');
+  assert.ok(f.input().disabled);
+  f.snapshot.hasNativeTurns = false;
+  await f.click('Actualizar estado');
+  assert.equal(action(), 'restart');
+  assert.ok(f.calls.every(call => call.op === 'codex_state'));
 });

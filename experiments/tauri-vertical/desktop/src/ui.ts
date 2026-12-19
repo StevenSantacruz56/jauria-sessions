@@ -68,13 +68,14 @@ export const shell = `
         <section id="stage" class="stage" aria-label="Área de trabajo">
           <section id="pulso-panel-host" class="pulso-panel-host" aria-label="Pulso" hidden></section>
           <section id="history-view" class="history-view" aria-labelledby="history-title" hidden>
-            <header class="history-head"><span id="history-provider" class="provider-badge" aria-hidden="true">$</span><h2 id="history-title" class="history-title">Historial</h2><span id="history-folder" class="history-folder"></span><span id="history-state" class="history-state"></span></header>
+            <header class="history-head"><span id="history-provider" class="provider-badge" aria-hidden="true">$</span><h2 id="history-title" class="history-title">Historial</h2><span id="history-state" class="history-state"></span></header>
+            <div class="history-recovery"><div id="history-context" class="recovery-context"></div><span id="history-note"></span></div>
             <div class="history-actions" role="toolbar" aria-label="Acciones del historial">
               <button id="history-back" type="button" class="quiet" title="Vuelve a los paneles de trabajo (Escape)">${icon('terminal')}<span>Volver a las sesiones</span></button>
               <span class="history-actions-spacer"></span>
               <label class="history-search search-field">${icon('search')}<input id="history-search" type="search" placeholder="Buscar en la salida" aria-label="Buscar en la salida" aria-describedby="history-search-count" autocomplete="off" spellcheck="false"></label><span id="history-search-count" class="history-search-count" role="status" aria-live="polite"></span>
               <button id="history-copy" type="button" class="quiet" title="Copia toda la salida guardada al portapapeles">${icon('copy')}<span>Copiar salida</span></button>
-              <button id="history-new" type="button" class="secondary" title="Abre el diálogo Nueva sesión con esta carpeta">Nueva sesión en esta carpeta</button>
+              <button id="history-new" type="button" class="secondary" title="Abre el diálogo Nueva sesión con esta carpeta">Empezar de nuevo aquí</button>
               <button id="history-continue" type="button" class="secondary" hidden>Continuar conversación</button>
               <details id="history-menu" class="pane-menu history-menu"><summary aria-label="Más acciones del historial" title="Más acciones del historial">${icon('more')}</summary><div class="pane-menu-content"><button id="history-purge" type="button">Borrar salida guardada…</button><button id="history-compact" type="button">Compactar eventos…</button></div></details>
             </div>

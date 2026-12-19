@@ -697,10 +697,9 @@ html[data-theme="dark"] .brand-dark { display: block; }
 /* Vista Historial: a Terminada read in the stage, like Pulso; never a working pane. */
 .history-view { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; background: var(--surface); }
 .history-view[hidden] { display: none; }
-.history-head { display: flex; align-items: center; gap: 8px; min-height: 46px; padding: 0 24px; border-bottom: 1px solid var(--border); min-width: 0; white-space: nowrap; }
-.history-title { margin: 0; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 16px; font-weight: 600; }
-.history-folder { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--dim); font: 11px/1.4 "JetBrains Mono", ui-monospace, monospace; }
-.history-state { flex: 0 0 auto; color: var(--muted); font-size: 12px; }
+.history-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-height: 46px; padding: 0 24px; border-bottom: 1px solid var(--border); min-width: 0; }
+.history-title { white-space: nowrap; margin: 0; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 16px; font-weight: 600; }
+.history-state { flex: 0 1 auto; overflow-wrap: anywhere; color: var(--muted); font-size: 12px; }
 .history-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 24px; border-bottom: 1px solid var(--border); }
 .history-actions-spacer { flex: 1 1 auto; }
 .history-search { margin: 0; width: min(240px, 100%); }
@@ -714,7 +713,6 @@ html[data-theme="dark"] .brand-dark { display: block; }
 @media (max-width: 760px) {
   .history-head, .history-actions { padding-inline: 16px; }
   .history-terminal { margin: 8px 16px 16px; }
-  .history-folder { display: none; }
 }
 .history-menu summary { width: 32px; height: 32px; min-height: 32px; padding: 8px; color: var(--muted); }
 .history-menu summary:hover { background: var(--hover); color: var(--text); }
@@ -740,3 +738,9 @@ html[data-theme="dark"] .brand-dark { display: block; }
 
 .session-item[data-orchestration="root"] .provider-badge { outline: 1px solid currentColor; outline-offset: 2px; }
 .session-item[data-orchestration="child"] .session-item-title::before { content: "↳ "; }
+/* Recuperación local, compartida por Interrumpidas e Historial. */
+.pane-recovery[data-folded="true"] .recovery-context { display: none; }
+.history-recovery { padding: 6px 24px; max-height: 32%; overflow: auto; flex: none; }
+.history-recovery, .recovery-context { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.recovery-context summary { cursor: pointer; color: var(--text); padding-block: 5px; }
+.recovery-context pre { margin: 4px 0; padding: 8px; max-height: 10em; overflow: auto; white-space: pre-wrap; background: var(--terminal); color: var(--text); }

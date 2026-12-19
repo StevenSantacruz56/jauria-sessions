@@ -11,7 +11,7 @@ type FixtureOptions = { mainClosed?: boolean; activeContinuation?: boolean; save
 async function install(page:Page, history = '', options: FixtureOptions = {}){await installOrchestration(page);
   await page.addInitScript(({history, options})=>{
  const w=window as any;const sessions=[{id:'main',title:'Plan sintético · Integración',kind:'claude',cwd:'/synthetic/project',status:'running',rows:24,cols:80},{id:'related',title:'Fase sintética · Validación',kind:'codex',cwd:'/synthetic/other',status:'running',rows:24,cols:80}];
- if(options.mainClosed)sessions[0].status='exited';
+ if(options.mainClosed)Object.assign(sessions[0],{status:'exited',pid:41});
  if(options.activeContinuation)sessions.push({...sessions[0],id:'continued',title:'Continuación sintética',status:'running'});
  if(options.ux)sessions.push({id:'old-term',title:'Terminal anterior',kind:'terminal',cwd:'/synthetic/empty',status:'exited',rows:24,cols:80});
  const runnerCalls:any[]=[];

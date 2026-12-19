@@ -13,7 +13,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { chromium, webkit, type Page } from 'playwright';
 import { createServer } from 'vite';
-import { installWorkbench, rect, resizeCount, workbenchReady, type WorkbenchOptions } from './workbench-fixture.ts';
+import { installWorkbench, useDomRenderer, rect, resizeCount, workbenchReady, type WorkbenchOptions } from './workbench-fixture.ts';
 
 const server = await createServer({ configFile: false, logLevel: 'error', server: { host: '127.0.0.1', port: 0, hmr: false } });
 await server.listen();
@@ -52,6 +52,275 @@ try {
         await installWorkbench(page, options); await workbenchReady(page, url); return page;
       }
 
+      await t.test('reopening restores live output and reads the interrupted archive only on demand', async () => {
+        const context = await browser.newContext({ viewport: { width: 1220, height: 800 } });
+        try {
+          const options: WorkbenchOptions = { ...lifecycle, archive: 'tail', history: [
+            { sessionId: 'open-0', kind: 'output', data: btoa('live restored\r\n\x1b[6n') },
+            { sessionId: 'crash-claude', kind: 'output', data: btoa('private local tail\r\n') },
+          ] };
+          for (let visit = 0; visit < 2; visit++) {
+            const page = await context.newPage();
+            await useDomRenderer(page);
+            await installWorkbench(page, options);
+            await workbenchReady(page, url);
+            await page.locator('.pane .xterm-rows').filter({ hasText: 'live restored' }).waitFor();
+            assert.equal(await paneSession(page), 'open-0');
+            assert.deepEqual(await page.evaluate(() => (window as any).workbench.inputs), []);
+            if (!visit) { await page.close(); continue; }
+            await page.locator('#session-list .session-item[data-session-id="crash-claude"]').click();
+            const card = page.locator('.pane-recovery:visible');
+            await card.getByRole('button', { name: 'Continuar conversación' }).waitFor();
+            assert.match(await card.innerText(), /Claude Code · \/synthetic\/crash/);
+            assert.equal(await card.locator('pre').textContent(), '');
+            const reads = () => page.evaluate(() => (window as any).workbench.reads.filter(([, id]: string[]) => id === 'crash-claude'));
+            assert.deepEqual(await reads(), []);
+            await card.locator('summary').click();
+            await card.locator('pre').filter({ hasText: 'private local tail' }).waitFor();
+            assert.deepEqual(await reads(), [['session_tail_start', 'crash-claude'], ['session_events', 'crash-claude']]);
+            await card.locator('summary').click();
+            await page.waitForFunction(() => document.querySelector('.pane-recovery:not([hidden]) pre')?.textContent === '');
+            const { inputs, calls, unexpected } = await page.evaluate(() => {
+              const { inputs, calls, unexpected } = (window as any).workbench; return { inputs, calls, unexpected };
+            });
+            assert.ok(calls.includes('native_binding'));
+            assert.deepEqual(calls.filter((op: string) => ['input', 'mark_seen', 'codex_permission', 'codex_turn', 'resume_native', 'codex_resume', 'start'].includes(op)), []);
+            assert.deepEqual(inputs, []);
+            assert.deepEqual(unexpected, []);
+          }
+        } finally { await context.close(); }
+      });
+
+      await t.test('older runner: pages without tail or native resume, including purged Historial', async () => {
+        const page = await open({ ...lifecycle, archive: 'pages', nativeResume: false, history: [
+          { sessionId: 'crash-claude', kind: 'output', data: btoa('legacy tail') },
+          { sessionId: 'old-stop', kind: 'purged', data: JSON.stringify({ reason: 'explicit_history_purge', firstSeq: 2, lastSeq: 2 }) },
+        ] });
+        await page.locator('#session-list .session-item[data-session-id="crash-claude"]').click();
+        const card = page.locator('.pane-recovery:visible');
+        await card.getByRole('button', { name: 'Empezar de nuevo aquí' }).waitFor();
+        assert.match(await card.innerText(), /Identidad sin confirmar/);
+        await card.locator('summary').click();
+        await card.locator('pre').filter({ hasText: 'legacy tail' }).waitFor();
+        await page.locator('button[data-filter="closed"]').click();
+        await page.locator('#session-list .session-item[data-session-id="old-stop"]').click();
+        await page.locator('#history-context summary').click();
+        await page.locator('#history-context pre').filter({ hasText: 'Salida guardada eliminada' }).waitFor();
+        assert.match(await page.locator('#history-context').innerText(), /Terminal · \/synthetic\/old/);
+        assert.match(await page.locator('#history-note').innerText(), /Proceso cerrado/);
+        assert.equal(await page.locator('#history-continue').isHidden(), true);
+        assert.equal(await page.locator('.pane-recovery pre').count(), 0);
+        const calls = await page.evaluate(() => (window as any).workbench.calls as string[]);
+        assert.ok(calls.includes('session_events'));
+        assert.deepEqual(calls.filter(op => ['native_binding', 'session_tail_start', 'mark_seen', 'resume_native', 'input'].includes(op)), []);
+        assert.deepEqual(await page.evaluate(() => (window as any).workbench.unexpected), []);
+      });
+
+      await t.test('automatic recovery without Claude identity shows only retained text and a fresh start', async () => {
+        const page = await open({ open: 0, closed: 0, nativeResume: true, archive: 'tail', sessions: [
+          { id: 'partial', title: 'Incompleta', kind: 'claude', cwd: '/synthetic/partial', status: 'failed', pid: 93,
+            detail: { exitCode: 9, outputNotRetained: true } },
+        ], history: [{ sessionId: 'partial', kind: 'output', data: btoa('retained only') }] });
+        const card = page.locator('.pane-recovery:visible');
+        await card.getByRole('button', { name: 'Empezar de nuevo aquí' }).waitFor();
+        assert.equal(await paneSession(page), 'partial');
+        assert.match(await card.innerText(), /No se registró la identidad/);
+        assert.match(await card.innerText(), /Historial parcial/);
+        assert.match(await card.innerText(), /código 9/);
+        await card.locator('summary').click();
+        await card.locator('pre').filter({ hasText: 'retained only' }).waitFor();
+        assert.deepEqual(await page.evaluate(() => {
+          const w = (window as any).workbench;
+          return [w.calls.filter((op: string) => ['native_binding', 'mark_seen', 'input', 'start', 'resume_native'].includes(op)), w.unexpected];
+        }), [['native_binding'], []]);
+      });
+
+      await t.test('response lost after Claude started: retry uses the same id and creates a single successor', async () => {
+        const page = await open();
+        await page.evaluate(() => (window as any).workbench.resumeMode('lost'));
+        await page.locator('#session-list .session-item[data-session-id="crash-claude"]').click();
+        const button = page.locator('.pane-recovery:visible').getByRole('button', { name: 'Continuar conversación' });
+        await button.click();
+        await page.locator('#notice-text').filter({ hasText: 'Respuesta perdida' }).waitFor();
+        assert.equal(await paneSession(page), 'crash-claude');
+        await button.click();
+        await page.waitForFunction(() => document.querySelector<HTMLElement>('#session-0')?.dataset.sessionId?.startsWith('claude-'));
+        const id = await paneSession(page);
+        const result = await page.evaluate(() => {
+          const w = (window as any).workbench;
+          return [w.native.filter(([op]: string[]) => op === 'resume_native').map((c: string[]) => c[2]),
+            w.sessions.filter((s: any) => s.id.startsWith('claude-')).length, w.inputs, w.unexpected];
+        });
+        assert.deepEqual(result, [[id, id], 1, [], []]);
+      });
+
+      await t.test('a rejected Claude binding is retried once on the next selection', async () => {
+        const page = await open({ ...lifecycle, failFirstBinding: 'crash-claude' });
+        const row = page.locator('#session-list .session-item[data-session-id="crash-claude"]');
+        const card = page.locator('.pane-recovery:visible');
+        await row.click();
+        await card.getByText('Identidad o continuación sin confirmar.').waitFor();
+        await page.locator('#session-list .session-item[data-session-id="open-0"]').click();
+        assert.equal(await page.evaluate(() => (window as any).workbench.calls.filter((op: string) => op === 'native_binding').length), 1);
+        await row.click();
+        await card.getByRole('button', { name: 'Continuar conversación' }).waitFor();
+        assert.deepEqual(await page.evaluate(() => {
+          const w = (window as any).workbench;
+          return [w.calls.filter((op: string) => ['native_binding', 'resume_native', 'input', 'start'].includes(op)), w.unexpected];
+        }), [['native_binding', 'native_binding'], []]);
+      });
+
+      await t.test('internal Codex resume rejects native turns without a thread', async () => {
+        const page = await open({ open: 1, closed: 0, nativeTurns: ['missing'], sessions: [{
+          id: 'missing', title: 'Sin hilo', cwd: '/synthetic/app', kind: 'codex', transport: 'app-server', status: 'running',
+          codex: { generation: 4, nativeThreadId: null, status: 'interrupted' },
+        }] });
+        await page.locator('#session-list .session-item[data-session-id="missing"]').click();
+        const chat = page.locator('.codex-conversation:visible');
+        await chat.getByText('Runner conectado · Interrumpido').waitFor();
+        const button = chat.getByRole('button', { name: 'Continuar conversación' });
+        await button.waitFor();
+        assert.equal(await button.isDisabled(), true);
+        await button.dispatchEvent('click');
+        assert.deepEqual(await page.evaluate(() => {
+          const w = (window as any).workbench;
+          return [w.calls.includes('codex_resume'), w.unexpected];
+        }), [false, []]);
+      });
+
+      await t.test('a rejected local excerpt preserves the verified Codex continuation', async () => {
+        const page = await open({ open: 1, closed: 0, nativeTurns: ['excerpt'], archive: 'pages', failHistory: 'excerpt', sessions: [{
+          id: 'excerpt', title: 'Extracto', cwd: '/synthetic/app', kind: 'codex', transport: 'app-server', status: 'interrupted',
+          codex: { generation: 4, nativeThreadId: 'thread', status: 'interrupted' },
+        }] });
+        await page.locator('#session-list .session-item[data-session-id="excerpt"]').click();
+        const card = page.locator('.pane-recovery:visible');
+        const resume = card.getByRole('button', { name: 'Continuar conversación' });
+        await resume.waitFor();
+        await card.locator('summary').click();
+        await page.locator('#notice-text').filter({ hasText: 'Lectura rechazada' }).waitFor();
+        assert.ok(await resume.isVisible());
+        assert.ok(await resume.isEnabled());
+      });
+
+      await t.test('Codex resumes while the interrupted generation still has a pending history read', async () => {
+        const page = await open({ open: 1, closed: 0, nativeTurns: ['pending'], archive: 'pages', holdFirstHistory: 'pending',
+          sessions: [{ id: 'pending', title: 'Pendiente', cwd: '/synthetic/app', kind: 'codex', transport: 'app-server',
+            status: 'interrupted', codex: { generation: 4, nativeThreadId: 'thread', status: 'interrupted' } }],
+          history: [{ sessionId: 'pending', kind: 'provider', data: JSON.stringify({ method: 'notice', params: { text: 'historial recuperado' } }) }] });
+        await page.locator('#session-list .session-item[data-session-id="pending"]').click();
+        const card = page.locator('.pane-recovery:visible');
+        await card.getByRole('button', { name: 'Continuar conversación' }).click();
+        await card.waitFor({ state: 'hidden' });
+        await page.evaluate(() => {
+          const w = (window as any).workbench;
+          if (w.sessions.find((s: any) => s.id === 'pending').codex.generation !== 5 ||
+              w.calls.lastIndexOf('status') < w.calls.indexOf('codex_resume')) throw Error('Resume still pending');
+          w.releaseHistory();
+        });
+        await page.locator('.codex-conversation:visible .codex-conversation-entry pre').filter({ hasText: 'historial recuperado' }).waitFor();
+        await page.locator('.codex-conversation:visible textarea:enabled').waitFor();
+        assert.deepEqual(await page.evaluate(() => {
+          const w = (window as any).workbench;
+          return [w.reads.filter(([, id]: string[]) => id === 'pending').length,
+            w.calls.filter((op: string) => ['codex_resume', 'codex_turn', 'codex_permission', 'input', 'mark_seen'].includes(op)), w.unexpected];
+        }), [2, ['codex_resume'], []]);
+      });
+
+      for (const mode of ['manual', 'automatic']) await t.test(`Codex blocks input and restores missed output once on ${mode} retry`, async () => {
+        const page = await open({ open: 1, closed: 0, nativeTurns: ['retry'], archive: 'pages', failHistory: 'retry', persistentAttention: 'retry', sessions: [{
+          id: 'retry', title: 'Reintento', cwd: '/synthetic/app', kind: 'codex', transport: 'app-server', status: 'interrupted',
+          codex: { generation: 4, nativeThreadId: 'thread', status: 'interrupted' },
+        }], history: [{ sessionId: 'retry', kind: 'provider', data: JSON.stringify({ method: 'notice', params: { text: 'texto recuperado' } }) }] });
+        const row = page.locator('#session-list .session-item[data-session-id="retry"]');
+        const reads = () => page.evaluate(() => (window as any).workbench.reads.filter(([, id]: string[]) => id === 'retry').length);
+        await row.click();
+        const resume = page.locator('.pane-recovery:visible').getByRole('button', { name: 'Continuar conversación' });
+        await resume.waitFor();
+        assert.equal(await reads(), 0);
+        await resume.click();
+        await page.locator('#notice-text').filter({ hasText: 'Lectura rechazada' }).waitFor();
+        await page.locator('.pane-recovery:visible').waitFor({ state: 'hidden' });
+        const composer = page.locator('.codex-conversation:visible textarea');
+        const retry = page.getByRole('button', { name: 'Reintentar', exact: true });
+        await retry.waitFor();
+        assert.ok(await page.getByText('No se pudo cargar el historial', { exact: true }).isVisible());
+        assert.ok(await composer.isVisible());
+        assert.ok(await composer.isDisabled());
+        assert.ok(await page.locator('.codex-conversation:visible button[type=submit]').isDisabled());
+        const assertUnseen = async () => {
+          assert.equal(await row.getAttribute('data-unseen'), 'true');
+          assert.equal(await page.locator('#session-alerts').getAttribute('data-unread'), '1');
+          assert.equal(await page.evaluate(() => (window as any).workbench.calls.includes('mark_seen')), false);
+        };
+        await page.locator('#session-list [data-session-id="retry"][data-unseen="true"]').waitFor();
+        await assertUnseen();
+        // Explicit reselection would queue mark_seen for delivery when history becomes ready.
+        await row.click();
+        await assertUnseen();
+        const seq = await page.evaluate(() => {
+          const w = (window as any).workbench;
+          w.provider('retry', 'userPrompt', { text: 'pregunta previa' });
+          return w.provider('retry', 'item/agentMessage/delta', { itemId: 'm', delta: 'respuesta durante el fallo' });
+        });
+        // Wait for the global cursor to pass both rows while session_events still fails.
+        await page.waitForFunction(seq => Number(document.querySelector<HTMLElement>('#workbench')?.dataset.renderedSeq) >= seq, seq);
+        const entries = page.locator('.codex-conversation:visible .codex-conversation-entry pre');
+        assert.equal(await entries.count(), 0);
+        assert.ok(await composer.isDisabled());
+        const before = await reads();
+        if (mode === 'manual') {
+          // Only the click restores the fixture, so a timer cannot win the race.
+          await retry.evaluate(button => button.addEventListener('click', () => (window as any).workbench.restoreHistory(), { capture: true, once: true }));
+          await retry.click();
+        } else await page.evaluate(() => (window as any).workbench.restoreHistory());
+        await retry.waitFor({ state: 'hidden' });
+        assert.ok(await composer.isEnabled());
+        assert.ok(await reads() > before);
+        await assertUnseen();
+        // A new frameless finish on a focused, recovered pane would be marked automatically
+        // without the read-only visit. Wait for two status reads to cover a poll already in flight.
+        const polls = await page.evaluate(() => {
+          const w = (window as any).workbench;
+          w.finishTurn();
+          return w.calls.filter((op: string) => op === 'status').length;
+        });
+        await page.waitForFunction(n => (window as any).workbench.calls.filter((op: string) => op === 'status').length >= n + 2, polls);
+        await assertUnseen();
+        assert.deepEqual(await entries.allTextContents(), ['texto recuperado', 'pregunta previa', 'respuesta durante el fallo']);
+        assert.deepEqual(await page.evaluate(() => {
+          const w = (window as any).workbench;
+          return [w.calls.filter((op: string) => ['codex_resume', 'codex_turn', 'codex_permission', 'input', 'mark_seen'].includes(op)), w.unexpected];
+        }), [['codex_resume'], []]);
+      });
+
+      await t.test('Codex requires a native turn and continues only the verified generation', async () => {
+        const page = await open({ open: 1, closed: 0, nativeTurns: ['yes'],
+          history: [{ sessionId: 'no', kind: 'provider', data: JSON.stringify({ method: 'notice', params: { text: 'fila\u2028'.repeat(20) } }) }],
+          sessions: ['yes', 'no'].map(id => ({
+          id, title: id, cwd: '/synthetic/app', kind: 'codex', transport: 'app-server', status: 'interrupted',
+          codex: { generation: 4, nativeThreadId: 'thread-' + id, status: 'interrupted' },
+        })) });
+        const card = page.locator('.pane-recovery:visible');
+        await page.locator('#session-list .session-item[data-session-id="no"]').click();
+        await card.getByRole('button', { name: 'Empezar de nuevo aquí' }).waitFor();
+        assert.match(await card.innerText(), /turnos nativos/);
+        await card.locator('summary').click();
+        await card.locator('pre').filter({ hasText: 'fila' }).waitFor();
+        assert.equal(await card.locator('pre').textContent(), Array(12).fill('fila').join('\n'));
+        await page.locator('#session-list .session-item[data-session-id="yes"]').click();
+        const resume = card.getByRole('button', { name: 'Continuar conversación' });
+        await resume.waitFor();
+        assert.equal(await page.evaluate(() => (window as any).workbench.calls.includes('codex_resume')), false);
+        await resume.click();
+        await page.waitForFunction(() => (window as any).workbench.sessions.find((s: any) => s.id === 'yes').status === 'running' && !document.querySelector('.pane-recovery:not([hidden])'));
+        assert.equal(await paneSession(page), 'yes');
+        assert.deepEqual(await page.evaluate(() => {
+          const w = (window as any).workbench;
+          return [w.native.filter(([op]: string[]) => op === 'codex_resume'), w.calls.filter((op: string) => ['input', 'codex_turn', 'codex_permission'].includes(op)), w.unexpected];
+        }), [[['codex_resume', { id: 'yes', generation: 4 }]], [], []]);
+      });
+
       await t.test('the picker offers Abiertas (Sin confirmar marked), continuable Interrumpidas and «Nueva sesión…», most recent first; never a Terminada', async () => {
         const page = await open();
         assert.equal(await paneSession(page), 'open-0', 'the first Abierta opens first, as before 1.4.0');
@@ -59,7 +328,7 @@ try {
         const rows = await page.locator('.pane:nth-child(1) .session-picker-option').evaluateAll(nodes => nodes.map(node => (node as HTMLElement).dataset.sessionId));
         assert.deepEqual(rows, ['', 'custody', 'open-1', 'open-0', 'crash-claude', ':new']);
         const groups = await page.locator('.pane:nth-child(1) .session-picker-group').allTextContents();
-        assert.deepEqual(groups, ['Abiertas', 'Interrumpidas · se pueden continuar']);
+        assert.deepEqual(groups, ['Abiertas', 'Interrumpidas · revisar continuación']);
         assert.match(await page.locator('.pane:nth-child(1) [data-session-id="custody"] .session-picker-detail').textContent() ?? '', /Sin confirmar — ocupa plaza/);
         // Search keeps «Nueva sesión…» as the way out.
         await page.keyboard.type('nada coincide');
@@ -108,9 +377,9 @@ try {
         await page.locator('#session-list .session-item[data-session-id="crash-claude"]').click();
         assert.equal(await paneSession(page), 'crash-claude');
         const recovery = page.locator('.pane:nth-child(1) .pane-recovery');
-        await recovery.waitFor();
+        await recovery.getByRole('button', { name: 'Continuar conversación' }).waitFor();
         assert.equal(await recovery.locator('[data-recovery="primary"]').innerText(), 'Continuar conversación');
-        assert.match(await recovery.innerText(), /El runner se reinició/);
+        assert.match(await recovery.innerText(), /causa sin confirmar/);
         assert.equal(await focusIn(page), 'primary', 'the keyboard lands on the recovery, not on a dead terminal');
         await recovery.locator('[data-recovery="output"]').click();
         assert.equal(await recovery.getAttribute('data-folded'), 'true');
@@ -144,7 +413,7 @@ try {
         assert.equal(await page.evaluate(() => (document.querySelector('#session-list .session-item[data-session-id="never"]') as HTMLElement).dataset.attention), 'true', 'a failure still is');
         await page.locator('#session-list .session-item[data-session-id="shut-claude"]').click();
         const recovery = page.locator('.pane:nth-child(1) .pane-recovery');
-        await recovery.waitFor();
+        await recovery.getByRole('button', { name: 'Continuar conversación' }).waitFor();
         assert.match(await recovery.innerText(), /Interrumpida por apagado del runner/);
         assert.equal(await recovery.locator('[data-recovery="primary"]').innerText(), 'Continuar conversación');
         await page.locator('#session-list .session-item[data-session-id="never"]').click();

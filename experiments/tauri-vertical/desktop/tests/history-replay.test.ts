@@ -1,7 +1,7 @@
 /** Reading a session's saved history (1.4.4): page validity, which errors are retried, the tail answer and its line. Pure. */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { historyPageLimit, historyProgress, historyTailBytes, loadAllColumn, mebibytes, omittedLine, parseTailStart, tailOmits, transientHistoryError, validArchivePage } from '../src/history-replay.ts';
+import { cancelledHistoryRead, readHistoryPage, historyExcerpt, historyPageLimit, historyProgress, historyTailBytes, loadAllColumn, mebibytes, omittedLine, parseTailStart, tailOmits, transientHistoryError, validArchivePage } from '../src/history-replay.ts';
 import { TerminalStreamCursor, type TerminalFrame } from '../src/terminal-stream.ts';
 
 test('pages stay within the bridge and runner limits; the tail size is within the bridge range', () => {
@@ -62,3 +62,96 @@ test('a tail replay starts at a later frame without a hole; a later jump is stil
   await cursor.consume('g', [out(510)], consumer);
   assert.equal(gaps, 1, 'only the first frame of the tail is expected');
 });
+
+test('local excerpt bounds rows scanned and displayed, preserves order and strips controls', () => {
+  const rows = Array.from({ length: 18 }, (_, i) => String(18 - i));
+  assert.equal(historyExcerpt(['', '', ...rows]), rows.slice(0, 12).reverse().join('\n'));
+  assert.equal(historyExcerpt(['😀' + 'a'.repeat(1199)]), 'a'.repeat(1199));
+  assert.equal(historyExcerpt(['abc\x00\u202edef', '<html>']), '<html>\nabcdef');
+  assert.equal(historyExcerpt([]), '');
+  function *empty() { for (let i = 0; i < 256; i++) yield ''; throw Error('unbounded scan'); }
+  assert.equal(historyExcerpt(empty()), '');
+});
+
+test('excerpt counts Unicode separators, lone CR and CRLF as individual line breaks', () => {
+  const rows = Array.from({ length: 20 }, (_, i) => 'fila ' + i);
+  for (const separator of ['\u2028', '\u2029', '\r', '\r\n']) {
+    assert.equal(historyExcerpt([rows.join(separator)]), rows.slice(-12).join('\n'));
+    assert.equal(historyExcerpt(['última', rows.join(separator)]), [...rows.slice(-11), 'última'].join('\n'));
+  }
+});
+
+for (const [origin, closed, change] of [
+  ['selection', false, { selected: false }],
+  ['selection', true, { selected: false }],
+  ['selection', false, { closed: true }],
+  ['selection', false, { generation: 2 }],
+  ['background', false, { closed: true }],
+  ['background', false, { generation: 2 }],
+] as const) {
+  test(`session_events drops a ${origin} retry (closed=${closed}) after ${JSON.stringify(change)}`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const target = { selected: origin === 'selection', closed, generation: 1 };
+    let calls = 0;
+    const pending = new Set<() => void>();
+    const page = readHistoryPage(async () => {
+      if (++calls === 1) throw new Error('Runner no respondió a tiempo');
+      return { events: [], hasMore: false };
+    }, () => ({ ...target }), () => false, pending, origin);
+    await Promise.resolve();
+    assert.equal(calls, 1);
+    assert.equal(pending.size, 1);
+    Object.assign(target, change);
+    if ('selected' in change) {
+      for (const check of pending) check();
+      target.selected = true;
+    }
+    t.mock.timers.tick(500);
+    const result = await page;
+    assert.equal(calls, 1);
+    assert.equal(result, cancelledHistoryRead);
+    assert.equal(pending.size, 0);
+  });
+}
+
+test('session_events retries the same selected excerpt after 500 ms', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = new Set<() => void>();
+  let calls = 0;
+  const rows = { events: [], hasMore: false };
+  const page = readHistoryPage(async () => {
+    if (++calls === 1) throw new Error('Runner no disponible');
+    return rows;
+  }, () => ({ selected: true, closed: true, generation: 1 }), () => false, pending, 'selection');
+  await Promise.resolve();
+  t.mock.timers.tick(499);
+  await Promise.resolve();
+  assert.equal(calls, 1);
+  t.mock.timers.tick(1);
+  assert.equal(await page, rows);
+  assert.equal(calls, 2);
+  assert.equal(pending.size, 0);
+});
+
+for (const failures of [1, 4]) {
+  test(`session_events retries unselected live backfill with ${failures} transient failures`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const pending = new Set<() => void>();
+    let calls = 0;
+    const rows = { events: [], hasMore: false };
+    const page = readHistoryPage(async () => {
+      if (++calls <= failures) throw new Error('Runner no respondió a tiempo');
+      return rows;
+    }, () => ({ selected: false, closed: false, generation: 1 }), () => false, pending, 'background');
+    for (const delay of [500, 1500, 3000].slice(0, failures)) {
+      await Promise.resolve();
+      assert.equal(pending.size, 1);
+      t.mock.timers.tick(delay);
+      await Promise.resolve();
+    }
+    if (failures === 1) assert.equal(await page, rows);
+    else await assert.rejects(page, /Runner no respondió a tiempo/);
+    assert.equal(calls, failures === 1 ? 2 : 4);
+    assert.equal(pending.size, 0);
+  });
+}
