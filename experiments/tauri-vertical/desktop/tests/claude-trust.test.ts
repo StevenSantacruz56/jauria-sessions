@@ -7,6 +7,7 @@ test('Claude warning distinguishes an untrusted folder from an unconfirmed one',
   assert.match(trustNotice('claude', 'unknown')!, /No se pudo confirmar la confianza/);
   assert.equal(trustNotice('claude', 'trusted'), null);
   assert.equal(trustNotice('codex', 'untrusted'), null);
+  assert.equal(trustNotice('claude', 'session'), null, 'the home folder asks in the terminal: no warning');
 });
 
 test('native trust lookup caches reads and treats an absent command as unknown', async () => {
@@ -17,6 +18,8 @@ test('native trust lookup caches reads and treats an absent command as unknown',
   assert.equal(lookup.value('/work'), 'untrusted');
   assert.equal(await lookup.check('/old'), 'unknown');
   assert.deepEqual(reads, ['/work', '/old']);
+  const home = createClaudeTrustLookup(async () => 'session', () => {});
+  assert.equal(await home.check('/home'), 'session', 'the home folder state reaches the window');
   assert.equal(paints, 2);
 });
 

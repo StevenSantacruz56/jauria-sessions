@@ -1,7 +1,8 @@
-export type ClaudeTrust = 'trusted' | 'untrusted' | 'unknown';
+/** `session`: the home folder, where Claude asks at every launch and never saves trust. */
+export type ClaudeTrust = 'trusted' | 'untrusted' | 'unknown' | 'session';
 
 export function trustNotice(kind: string | null, trust: ClaudeTrust): string | null {
-  if (kind !== 'claude' || trust === 'trusted') return null;
+  if (kind !== 'claude' || trust === 'trusted' || trust === 'session') return null;
   return trust === 'untrusted'
     ? 'Claude no confía en esta carpeta; su statusLine puede no funcionar.'
     : 'No se pudo confirmar la confianza de Claude en esta carpeta; su statusLine puede no funcionar.';
@@ -22,7 +23,7 @@ export function createClaudeTrustLookup(read: (cwd: string) => Promise<unknown>,
     },
     check(cwd: string): Promise<ClaudeTrust> {
       const existing = pending.get(cwd); if (existing) return existing;
-      const task = read(cwd).then(value => value === 'trusted' || value === 'untrusted' ? value : 'unknown', () => 'unknown' as ClaudeTrust)
+      const task = read(cwd).then(value => value === 'trusted' || value === 'untrusted' || value === 'session' ? value : 'unknown', () => 'unknown' as ClaudeTrust)
         .then(value => { values.set(cwd, value); pending.delete(cwd); changed(); return value; });
       pending.set(cwd, task); return task;
     },

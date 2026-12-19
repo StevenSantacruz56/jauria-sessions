@@ -3,23 +3,35 @@ use std::{fs, path::Path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Trust { Trusted, Untrusted, Unknown }
+pub enum Trust { Trusted, Untrusted, Unknown, Session }
 
-fn from_json(json: &str, cwd: &Path) -> Trust {
+fn flag(projects: &Value, path: &Path) -> Option<bool> {
+    projects.get(path.to_string_lossy().as_ref())
+        .and_then(|v| v.get("hasTrustDialogAccepted")).and_then(Value::as_bool)
+}
+
+/// Mirrors Claude Code: a folder is trusted when it or any parent was accepted. The home
+/// folder is never saved as trusted (Claude asks at every launch there), so it is
+/// `Session`: the person answers in the terminal and no warning is needed.
+fn from_json(json: &str, cwd: &Path, home: Option<&Path>) -> Trust {
     let Ok(value) = serde_json::from_str::<Value>(json) else { return Trust::Unknown };
-    match value.get("projects").and_then(|v| v.get(cwd.to_string_lossy().as_ref()))
-        .and_then(|v| v.get("hasTrustDialogAccepted")).and_then(Value::as_bool) {
-        Some(true) => Trust::Trusted,
+    let projects = value.get("projects").cloned().unwrap_or(Value::Null);
+    if cwd.ancestors().any(|p| flag(&projects, p) == Some(true)) { return Trust::Trusted; }
+    if home == Some(cwd) { return Trust::Session; }
+    match flag(&projects, cwd) {
         Some(false) => Trust::Untrusted,
-        None => Trust::Unknown,
+        _ => Trust::Unknown,
     }
 }
 
 pub fn read(home: &Path, cwd: &Path) -> Trust {
     let Ok(cwd) = fs::canonicalize(cwd) else { return Trust::Unknown };
     if !cwd.is_dir() { return Trust::Unknown; }
-    let Ok(json) = fs::read_to_string(home.join(".claude.json")) else { return Trust::Unknown };
-    from_json(&json, &cwd)
+    let home_real = fs::canonicalize(home).ok();
+    let Ok(json) = fs::read_to_string(home.join(".claude.json")) else {
+        return if home_real.as_deref() == Some(cwd.as_path()) { Trust::Session } else { Trust::Unknown };
+    };
+    from_json(&json, &cwd, home_real.as_deref())
 }
 
 #[cfg(test)]
@@ -49,6 +61,15 @@ mod tests {
         fs::write(&config, "{").unwrap();
         assert_eq!(read(&root, &root.join("folder")), Trust::Unknown);
         fs::remove_file(&config).unwrap();
+        assert_eq!(read(&root, &root.join("folder")), Trust::Unknown);
+        // A parent accepted in Claude covers its subfolders, as Claude Code does.
+        fs::create_dir_all(root.join("folder/sub")).unwrap();
+        write_flag(serde_json::json!({"hasTrustDialogAccepted": true}));
+        assert_eq!(read(&root, &root.join("folder/sub")), Trust::Trusted);
+        // The home folder is asked at every launch and never saved: no warning.
+        let home_key = fs::canonicalize(&root).unwrap().to_string_lossy().to_string();
+        fs::write(&config, serde_json::json!({"projects": {home_key: {"hasTrustDialogAccepted": false}}}).to_string()).unwrap();
+        assert_eq!(read(&root, &root), Trust::Session);
         assert_eq!(read(&root, &root.join("folder")), Trust::Unknown);
         fs::remove_dir_all(&root).unwrap();
     }
