@@ -20,7 +20,7 @@ impl Initial {
         runner.authorized(&self.scope,|grant|{
                 let mut db=runner.db.lock().unwrap();
                 let current=grant.directory(&db.0,&runner.data_dir,&self.cwd,runner.settings.limit())?;
-                ensure!(current.identity()?==self.directory.identity()?,"Cambió la carpeta");
+                ensure!(current.root()==self.directory.root() && current.identity()?==self.directory.identity()?,"Cambió la carpeta");
                 db.insert_reserved(session,true,false,|tx|self.reserve(tx))
             })
     }
@@ -28,8 +28,10 @@ impl Initial {
     fn reserve(&self,db:&rusqlite::Connection) -> Result<()> {
         let id=self.command["sessionId"].as_str().unwrap();
         db.execute("INSERT INTO orchestration_links VALUES(?1,?2,?2,'codex',?3,unixepoch())",params![id,self.scope.parent,self.cwd.to_str()])?;
-        db.execute("INSERT INTO orchestration_launches VALUES(?,?,?,?,?,1,?,?,?,'reserved',unixepoch(),unixepoch())",
-            params![self.operation,self.scope.parent,self.key,self.digest,id,self.command["commandId"].as_str(),self.command["turnId"].as_str(),self.command["attemptId"].as_str()])?;
+        let (root,(rd,ri))=self.directory.root();
+        let (cd,ci)=self.directory.identity()?;
+        db.execute("INSERT INTO orchestration_launches VALUES(?,?,?,?,?,1,?,?,?,'reserved',unixepoch(),unixepoch(),?,?,?,?,?)",
+            params![self.operation,self.scope.parent,self.key,self.digest,id,self.command["commandId"].as_str(),self.command["turnId"].as_str(),self.command["attemptId"].as_str(),root.to_str(),rd,ri,cd,ci])?;
         Ok(())
     }
 
@@ -37,9 +39,7 @@ impl Initial {
     pub fn check(&self) -> Result<()> {
         let runner=self.owner.upgrade().context("Runner cerrado")?;
         runner.authorized(&self.scope,|grant|{
-                let root=Path::new(grant.scope().1);
-                ensure!(Directory::open(root,&self.cwd)?.identity()?==self.directory.identity()?,"Cambió la carpeta");
-                Ok(())
+                grant.check_directory(&self.directory,&self.cwd)
             })
     }
 
@@ -135,7 +135,10 @@ impl Runner {
         let listener=UnixListener::bind(&socket)?;
         let handle=self.data_dir.join(format!("launch-{name}.json"));
         let mut file=OpenOptions::new().create_new(true).write(true).mode(0o600).open(&handle)?;
-        let channel=Channel{runner:std::env::current_exe()?,handle,socket};
+        let runner=std::env::current_exe()?;
+        #[cfg(test)]
+        let runner=if self.test_provider.is_some(){runner.parent().unwrap().parent().unwrap().join("aw-runner")}else{runner};
+        let channel=Channel{runner,handle,socket};
         listener.set_nonblocking(true)?;
         let mut bytes=[0u8;32];File::open("/dev/urandom")?.read_exact(&mut bytes)?;
         let credential=STANDARD.encode(bytes);

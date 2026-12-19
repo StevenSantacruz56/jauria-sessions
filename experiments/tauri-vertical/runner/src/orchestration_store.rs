@@ -78,6 +78,8 @@ CREATE TABLE orchestration_launches(
  command_id TEXT NOT NULL UNIQUE, turn_id TEXT NOT NULL UNIQUE, attempt_id TEXT NOT NULL UNIQUE,
  state TEXT NOT NULL CHECK(state IN ('reserved','starting','submitted','failed','unknown')),
  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+ root_cwd TEXT NOT NULL, root_dev INTEGER NOT NULL, root_ino INTEGER NOT NULL,
+ cwd_dev INTEGER NOT NULL, cwd_ino INTEGER NOT NULL,
  UNIQUE(parent_id,idempotency_key));";
 
 pub fn validate_launches(db:&Connection)->Result<()> {

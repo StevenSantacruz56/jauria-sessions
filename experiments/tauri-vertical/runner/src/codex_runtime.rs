@@ -120,11 +120,12 @@ fn servers(v: &Value, disabled: bool, pulso: Option<&crate::pulso_mcp_config::Pu
 }
 fn spawn(admission: &Mutex<()>, control: &Control, cwd: &std::path::Path,
     names: Option<&[String]>, pulso: Option<&crate::pulso_mcp_config::PulsoMcp>,
-    channel:Option<&crate::orchestration_mcp_config::Channel>,initial:Option<&crate::runner::runner_launch::Initial>) -> Result<Process> {
+    channel:Option<&crate::orchestration_mcp_config::Channel>,initial:Option<&crate::runner::runner_launch::Initial>,dir:Option<&crate::orchestration::Directory>) -> Result<Process> {
     let _guard = lock(admission)?;
     ensure!(!control.stop.load(Ordering::Acquire), "Actor stopped before fork");
     if let Some(i)=initial {i.check()?;}
-    let process=Process::codex(cwd,names.unwrap_or_default(),pulso,channel,initial.map(|i|&i.directory))?;
+    if let Some(d)=dir {d.check(cwd)?;}
+    let process=Process::codex(cwd,names.unwrap_or_default(),pulso,channel,dir)?;
     control.pid.store(process.pid(), Ordering::Release);
     Ok(process)
 }
@@ -453,12 +454,15 @@ impl Actor<'_> {
 
 pub fn run(db: Arc<Mutex<Store>>, admission: Arc<Mutex<()>>, control: Control,
     rx: Receiver<Intent>, session_id: String, cwd: PathBuf, pulso: Option<crate::pulso_mcp_config::PulsoMcp>,
-    channel:Option<crate::orchestration_mcp_config::Channel>,initial:Option<crate::runner::runner_launch::Initial>) -> Result<()> {
+    channel:Option<crate::orchestration_mcp_config::Channel>,initial:Option<crate::runner::runner_launch::Initial>,
+    resumed:Option<crate::orchestration::Directory>) -> Result<()> {
     let deadline = Instant::now()+Duration::from_secs(20);
     let mut process: Option<Process> = None;
     let mut wait_confirmed = true;
     let mut thread_requested=false;
     let result = (|| -> Result<()> {
+        let dir=initial.as_ref().map(|i|&i.directory).or(resumed.as_ref());
+        ensure!(control.orchestrated_child==dir.is_some(),"Falta el descriptor de la hija");
         ensure!(control.generation > 0, "Invalid generation");
         let version = match Process::installed_version_with_control(&admission,&control.stop) {
             Ok(version) => version,
@@ -467,7 +471,7 @@ pub fn run(db: Arc<Mutex<Store>>, admission: Arc<Mutex<()>>, control: Control,
             Err(error) => { wait_confirmed = false; return Err(error); }
         };
         ensure!(version == codec::PROTOCOL_VERSION, "Codex version must be 0.167.1");
-        process = Some(spawn(&admission,&control,&cwd,None,None,None,initial.as_ref())?);
+        process = Some(spawn(&admission,&control,&cwd,None,None,None,initial.as_ref(),dir)?);
         let p = process.as_mut().unwrap();
         initialize(p,&control,deadline)?;
         let config_params = json!({"cwd":cwd.to_str().context("Non UTF-8 cwd")?,"includeLayers":false});
@@ -477,21 +481,32 @@ pub fn run(db: Arc<Mutex<Store>>, admission: Arc<Mutex<()>>, control: Control,
         ensure!(wait_confirmed, "Bootstrap cleanup uncertain");
         process = None;
         ensure!(Instant::now() < deadline, "Boot deadline expired");
-        process = Some(spawn(&admission,&control,&cwd,Some(&names),pulso.as_ref(),channel.as_ref(),initial.as_ref())?);
+        process = Some(spawn(&admission,&control,&cwd,Some(&names),pulso.as_ref(),channel.as_ref(),initial.as_ref(),dir)?);
         let p = process.as_mut().unwrap(); initialize(p,&control,deadline)?;
         let account = boot_rpc(p,&control,deadline,2,"account/read",json!({}))?;
         ensure!(account.pointer("/account/type").and_then(Value::as_str) == Some("chatgpt"), "Native ChatGPT authentication required");
         drop(account);
         servers(&boot_rpc(p,&control,deadline,3,"config/read",config_params)?,true,pulso.as_ref(),channel.as_ref())?;
-        if let Some(i)=&initial {let _gate=lock(&admission)?;i.check()?;}
         let session = ledger::get_session(&lock(&db)?.0,&session_id)?;
         ensure!(session["generation"] == control.generation, "Stale connection generation");
         let mut params = json!({"cwd":cwd.to_str().context("Non UTF-8 cwd")?,"approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":"workspace-write"});
         let resume = session["nativeThreadId"].as_str().filter(|s| !s.is_empty());
         ensure!(resume==control.thread.get().map(String::as_str),"Codex thread changed before boot");
         if let Some(thread) = resume { params["threadId"] = json!(thread); params["excludeTurns"] = json!(true); }
+        let watch=if let Some(d)=dir {
+            let _gate=lock(&admission)?;
+            if let Some(i)=&initial {i.check()?;}
+            let watch=d.watch(&cwd)?;
+            d.check_provider(p.pid(),&cwd)?;
+            watch.check()?;
+            // Resolve relative to the verified fchdir, never reopen the supplied absolute path.
+            params["cwd"]=json!(".");
+            Some(watch)
+        }else{None};
         thread_requested=true;
         let reply = boot_rpc(p,&control,deadline,4,if resume.is_some(){"thread/resume"}else{"thread/start"},params)?;
+        if let Some(d)=dir {d.check_provider(p.pid(),&cwd)?;}
+        if let Some(w)=&watch {w.check()?;}
         ensure!(reply["modelProvider"]=="openai" && reply["approvalsReviewer"]=="user" && reply["approvalPolicy"]=="on-request" && reply["sandbox"]["type"]=="workspaceWrite" && reply["sandbox"]["networkAccess"]==false,"Native provider or permission policy differs from approved configuration");
         verify_local_environment(&reply,&cwd)?;
         if control.orchestrated_child{
@@ -507,9 +522,16 @@ pub fn run(db: Arc<Mutex<Store>>, admission: Arc<Mutex<()>>, control: Control,
         let rows=archived_rows(&*lock(&db)?,&session_id)?;
         let mut actor=Actor { db:&db, control:&control, sid:&session_id, thread, next:4, pending:HashMap::new(),retired_interrupts:HashSet::new(),
             approvals:HashMap::new(), turn:None, rows, deltas_dropped:false };
+        if let Some(d)=dir {d.check_provider(p.pid(),&cwd)?;}
+        if let Some(w)=&watch {w.check()?;}
         if let Some(initial)=initial{
-            initial.submit(&control,|intent|actor.intent(p,intent))?;
+            initial.submit(&control,|intent|{
+                if let Some(w)=&watch {w.check()?;}
+                actor.intent(p,intent)
+            })?;
         }else{control.ready.store(true,Ordering::Release);}
+        drop(watch);
+        drop(resumed);
         let pumped=actor.pump(p,&rx);
         control.ready.store(false,Ordering::Release);pumped
     })();
@@ -724,7 +746,7 @@ mod tests {
         assert_eq!(ledger::get_turn(&lock(&db).unwrap().0,"t").unwrap()["status"],"cancel_requested");
         assert!(a.turn.as_ref().unwrap().cancelled && !a.turn.as_ref().unwrap().interrupt_sent);
         c.stop.store(true,Ordering::Release);
-        assert!(spawn(&Mutex::new(()),&c,std::path::Path::new("/"),None,None,None,None).is_err());
+        assert!(spawn(&Mutex::new(()),&c,std::path::Path::new("/"),None,None,None,None,None).is_err());
     }
     #[test] fn row_limit_drops_only_streaming_deltas_with_one_notice() {
         let (db,c,id)=fixture(); let mut a=actor(&db,&c,id); a.bind("native").unwrap();

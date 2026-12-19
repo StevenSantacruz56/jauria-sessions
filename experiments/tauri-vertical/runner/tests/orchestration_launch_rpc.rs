@@ -35,7 +35,7 @@ fn fixture() -> Result<(tempfile::TempDir,Store,Authority)> {
 fn reserve(db:&mut Store,root:&Path,child:&str) -> Result<()> {
     db.insert_reserved(&session(child,root),true,false,|tx|{
             tx.execute("INSERT INTO orchestration_links VALUES(?,'parent','parent','codex',?,1)",[Some(child),root.to_str()])?;
-            tx.execute("INSERT INTO orchestration_launches VALUES(?1,'parent','key',?2,?1,1,'cmd','turn','attempt','reserved',1,1)",[child,&"0".repeat(64)])?;
+            tx.execute("INSERT INTO orchestration_launches VALUES(?1,'parent','key',?2,?1,1,'cmd','turn','attempt','reserved',1,1,'/',0,0,0,0)",[child,&"0".repeat(64)])?;
             Ok(())
         })?;
     Ok(())

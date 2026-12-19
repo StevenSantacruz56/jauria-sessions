@@ -140,13 +140,22 @@ impl Runner {
         if resume.is_none(){if let Some(old)=self.db.lock().unwrap().session(id)?{ensure!(old["kind"]=="codex" && old["transport"]=="app-server" && old["title"]==args["title"] && old["cwd"]==args["cwd"],"El ID tiene otro contenido");return Ok(old);}}
         let cwd=fs::canonicalize(args["cwd"].as_str().context("Selecciona una carpeta")?)?;
         ensure!(cwd.is_dir() && cwd.to_str()==args["cwd"].as_str(),"Selecciona una carpeta canónica existente");
-        let workspace=if let Some(i)=&initial {
-            inspect_git(&cwd,Some(&i.directory))?.unwrap_or_else(||cwd.clone())
-        }else{workspace_for(&cwd)?};
-        let db=self.db.lock().unwrap();let others=db.sessions_with_live(&self.terminal_streams.sessions())?.into_iter().filter(|s|s["id"]!=id).collect::<Vec<_>>();
+        let db=self.db.lock().unwrap();
         let links=crate::orchestration_store::links(&db.0)?;
         let parent=initial.as_ref().map(|i|i.parent()).or_else(||links.iter().find(|l|l["id"]==id).and_then(|l|l["parentId"].as_str()));
         let child=parent.is_some();
+        drop(db);
+        let resumed=if let (Some(parent),None)=(parent,initial.as_ref()){
+            ensure!(resume.is_some(),"La hija ya está vinculada");
+            let active_limit=self.authority.lock().unwrap().active_limit(parent);
+            let db=self.db.lock().unwrap();
+            Some(crate::orchestration::resume_directory(&db.0,&self.data_dir,id,&cwd,self.settings.limit(),active_limit)?)
+        }else{None};
+        let workspace=if let Some(dir)=initial.as_ref().map(|i|&i.directory).or(resumed.as_ref()){
+            inspect_git(&cwd,Some(dir))?.unwrap_or_else(||cwd.clone())
+        }else{workspace_for(&cwd)?};
+        let db=self.db.lock().unwrap();
+        let others=db.sessions_with_live(&self.terminal_streams.sessions())?.into_iter().filter(|s|s["id"]!=id).collect::<Vec<_>>();
         if !child {self.admissions.lock().unwrap().verify(&self.data_dir,id,false)?;}
         // A confirmed family may share its worktree. All unrelated writers
         // and verification jobs retain their original exclusion.
@@ -203,7 +212,7 @@ impl Runner {
             Some(c)
         };
         #[cfg(test)]
-        if let Some(i)=initial {
+        if self.test_provider.is_none() && let Some(i)=initial {
             ensure!(channel.is_none() && pulso_mcp.is_none(),"La hija heredó un canal");
             self.pending_launches.lock().unwrap().push(i);
             return self.db.lock().unwrap().session(id)?.context("Hija ausente")
@@ -215,8 +224,12 @@ impl Runner {
         let owner=self.clone();let sid=id.to_owned();
         let root=cwd.clone();
         let worker_done=done.clone();
+        #[cfg(test)]
+        let provider=self.test_provider.clone();
         let worker=thread::Builder::new().name("jauria-codex".into()).spawn(move||{
-            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||codex_runtime::run(owner.db.clone(),owner.mutations.clone(),worker_control,rx,sid.clone(),cwd,pulso_mcp,channel,initial)));
+            #[cfg(test)]
+            crate::codex_transport::TEST_PROVIDER.set(provider);
+            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||codex_runtime::run(owner.db.clone(),owner.mutations.clone(),worker_control,rx,sid.clone(),cwd,pulso_mcp,channel,initial,resumed)));
             if let Some(pulso)=&owner.pulso {let _=pulso.revoke_session(&sid);}
             if !matches!(result,Ok(Ok(()))){
                 let mut db=owner.db.lock().unwrap();

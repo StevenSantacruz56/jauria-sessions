@@ -599,4 +599,143 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn launch_rejects_replaced_root_even_with_original_subdirectory()->Result<()> {
+        let (_tmp,r)=fixture()?;
+        let _worker=codex(&r,"a")?;
+        fs::create_dir(r.data_dir.join("sub"))?;
+        *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+        rpc(&r,"orchestration_set",args(&r,"a",true))?;
+        let scope=runner_launch::Scope{parent:"a".into(),generation:format!("{}:1",r.generation),epoch:1};
+        r.restricted(&scope,"orchestration_launch",&json!({"provider":"codex","cwd":"sub","title":"Tarea","prompt":"fixture","idempotencyKey":"one"}))?;
+        let initial=r.pending_launches.lock().unwrap().pop().unwrap();
+        initial.check()?;
+        let old=r.data_dir.with_extension("old");
+        fs::rename(&r.data_dir,&old)?;
+        fs::create_dir(&r.data_dir)?;
+        fs::rename(old.join("sub"),r.data_dir.join("sub"))?;
+        assert!(initial.check().unwrap_err().to_string().contains("raíz"));
+        Ok(())
+    }
+
+    #[cfg(target_os="macos")]
+    mod transport {
+        use super::*;
+        fn wait(mut ready:impl FnMut()->bool)->Result<()>{
+            let end=Instant::now()+Duration::from_secs(12);
+            while !ready(){
+                ensure!(Instant::now()<end,"Tiempo agotado en el proveedor simulado");
+                thread::sleep(Duration::from_millis(15));
+            }
+            Ok(())
+        }
+        struct Harness {
+            tmp:tempfile::TempDir,
+            runner:Arc<Runner>,
+            stub_parent:Option<std::sync::mpsc::Sender<()>>,
+        }
+        impl Drop for Harness {
+            fn drop(&mut self){self.stub_parent.take();self.runner.cleanup_owned();}
+        }
+        fn start(stdio:bool)->Result<Harness>{
+            let (tmp,mut r)=fixture()?;
+            let home=tmp.path().canonicalize()?;
+            let provider=home.join("provider");
+            fs::write(&provider,include_str!("../tests/fixtures/orchestration_provider.py"))?;
+            fs::set_permissions(&provider,fs::Permissions::from_mode(0o700))?;
+            Arc::get_mut(&mut r).unwrap().test_provider=Some(provider);
+            r.settings.set_limit(4)?;
+            *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+            let mut h=Harness{tmp,runner:r,stub_parent:None};
+            let r=&h.runner;
+            let root=if stdio {home.join("root")}else{r.data_dir.clone()};
+            for name in ["a","b"] {fs::create_dir_all(root.join(name))?;}
+            if !stdio {
+                let tx=codex(r,"parent")?;
+                rpc(r,"orchestration_set",args(r,"parent",true))?;
+                h.stub_parent=Some(tx);return Ok(h)
+            }
+            rpc(r,"start_codex",json!({"id":"parent","title":"Test","kind":"codex","cwd":root,"rows":24,"cols":80}))?;
+            wait(||r.codex_jobs.lock().unwrap()["parent"].control.ready.load(Ordering::Acquire))?;
+            rpc(r,"orchestration_set",args(r,"parent",true))?;
+            Ok(h)
+        }
+        fn launch(h:&Harness,name:&str)->Result<String>{
+            if h.stub_parent.is_some(){
+                let scope=runner_launch::Scope{parent:"parent".into(),generation:format!("{}:1",h.runner.generation),epoch:1};
+                let receipt=h.runner.restricted(&scope,"orchestration_launch",&json!({"provider":"codex","cwd":name,"title":name,"prompt":"fixture","idempotencyKey":name}))?;
+                return Ok(receipt["sessionId"].as_str().unwrap().into())
+            }
+            let home=h.tmp.path();
+            fs::write(home.join(format!("go-{name}")),"")?;
+            let receipt=home.join(format!("receipt-{name}"));
+            wait(||receipt.exists())?;
+            let id=fs::read_to_string(receipt)?;
+            ensure!(id!="denied","MCP rechazado");
+            Ok(id)
+        }
+        #[test]
+        fn launch_stdio_native_turn()->Result<()>{
+            let h=start(true)?;
+            let id=launch(&h,"a")?;
+            wait(||h.runner.codex_jobs.lock().unwrap().get(&id).is_some_and(|j|j.control.ready.load(Ordering::Acquire)))?;
+            assert!(h.tmp.path().join("sent-a").exists());
+            Ok(())
+        }
+        #[test]
+        fn launch_worker_resume_quota_and_identity()->Result<()>{
+            let h=start(false)?;
+            let r=&h.runner;
+            let id=launch(&h,"a")?;
+            let ready=||r.codex_jobs.lock().unwrap().get(&id).is_some_and(|j|j.control.ready.load(Ordering::Acquire));
+            wait(||ready() || r.codex_jobs.lock().unwrap()[&id].worker.is_finished())?;
+            assert!(ready(),"{}",r.db.lock().unwrap().session(&id)?.unwrap()["detail"]["reason"]);
+            assert!(h.tmp.path().join("sent-a").exists());
+            let stop=|sid:&str|->Result<()>{
+                r.stop_codex(sid,1)?;
+                wait(||r.codex_jobs.lock().unwrap()[sid].worker.is_finished())
+            };
+            stop(&id)?;
+            let resume=||rpc(r,"codex_resume",json!({"id":id,"generation":1}));
+            let b=launch(&h,"b")?;
+            wait(||h.tmp.path().join("sent-b").exists())?;
+            assert!(resume().unwrap_err().to_string().contains("Cuota"));
+            stop(&b)?;
+            let a=h.tmp.path().join("data/a");
+            let old=a.with_extension("old");
+            fs::rename(&a,&old)?;
+            fs::create_dir(&a)?;
+            assert!(resume().unwrap_err().to_string().contains("carpeta original"));
+            fs::remove_dir(&a)?;
+            fs::rename(old,a)?;
+            resume()?;
+            wait(||ready() || r.codex_jobs.lock().unwrap()[&id].worker.is_finished())?;
+            assert!(ready(),"{}",r.db.lock().unwrap().session(&id)?.unwrap()["detail"]["reason"]);
+            Ok(())
+        }
+        #[test]
+        fn launch_worker_wrong_process_cwd_denies_thread()->Result<()>{
+            let h=start(false)?;
+            fs::write(h.tmp.path().join("chdir"),"")?;
+            let id=launch(&h,"a")?;
+            wait(||h.runner.codex_jobs.lock().unwrap()[&id].worker.is_finished())?;
+            assert!(!h.tmp.path().join("thread-request").exists());
+            let session=h.runner.db.lock().unwrap().session(&id)?.unwrap();
+            assert_eq!(session["detail"]["reason"],"Codex cambió de carpeta");
+            Ok(())
+        }
+        #[test]
+        fn launch_worker_transient_swap_denies_turn()->Result<()>{
+            let h=start(false)?;
+            fs::write(h.tmp.path().join("swap"),"")?;
+            let id=launch(&h,"a")?;
+            wait(||h.runner.codex_jobs.lock().unwrap()[&id].worker.is_finished())?;
+            assert!(h.tmp.path().join("swapped").exists());
+            assert!(!h.tmp.path().join("sent-a").exists());
+            let session=h.runner.db.lock().unwrap().session(&id)?.unwrap();
+            assert!(session["detail"]["reason"].as_str().unwrap_or_default().contains("Cambió la ruta"));
+            Ok(())
+        }
+    }
 }

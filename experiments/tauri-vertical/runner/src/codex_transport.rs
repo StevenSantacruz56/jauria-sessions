@@ -10,6 +10,16 @@ use std::{io::{self, Read, Write}, os::{fd::AsRawFd, unix::process::CommandExt},
 use crate::process_custody::{Owned, identity, tool_path, survivors};
 use crate::codex_protocol::{Incoming,parse_line};
 
+#[cfg(test)]
+thread_local! {
+    pub static TEST_PROVIDER: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+fn provider_command()->Command{
+    #[cfg(test)]
+    if let Some(path)=TEST_PROVIDER.with_borrow(Clone::clone){return Command::new(path)}
+    Command::new("/opt/homebrew/bin/codex")
+}
+
 const LINE_LIMIT:usize=1024*1024;
 const WRITE_LIMIT:usize=256*1024;
 
@@ -33,7 +43,7 @@ impl Process {
         channel:Option<&crate::orchestration_mcp_config::Channel>,dir:Option<&crate::orchestration::Directory>)->Result<Self>{
         ensure!(servers.len()<=64,"Too many configured MCP servers for this adapter");
         let (home,user)=identity()?;
-        let mut command=Command::new("/opt/homebrew/bin/codex");
+        let mut command=provider_command();
         command.args(["--disable","daemon_auto_start","--disable","apps","--disable","plugins","--disable","hooks","--disable","skill_mcp_dependency_install","app-server","--stdio"])
             .env_clear().env("HOME",&home).env("USER",&user).env("LOGNAME",&user)
             .env("PATH",tool_path(&home)?).env("LANG","C").env("TERM","dumb");
@@ -63,7 +73,7 @@ impl Process {
     pub fn installed_version()->Result<String>{Self::version_controlled(None)}
     pub fn installed_version_with_control(gate:&std::sync::Mutex<()>,stop:&std::sync::atomic::AtomicBool)->Result<String>{Self::version_controlled(Some((gate,stop)))}
     fn version_controlled(control:Option<(&std::sync::Mutex<()>,&std::sync::atomic::AtomicBool)>)->Result<String>{
-        let (home,user)=identity()?;let mut command=Command::new("/opt/homebrew/bin/codex");
+        let (home,user)=identity()?;let mut command=provider_command();
         command.arg("--version").env_clear().env("HOME",&home).env("USER",&user).env("PATH",tool_path(&home)?).env("LANG","C");
         let mut process={
             let _guard=control.map(|(gate,_)|gate.lock().map_err(|_|anyhow::anyhow!("Version launch gate unavailable"))).transpose()?;

@@ -255,6 +255,7 @@ pub struct Runner {
     confirmation: Mutex<()>,
     authority: Mutex<crate::orchestration::Authority>,
     admissions: Mutex<crate::orchestration::Admissions>,
+    #[cfg(test)] test_provider:Option<PathBuf>,
     #[cfg(test)] pending_launches: Mutex<Vec<runner_launch::Initial>>,
     #[cfg(test)] test_dialog: Mutex<Box<dyn Fn(&str)->Result<(bool,Duration)>+Send>>,
     #[cfg(test)] fixture_claude: bool,
@@ -362,6 +363,7 @@ impl Runner {
         let retention=Arc::new(crate::auto_purge::Wake::default());
         terminal_streams.set_retention_wake(retention.clone());
         let runner=Self {data_dir, socket, token, generation, terminal_streams, settings, pulso, attention, retention, retention_worker:Mutex::new(None), confirmation:Mutex::new(()),authority:Default::default(),admissions:Default::default(),
+            #[cfg(test)] test_provider:None,
             #[cfg(test)] pending_launches:Default::default(),
             #[cfg(test)] fixture_claude:false,
             #[cfg(test)] test_dialog:Mutex::new(Box::new(|_|bail!("Diálogo no configurado"))),
