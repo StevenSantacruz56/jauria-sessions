@@ -4,6 +4,11 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 ## [Unreleased]
 
+### Orquestación: interfaz
+
+- La barra lateral agrupa las hijas por sesión y muestra carpeta, proveedor, estado, cuota y cola. Permite abrir una hija, revocar la autorización, cancelar mensajes en cola y revisar resultados como texto no confiable.
+- La bandeja y ⌘⇧J priorizan permisos, operaciones inciertas y resultados retenidos por posible secreto. Al cerrar el padre se conservan las hijas y se suspenden las entregas. Tras reiniciar, las operaciones inciertas siguen visibles sin reenvío.
+
 ### Orquestación: mensajes y resultados
 
 - El orquestador puede encolar hasta 16 instrucciones por hija y esperar hasta 30 segundos por el fin confirmado de un turno. Los permisos pendientes detienen la cola. El cierre o la revocación suspenden las entregas sin reintentos.

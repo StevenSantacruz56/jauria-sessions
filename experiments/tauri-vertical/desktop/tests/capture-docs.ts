@@ -21,7 +21,7 @@ await server.listen();
 const url = server.resolvedUrls!.local[0];
 
 async function install(page: Page) {
-  await installOrchestration(page, { messagingVersion: 1 });
+  await installOrchestration(page, { messagingVersion: 1, uiVersion: 1 });
   await page.addInitScript(() => {
     const w = window as any;
     const HOME = '/Users/tu-usuario';

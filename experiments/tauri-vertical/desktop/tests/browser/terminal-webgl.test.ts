@@ -10,6 +10,7 @@
  * not checked here.
  * From desktop: node --test tests/browser/terminal-webgl.test.ts
  */
+import { BUDGET, p95 } from '../../../../../scripts/performance-budget.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { chromium, webkit, type Page } from 'playwright';
@@ -200,6 +201,59 @@ try {
         await page.locator('#session-tabs .session-tab[data-session-id="open-0"]').click(); await page.waitForTimeout(200);
         assert.equal(await renderer(page, '.pane:nth-child(1)'), 'webgl');
         assert.equal(await liveContexts(page), 1);
+      });
+
+      await t.test('8 vivas y 12 totales con parentesco · latencia, foco y contextos', async () => {
+        const page = await browser.newPage({ viewport: { width: 1220, height: 800 } });
+        t.after(() => page.close());
+        await countContexts(page);
+        await installWorkbench(page, { open:8, closed:4, limit:8, projects:1, kinds:['codex'],
+          orchestration:{ version:1, launchVersion:1, messagingVersion:1, uiVersion:1,
+            roots:[{id:'open-0',enabled:true,rootCwd:'/synthetic',maxChildren:2}],
+            children:['open-1','open-2','closed-2'].map(id => ({id, parentId:'open-0',rootId:'open-0',provider:'codex',canonicalCwd:'/synthetic/'+id})) } });
+        await workbenchReady(page,url);
+        const summary = page.locator('#orchestration-tree summary');
+        await summary.press('Enter');
+        assert.match(await summary.innerText(), /2\/2/);
+        const switches:number[] = [], attention:number[] = [];
+        for (let i=0;i<20;i++) {
+          // Measure from selection through the next paint, excluding Playwright transport.
+          switches.push(await page.evaluate(async i => {
+            const id = 'open-' + (3 + i % 5);
+            const tab = document.querySelector<HTMLButtonElement>('#session-tabs [data-session-id="'+id+'"] .session-tab-select')!;
+            const start = performance.now();
+            tab.click();
+            await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+            if (tab.getAttribute('aria-current') !== 'true') throw new Error('No cambió la sesión');
+            return performance.now() - start;
+          }, i));
+          assert.ok(await liveContexts(page) <= BUDGET.webglMax);
+          // Sample different points in the existing status cycle, without forcing a refresh.
+          await page.waitForTimeout((i * 1050) % 3000);
+          const started = await page.evaluate(i => {
+            const w = window as any;
+            w.beforeTree = document.querySelector('.pane .xterm');
+            w.beforeFocus = document.activeElement;
+            const tree = w.orchestrationFixture.tree;
+            tree.children[0].queue = i % 2 ? 'permission_pending' : 'uncertain';
+            tree.revision++;
+            return performance.now();
+          },i);
+          await page.waitForFunction(label => document.querySelector('#session-alerts')?.getAttribute('title')?.includes(label),
+            i % 2 ? 'Permiso pendiente' : 'Entrega incierta', {timeout:5000});
+          attention.push(await page.evaluate(start => {
+            const w = window as any;
+            if (!w.beforeTree || w.beforeTree !== document.querySelector('.pane .xterm') || w.beforeFocus !== document.activeElement)
+              throw new Error('Se reconstruyó el terminal o se movió el foco');
+            return performance.now() - start;
+          },started));
+          assert.ok(await liveContexts(page) <= BUDGET.webglMax);
+        }
+        assert.ok(p95(switches) < BUDGET.sessionP95Ms);
+        assert.ok(p95(attention) <= BUDGET.attentionP95Ms);
+        const calls:string[] = await page.evaluate(() => (window as any).orchestrationFixture.calls);
+        assert.equal(calls.filter(op => op === 'orchestration_tree').length,21);
+        assert.ok(!calls.includes('orchestration_detail'));
       });
 
       await t.test('12 sessions, 8 live: switching recovers hidden output and bounds WebGL after a loss', async () => {

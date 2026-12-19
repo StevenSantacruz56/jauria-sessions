@@ -240,3 +240,27 @@ mod tests {
         assert!(survivors(p.pid() as _).unwrap().is_empty());assert!(child>0);drop(dir);
     }
 }
+
+#[test]
+fn orchestrated_provider_uses_validated_directory_after_path_swap()->Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let temp=tempfile::tempdir_in("/tmp")?;
+    let root=temp.path().canonicalize()?;
+    let cwd=root.join("child");
+    let original=root.join("original");
+    std::fs::create_dir(&cwd)?;
+    let dir=crate::orchestration::Directory::open(&root,&cwd)?;
+    let provider=root.join("provider");
+    std::fs::write(&provider,"#!/bin/sh\n: > started\n")?;
+    std::fs::set_permissions(&provider,std::fs::Permissions::from_mode(0o700))?;
+    std::fs::rename(&cwd,&original)?;
+    std::fs::create_dir(&cwd)?;
+    TEST_PROVIDER.set(Some(provider));
+    let process=Process::codex(&cwd,&[],None,None,Some(&dir));
+    TEST_PROVIDER.set(None);
+    let mut process=process?;
+    assert!(process.owner.wait()?.success());
+    assert!(original.join("started").exists());
+    assert!(!cwd.join("started").exists());
+    Ok(())
+}

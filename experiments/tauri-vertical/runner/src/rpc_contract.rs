@@ -13,6 +13,8 @@ pub fn allowed_args(op: &str) -> Option<&'static [&'static str]> {
         // connect while this runner keeps serving its sessions.
         "status" => &["workspaceAfter"],
         "orchestration_tree" => &[],
+        "orchestration_detail" => &["id","after","limit"],
+        "orchestration_cancel_pending" => &["id","messageId","generation"],
         "orchestration_set" => &["id","generation","enabled","maxChildren"],
         "get_settings" => &[],
         "set_settings" => &["maxConcurrentSessions", "pulsoAutoAccess"],
@@ -168,4 +170,16 @@ pub fn restricted_args(op:&str,args:&Value)->Result<(), &'static str>{
         } {return Err("Argumento fuera de límites")}
     }
     Ok(())
+}
+
+pub const ORCHESTRATION_UI_VERSION:u8=1;
+pub fn ui_args<'a>(op:&str,args:&'a Value)->Result<&'a str,&'static str>{
+    let id=args["id"].as_str().filter(|id|!id.is_empty() && id.len()<=64 && id.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-')).ok_or("ID inválido")?;
+    match op {
+        "orchestration_detail" if args["after"].as_u64().is_some_and(|n|n<=9007199254740991)
+            && args["limit"].as_u64().is_some_and(|n|(1..=32).contains(&n))=>Ok(id),
+        "orchestration_cancel_pending" if ["messageId","generation"].iter().all(|&k|
+            args[k].as_str().is_some_and(|s|!s.trim().is_empty() && s.len()<=128 && !s.chars().any(char::is_control)))=>Ok(id),
+        _=>Err("Argumentos de orquestación inválidos"),
+    }
 }

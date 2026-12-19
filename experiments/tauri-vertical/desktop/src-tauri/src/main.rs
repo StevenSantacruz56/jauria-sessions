@@ -96,6 +96,8 @@ fn rpc_timeout(layout: &Layout, op: &str, args: Value, timeout: Duration) -> Res
 fn bridge_fields(op: &str) -> Option<&'static [&'static str]> {
     Some(match op {
         "orchestration_tree" => &[],
+        "orchestration_detail" => &["id","after","limit"],
+        "orchestration_cancel_pending" => &["id","messageId","generation"],
         "orchestration_set" => &["id","generation","enabled","maxChildren"],
         "status" | "telemetry" | "refresh_quotas" | "get_settings" => &[],
         // settingsVersion 2 adds pulsoAutoAccess; settingsVersion 1 sends only the limit.
@@ -134,6 +136,7 @@ fn validate(op: &str, args: &Value) -> Result<()> {
         let id = args["id"].as_str().ok_or("Falta id")?;
         if id.is_empty() || id.len() > 80 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { return Err("ID inválido".into()); }
     }
+    if matches!(op,"orchestration_detail"|"orchestration_cancel_pending") { rpc_contract::ui_args(op,args)?; }
     if op=="orchestration_set" { rpc_contract::orchestration_args(args)?; }
     if op == "set_settings" && args["maxConcurrentSessions"].as_u64().is_none_or(|n| !(1..=8).contains(&n)) {
         return Err("El límite de sesiones debe ser un entero entre 1 y 8".into());
@@ -260,6 +263,9 @@ async fn runner_request(op: String, args: Value, state: tauri::State<'_, Bridge>
                 if status.get("orchestrationVersion")!=Some(&json!(1)) || status.get("orchestrationLaunchVersion")!=Some(&json!(1))
                     || status.get("orchestrationMessagingVersion")!=Some(&json!(rpc_contract::ORCHESTRATION_MESSAGING_VERSION)) {
                     status.remove("orchestrationMessagingVersion");
+                }
+                if !status.contains_key("orchestrationMessagingVersion") || status.get("orchestrationUiVersion")!=Some(&json!(rpc_contract::ORCHESTRATION_UI_VERSION)) {
+                    status.remove("orchestrationUiVersion");
                 }
             }
             if let Some(mut metrics)=app_metrics {
@@ -876,6 +882,9 @@ mod rpc_contract_tests {
         let table=contract();
         let restricted=table["restricted"].as_array().unwrap();
         assert_eq!(table["orchestrationMessagingVersion"],1);
+        assert_eq!(table["orchestrationUiVersion"],1);
+        assert!(validate("orchestration_detail",&json!({"id":"c","after":0,"limit":33})).is_err());
+        assert!(validate("orchestration_cancel_pending",&json!({"id":"c","messageId":"m"})).is_err());
         assert_eq!(restricted.len(),7);
         for entry in restricted {
             let op=entry["op"].as_str().unwrap();
@@ -894,7 +903,7 @@ mod rpc_contract_tests {
     }
     #[test]
     fn bridge_never_accepts_a_key_the_runner_rejects() {
-        let ops = ["orchestration_set","orchestration_tree","status","telemetry","refresh_quotas","get_settings","set_settings","rename_session","native_binding","resume_native","purge_history","compact_history",
+        let ops = ["orchestration_detail","orchestration_cancel_pending","orchestration_set","orchestration_tree","status","telemetry","refresh_quotas","get_settings","set_settings","rename_session","native_binding","resume_native","purge_history","compact_history",
             "start_codex","codex_state","codex_request","codex_resume","codex_turn","codex_command","codex_interrupt","codex_permission","start","input","resize","stop","interrupt","events","session_events","history_usage","terminal_live","mark_seen"];
         for op in ops {
             let runner = rpc_contract::allowed_args(op).unwrap_or_else(|| panic!("runner does not know {op}"));

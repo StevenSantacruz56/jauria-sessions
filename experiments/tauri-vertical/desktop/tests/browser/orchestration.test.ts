@@ -127,3 +127,57 @@ for (const engine of [chromium, webkit]) {
     }
   });
 }
+
+test('árbol, bandeja, revisión de texto y cancelación exclusivamente humana', async t => {
+  const server = await createServer({ configFile:false, logLevel:'error', server:{ host:'127.0.0.1', port:0, hmr:false } });
+  await server.listen();
+  t.after(() => server.close());
+  const browser = await chromium.launch({ channel:'chrome' });
+  t.after(() => browser.close());
+  const result = '<a href="https://example.invalid">texto</a><button>Enviar</button>';
+  for (const uiVersion of [undefined, 2, 1]) {
+    const page = await browser.newPage({viewport:{width:1220,height:800}});
+    await installWorkbench(page,{open:2,closed:0,kinds:['codex'],orchestration:{
+      version:1,launchVersion:1,messagingVersion:1,uiVersion,
+      roots:[{id:'open-0',rootCwd:'/synthetic',enabled:true,maxChildren:2}],
+      children:[{id:'open-1',rootId:'open-0',parentId:'open-0',provider:'codex',canonicalCwd:'/synthetic/open-1',queue:'permission_pending',withheld:1}],
+      details:{'open-1':[{kind:'message',id:'m',state:'queued'},{kind:'message',id:'old',state:'uncertain'},
+        {kind:'result',id:'r',state:'partial',untrusted:true,result}]}
+    }});
+    await workbenchReady(page,server.resolvedUrls!.local[0]);
+    const tree = page.locator('#orchestration-tree');
+    const calls = () => page.evaluate(() => (window as any).orchestrationFixture.calls as string[]);
+    if (uiVersion !== 1) {
+      assert.ok(await tree.isHidden());
+      assert.ok(!(await calls()).includes('orchestration_detail'));
+      await page.close();
+      continue;
+    }
+    await tree.locator('summary').press('Enter');
+    const review = tree.getByRole('button',{name:/Revisar resultados/});
+    await review.press('Enter');
+    const dialog = page.locator('.orchestration-detail');
+    assert.equal(await dialog.locator('pre').innerText(),result);
+    assert.equal(await dialog.locator('a,pre button').count(),0);
+    assert.match(await dialog.innerText(),/Contenido no confiable/);
+    const cancel = dialog.getByRole('button',{name:/Cancelar mensaje/});
+    assert.equal(await cancel.count(),1);
+    await cancel.evaluate(node => (node as HTMLButtonElement).click());
+    assert.ok(!(await calls()).includes('orchestration_cancel_pending'));
+    await cancel.press('Enter');
+    await dialog.getByText('Cancelación confirmada.').waitFor();
+    await page.keyboard.press('Escape');
+    assert.ok(await review.evaluate(node => document.activeElement === node));
+    await page.locator('#session-alerts').click();
+    await page.locator('#attention-list .alerts-row').filter({hasText:/posible secreto/}).waitFor();
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Meta+Shift+j');
+    await page.locator('#session-tabs [data-session-id="open-1"][data-current="true"]').waitFor();
+    await tree.getByRole('button',{name:'Revocar autorización'}).click();
+    await tree.getByText(/Cola suspendida/).first().waitFor();
+    const log = await calls();
+    assert.equal(log.filter(op => op === 'orchestration_cancel_pending').length,1);
+    assert.deepEqual(log.filter(op => ['input','codex_turn','codex_command','codex_permission','confirm_codex_permission','mark_seen','orchestration_send'].includes(op)),[]);
+    await page.close();
+  }
+});

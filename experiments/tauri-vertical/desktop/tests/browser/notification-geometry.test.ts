@@ -30,7 +30,7 @@ await server.listen();
 const url = server.resolvedUrls!.local[0];
 
 async function installMock(page: Page) {
-  await installOrchestration(page, { messagingVersion: 1 });
+  await installOrchestration(page, { messagingVersion: 1, uiVersion: 1 });
   await page.addInitScript(() => {
     const w = window as any;
     const session = { id: 'foreground', title: 'Codex PTY geometry fixture', kind: 'codex',

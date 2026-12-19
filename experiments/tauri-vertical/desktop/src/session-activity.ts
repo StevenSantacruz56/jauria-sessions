@@ -28,7 +28,7 @@ export function endReason(session: { status: string; detail?: { [key: string]: u
 export type ActivityKind ='needs' | 'notice' | 'finished' | 'working' | 'idle' | 'unreported' | 'closed';
 const noSignal = 'Sin señal del proveedor';
 export const seenPending = 'Vista, sigue pendiente';
-export type ActivityFact = { kind: 'needs' | 'finished' | 'closed'; label: string; reason: string; origin: string };
+export type ActivityFact = { cause?: string; kind: 'needs' | 'finished' | 'closed'; label: string; reason: string; origin: string };
 /** Independent facts: an old finished turn can coexist with a later process end. */
 export function activityFacts(session: WorkspaceSession & { transport?: string }, alert: Attention | undefined, agent: AgentActivityInput | null, programFinished = false): ActivityFact[] {
   const keys = alert?.keys ?? [];
@@ -40,6 +40,11 @@ export function activityFacts(session: WorkspaceSession & { transport?: string }
   // Runner pending.permission records an unread arrival, not an outstanding request.
   const permission = has(':permissions:');
   if (permission) facts.push({ kind: 'needs', label: 'Necesita tu decisión', reason: alert?.allRequestsSeen ? seenPending : 'Permiso pendiente', origin: structured ? 'solicitud estructurada de Codex' : 'origen sin confirmar' });
+  for (const cause of keys.filter(k => k.includes(':orchestration:'))) {
+    const reason = cause.endsWith(':permission') ? 'Permiso pendiente' : cause.includes(':withheld:') ? 'Resultado retenido por posible secreto'
+      : cause.endsWith(':launch') ? 'Lanzamiento incierto' : 'Entrega incierta';
+    facts.push({ cause, kind: 'needs', label: 'Revisar hija', reason, origin: 'orquestación de sesiones' });
+  }
   if (need) facts.push({ kind: 'needs', label: 'Necesita tu decisión', reason: agent?.state === 'error' ? 'El agente informó un error' : 'El agente solicita atención', origin: signal });
   if (agent?.pending.finished || programFinished || has(':program:done')) facts.push({ kind: 'finished', label: 'Turno terminado', reason: 'El agente terminó su turno', origin: signal });
   if (session.status === 'released') facts.push({ kind: 'closed', label: 'Plaza liberada', reason: endCause(session.status), origin: 'liberación confirmada por Jauría' });

@@ -385,7 +385,7 @@ impl Runner {
     fn refresh_status_cache(&self, db: &Store) {
         let value=(|| -> Result<Value> {
             self.admissions.lock().unwrap().observe(&db.0)?;
-            Ok(json!({"pid":std::process::id(),"generation":self.generation,"sessions":db.sessions()?,"lastSeq":db.last_seq()?,"statusVersion":2,"orchestrationVersion":1,"orchestrationLaunchVersion":1,"orchestrationMessagingVersion":crate::rpc_contract::ORCHESTRATION_MESSAGING_VERSION,"pulsoVersion":1,"pulsoBoardVersion":1,"pulsoAvailable":self.pulso.as_ref().is_some_and(|p|p.available()),"nativeResumeVersion":1,"terminalSessionVersion":1,"normalTerminalVersion":1,"claudeNativeConfigVersion":1,"terminalStreamVersion":1,"nativePermissionsVersion":1,"runnerVersion":env!("CARGO_PKG_VERSION"),"runnerCommit":env!("JAURIA_RUNNER_COMMIT"),"telemetryVersion":1,"codexVersion":1,"retention":db.retention()?}))
+            Ok(json!({"pid":std::process::id(),"generation":self.generation,"sessions":db.sessions()?,"lastSeq":db.last_seq()?,"statusVersion":2,"orchestrationVersion":1,"orchestrationLaunchVersion":1,"orchestrationUiVersion":crate::rpc_contract::ORCHESTRATION_UI_VERSION,"orchestrationMessagingVersion":crate::rpc_contract::ORCHESTRATION_MESSAGING_VERSION,"pulsoVersion":1,"pulsoBoardVersion":1,"pulsoAvailable":self.pulso.as_ref().is_some_and(|p|p.available()),"nativeResumeVersion":1,"terminalSessionVersion":1,"normalTerminalVersion":1,"claudeNativeConfigVersion":1,"terminalStreamVersion":1,"nativePermissionsVersion":1,"runnerVersion":env!("CARGO_PKG_VERSION"),"runnerCommit":env!("JAURIA_RUNNER_COMMIT"),"telemetryVersion":1,"codexVersion":1,"retention":db.retention()?}))
         })();
         if let Ok(value)=value {
             *self.status_cache.lock().unwrap()=value;
@@ -523,6 +523,7 @@ impl Runner {
         let allowed = crate::rpc_contract::allowed_args(op).context("unknown operation")?;
         ensure!(args.keys().all(|k| allowed.contains(&k.as_str())), "unexpected argument");
         let args = &request["args"];
+        if matches!(op,"orchestration_detail"|"orchestration_cancel_pending"){return self.orchestration_ui(op,args);}
         if op=="orchestration_tree" {return self.orchestration_tree();}
         if op=="orchestration_set" {return self.set_orchestration(args);}
         if op == "get_settings" { return Ok(self.settings.snapshot()); }

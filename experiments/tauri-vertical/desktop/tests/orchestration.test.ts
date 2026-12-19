@@ -79,8 +79,7 @@ test('el historial exige reconfirmación y un nuevo proceso invalida el árbol e
   const root = { id: 's', enabled: true, rootCwd: '/a', maxChildren: 2 };
   const snapshot = (generation: number) => ({ ...status, sessions: [{ ...session, codex: { generation } }] });
   await model.load(snapshot(1), async <T>() => ({ ...empty, roots: [root] }) as T);
-  const history = { ...root, enabled: false, requiresConfirmation: true };
-  assert.ok(await model.load(snapshot(2), async <T>() => ({ ...empty, roots: [history] }) as T));
+  assert.equal(await model.load(snapshot(2), async () => assert.fail('misma revisión')), true);
   assert.match(orchestrationLabel(model.tree, 's'), /reconfirmación/);
   assert.deepEqual(model.change(snapshot(2), snapshot(2).sessions[0], 1),
     { id: 's', enabled: true, maxChildren: 1, generation: 'one:2' });
@@ -111,7 +110,7 @@ test('avisos de cola solo con las tres capacidades y sin RPC de agente', async (
       async <T>(op:string) => { calls.push(op); return { ...empty, children:[child] } as T; });
     assert.equal(orchestrationLabel(model.tree,'c').includes('permiso pendiente'),launch===1 && messaging===1);
   }
-  assert.deepEqual(calls, ['orchestration_tree','orchestration_tree','orchestration_tree']);
+  assert.deepEqual(calls, ['orchestration_tree']);
 });
 
 test('lanzamiento restringido, respuesta perdida y revocación sin entrada ni aprobación', async () => {
@@ -179,4 +178,41 @@ test('mensajería separa el resultado declarado del fin nativo y del bridge', as
   assert.throws(read);
   assert.throws(() => mcp.rpc('session_events',{},'s'));
   assert.deepEqual(bridge.calls,['start_codex','orchestration_set','orchestration_set']);
+});
+
+test('interfaz completa, detalle bajo demanda y cancelación exclusiva de la cola humana', async () => {
+  const { installOrchestration } = await import('./browser/orchestration-fixture.ts');
+  const { uiSupported, readDetail, cancelPending, childCauses } = await import('../src/orchestration.ts');
+  const w: any = {};
+  const child = { id:'c', parentId:'s', rootId:'s', canonicalCwd:'/a', provider:'codex', queue:'uncertain', withheld:7 };
+  await installOrchestration({ addInitScript(fn: Function, options: object) {
+    Function('window','options', `(${fn.toString()})(options)`)(w, options);
+  } } as any, { version:1, launchVersion:1, messagingVersion:1, uiVersion:1, children:[child],
+    details: { c: [{id:'one',kind:'message',state:'uncertain'}, {id:'two',kind:'message',state:'queued'},
+      {id:'three',kind:'result',state:'partial',untrusted:true,result:'<a href="/">texto</a>'}] } });
+  const bridge = w.orchestrationFixture;
+  const snapshot = () => ({ ...status, ...bridge.status(), sessions: [{...session,id:'c',codex:{generation:1}}] });
+  const request = async <T>(op: string, args: object) => {
+    const reply = bridge.rpc({ op, args }, snapshot);
+    if (!reply.ok) throw new Error(reply.error);
+    return reply.result as T;
+  };
+  assert.ok(uiSupported(snapshot()));
+  for (const key of ['orchestrationUiVersion','orchestrationMessagingVersion','orchestrationLaunchVersion','orchestrationVersion','orchestrationRevision'])
+    assert.equal(uiSupported({...snapshot(),[key]:undefined}), false);
+  const model = new Orchestration();
+  await model.load(snapshot(),request);
+  for (let n=0;n<12;n++) await model.load({...snapshot(), sessions:[{...session,id:'live-'+n}]},request);
+  assert.deepEqual(bridge.calls,['orchestration_tree']);
+  assert.deepEqual(childCauses(child).map(c => c.reason), ['Entrega incierta','Resultado retenido por posible secreto']);
+  const page = await readDetail(request,'c',0);
+  assert.equal(page.items[2].untrusted,true);
+  for (const item of [page.items[0],page.items[2]]) await assert.rejects(cancelPending(request,'c',page.generation,item));
+  assert.deepEqual(bridge.calls,['orchestration_tree','orchestration_detail']);
+  await assert.rejects(cancelPending(request,'c','old',page.items[1]));
+  await cancelPending(request,'c',page.generation,page.items[1]);
+  await assert.rejects(cancelPending(request,'c',page.generation,page.items[1]));
+  assert.equal((await readDetail(request,'c',0)).items[1].reason,'cancelled');
+  assert.throws(() => w.orchestrationMcp.rpc('orchestration_cancel_pending',{},'s'),/Unknown/);
+  assert.ok(bridge.calls.every((op:string) => ['orchestration_tree','orchestration_detail','orchestration_cancel_pending'].includes(op)));
 });

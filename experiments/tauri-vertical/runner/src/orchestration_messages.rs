@@ -68,7 +68,7 @@ pub fn permission(db:&Connection,id:&str)->Result<bool>{
 }
 
 pub fn notice(db:&Connection,id:&str)->Result<Option<String>>{
-    let reason=db.query_row("SELECT CASE WHEN state IN ('queued','uncertain') THEN state ELSE reason END FROM orchestration_messages WHERE child=? ORDER BY (state='uncertain' OR reason IS 'uncertain') DESC,seq DESC LIMIT 1",[id],|r|r.get::<_,Option<String>>(0)).optional()?.flatten();
+    let reason=db.query_row("SELECT CASE WHEN state IN ('queued','uncertain') THEN state ELSE reason END FROM orchestration_messages WHERE child=? ORDER BY (state='uncertain' OR reason IS 'uncertain') DESC,(state='queued') DESC,seq DESC LIMIT 1",[id],|r|r.get::<_,Option<String>>(0)).optional()?.flatten();
     if reason.as_deref()==Some("queued") && permission(db,id)? {return Ok(Some("permission_pending".into()))}
     Ok(reason)
 }
@@ -116,7 +116,7 @@ pub fn event(db:&Connection,child:&str,after:i64)->Result<Option<Value>>{
     Ok(db.query_row("SELECT cursor,turn,outcome FROM orchestration_events WHERE child=? AND cursor>? ORDER BY cursor LIMIT 1",params![child,after],|r|Ok(json!({"state":"completed","cursor":r.get::<_,i64>(0)?,"turnId":r.get::<_,String>(1)?,"outcome":r.get::<_,String>(2)?}))).optional()?)
 }
 
-fn sensitive(text:&str)->bool{
+pub fn sensitive(text:&str)->bool{
     if text.split(|c:char|!c.is_ascii_alphanumeric() && !matches!(c,'_'|'-'|'.')).any(|word|{
         word.starts_with("sk-")
             || word.starts_with("AKIA") || word.starts_with("ASIA")
@@ -137,10 +137,30 @@ pub fn report(db:&Connection,child:&str,generation:i64,args:&Value)->Result<Valu
         ensure!(old==digest,"Conflicto de clave");
         return Ok(json!({"resultId":id,"accepted":true}))
     }
-    let turn:String=db.query_row("SELECT t.id FROM model_turns t JOIN model_attempts a ON a.turn_id=t.id WHERE t.session_id=?1 AND a.generation=?2 AND t.native_turn_id IS NOT NULL AND (t.id=?3 OR t.native_turn_id=?3 OR (?3='current' AND t.status='running')) ORDER BY t.rowid DESC LIMIT 1",params![child,generation,args["turnId"].as_str()],|r|r.get(0))?;
+    let turn=report_turn(db,child,generation,args)?;
     let id=crate::native_sessions::new_uuid()?;
-    db.execute("INSERT INTO orchestration_results(id,child,turn,status,body,key_hash,digest) VALUES(?,?,?,?,?,?,?)",params![id,child,turn,args["status"].as_str(),body,key,digest])?;
+    // A corrected report may replace a content-free rejection for this turn.
+    let changed=db.execute("INSERT INTO orchestration_results(id,child,turn,status,body,key_hash,digest) VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(turn) DO UPDATE SET id=excluded.id,status=excluded.status,body=excluded.body,
+        key_hash=excluded.key_hash,digest=excluded.digest,created=unixepoch()
+        WHERE orchestration_results.digest='withheld' AND orchestration_results.child=excluded.child",
+        params![id,child,turn,args["status"].as_str(),body,key,digest])?;
+    ensure!(changed==1,"Ya existe resultado para este turno");
     Ok(json!({"resultId":id,"accepted":true}))
+}
+
+fn report_turn(db:&Connection,child:&str,generation:i64,args:&Value)->Result<String>{
+    let turn:String=db.query_row("SELECT t.id FROM model_turns t JOIN model_attempts a ON a.turn_id=t.id WHERE t.session_id=?1 AND a.generation=?2 AND t.native_turn_id IS NOT NULL AND (t.id=?3 OR t.native_turn_id=?3 OR (?3='current' AND t.status='running')) ORDER BY t.rowid DESC LIMIT 1",params![child,generation,args["turnId"].as_str()],|r|r.get(0))?;
+    Ok(turn)
+}
+
+// Reserved non-hash marker. Never store the rejected text, its digest or the supplied key.
+pub fn withhold(db:&Connection,child:&str,generation:i64,args:&Value)->Result<()>{
+    let turn=report_turn(db,child,generation,args)?;
+    db.execute("INSERT INTO orchestration_results(id,child,turn,status,key_hash,digest)
+        VALUES(?1,?2,?3,'blocked','withheld:'||?3,'withheld') ON CONFLICT(turn) DO NOTHING",
+        params![crate::native_sessions::new_uuid()?,child,turn])?;
+    Ok(())
 }
 
 pub fn results(db:&Connection,child:&str,mut after:i64,mut bytes:usize)->Result<Value>{
@@ -157,4 +177,47 @@ pub fn results(db:&Connection,child:&str,mut after:i64,mut bytes:usize)->Result<
         items.push(json!({"resultId":r.get::<_,String>(1)?,"turnId":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"result":body,"untrusted":true}));
     }
     Ok(json!({"items":items,"nextCursor":after,"truncated":truncated}))
+}
+
+pub fn annotate(db:&Connection,row:&mut Value)->Result<()> {
+    let id=row["id"].as_str().unwrap();
+    let (unknown,held,pending)=db.query_row("SELECT
+        EXISTS(SELECT 1 FROM orchestration_launches WHERE child_id=?1 AND state='unknown'),
+        (SELECT max(cursor) FROM orchestration_results WHERE child=?1 AND digest='withheld'),
+        (SELECT count(*) FROM orchestration_messages WHERE child=?1 AND state='queued' AND created>unixepoch()-86400)",
+        [&id],|r|Ok((r.get::<_,bool>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,i64>(2)?)))?;
+    if permission(db,id)? {row["permissionPending"]=json!(true);}
+    if unknown {row["launchUnknown"]=json!(true);}
+    if let Some(cursor)=held {row["withheld"]=json!(cursor);}
+    if pending>0 {row["pending"]=json!(pending);}
+    Ok(())
+}
+
+// Even cursors address receipts, odd cursors address declared results. No
+// message body or idempotency material ever crosses the UI boundary.
+pub fn detail(db:&Connection,id:&str,generation:&str,after:i64,limit:i64)->Result<Value>{
+    let mut stmt=db.prepare("SELECT seq*2 AS position,id,'message',CASE WHEN state='queued' AND created<=unixepoch()-86400 THEN 'expired' ELSE state END,reason,NULL
+        FROM orchestration_messages WHERE child=?1 AND seq*2>?2
+        UNION ALL SELECT cursor*2+1,id,'result',status,CASE WHEN digest='withheld' THEN 'withheld' END,
+        CASE WHEN created>unixepoch()-86400 THEN body END FROM orchestration_results WHERE child=?1 AND cursor*2+1>?2
+        ORDER BY position LIMIT ?3")?;
+    let mut rows=stmt.query(params![id,after,limit+1])?;
+    let mut items=vec![];
+    let mut cursor=after;
+    let mut more=false;
+    while let Some(row)=rows.next()? {
+        if items.len()==limit as usize {more=true;break}
+        cursor=row.get(0)?;
+        let mut item=json!({"id":row.get::<_,String>(1)?,"kind":row.get::<_,String>(2)?,
+            "state":row.get::<_,String>(3)?,"reason":row.get::<_,Option<String>>(4)?});
+        if item["kind"]=="result" {
+            item["untrusted"]=json!(true);
+            if let Some(body)=row.get::<_,Option<String>>(5)? {
+                if sensitive(&body){item["reason"]=json!("withheld");}
+                else if item["reason"].is_null(){item["result"]=json!(body);}
+            }
+        }
+        items.push(item);
+    }
+    Ok(json!({"id":id,"generation":generation,"items":items,"nextCursor":cursor,"hasMore":more}))
 }

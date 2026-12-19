@@ -18,7 +18,7 @@ await server.listen();
 const url = server.resolvedUrls!.local[0];
 
 async function install(page: Page, options: { codex?: boolean; pending?: boolean; idle?: boolean } = {}) {
-  await installOrchestration(page, { messagingVersion: 1 });
+  await installOrchestration(page, { messagingVersion: 1, uiVersion: 1 });
   await page.addInitScript(options => {
     const w = window as any;
     const sessions = [

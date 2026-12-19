@@ -15,6 +15,9 @@ await writeFile(entry, [
   `export { sessionPickerOptions, filterPickerOptions, movePickerIndex, NEW_SESSION_OPTION, pickerGroupLabels } from ${src('session-picker.ts')};`,
   `export { sessionTabs } from ${src('top-bar.ts')};`,
   `export { visitRows, alertRows, decisionRows, filterDecisionRows, createNeedsCycle, statusCounts, needsLabel, finishedLabel, workingLabel, quietLabel, alertAnnouncement, unseenKeys } from ${src('alerts-popover.ts')};`,
+  `export { SessionAttention } from ${src('attention.ts')};`,
+  `export { childCauses } from ${src('orchestration.ts')};`,
+  `export { activityFacts } from ${src('session-activity.ts')};`,
   `export { providerBadge } from ${src('agent-list.ts')};`,
 ].join('\n'));
 const output = join(temporary, 'chrome.mjs');
@@ -181,4 +184,25 @@ test('first next-needs visit includes the focused decision and deduplicates its 
   assert.equal(cycle.next(), 'focused');
   assert.equal(cycle.next(), 'other');
   assert.equal(cycle.next(), 'focused');
+});
+
+test('bandeja y ⌘⇧J agrupan causas de hijas sin consumirlas ni repetir sesión', async () => {
+  const attention = new m.SessionAttention();
+  const children = [{ id:'a', queue:'uncertain', withheld:3 }, { id:'b', queue:'permission_pending' }];
+  attention.orchestration = new Map(children.map(c => [c.id, m.childCauses(c)]));
+  const sessions = children.map(c => ({...session(c.id,c.id,'running','codex'),transport:'app-server',codex:{generation:1}}));
+  const rows = () => {
+    const alerts = attention.list(sessions);
+    return m.decisionRows(alerts, (id:string) => id, (id:string) => ({
+      facts:m.activityFacts(sessions.find(s => s.id === id), alerts.find((a:any) => a.id === id),null) }));
+  };
+  const cycle = m.createNeedsCycle();
+  cycle.update(rows());
+  assert.deepEqual([cycle.next(),cycle.next()],['a','b']);
+  assert.deepEqual(rows().map((r:any) => r.reason), ['Entrega incierta','Resultado retenido por posible secreto','Permiso pendiente']);
+  assert.ok(rows().every((r:any) => r.unseen && r.kind === 'needs' && r.keys.length === 1));
+  attention.seeKeys('a',rows()[0].keys);
+  assert.deepEqual(rows().filter((r:any) => r.unseen).map((r:any) => r.reason), ['Resultado retenido por posible secreto','Permiso pendiente']);
+  await attention.poll([sessions[1]],async () => ({sessionId:'b', generation:1, pendingRequestCount:1, requests:[{id:'r',generation:1,status:'pending'}]}),()=>true);
+  assert.equal(rows().filter((r:any) => r.id === 'b').length,1);
 });

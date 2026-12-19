@@ -148,9 +148,17 @@ impl Runner{
                 if let Some(source)=reporter{
                     ensure!(Arc::ptr_eq(source,m),"Generación caducada");
                     let tx=db.0.unchecked_transaction()?;
+                    if store::sensitive(args["result"].as_str().context("Falta resultado")?) {
+                        store::withhold(&tx,child,c.generation,args)?;
+                        check()?;
+                        tx.commit()?;
+                        m.notify();
+                        anyhow::bail!("Resultado rechazado para revisión humana");
+                    }
                     let receipt=store::report(&tx,child,c.generation,args)?;
                     check()?;
                     tx.commit()?;
+                    m.notify();
                     return Ok(Some(receipt))
                 }
                 if !matches!(s["codex"]["status"].as_str(),Some("running"|"idle")){

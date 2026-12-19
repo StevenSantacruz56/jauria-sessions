@@ -26,7 +26,7 @@ const url = server.resolvedUrls!.local[0];
 type Options = { lazy: boolean; bulk: number; holdLegacy?: boolean; holdPrior?: boolean; extra?: boolean; codex?: boolean; fails?: Record<string, number>; purgeRuns?: boolean; rolled?: boolean; tail?: boolean; rows?: number };
 
 async function install(page: Page, options: Options) {
-  await installOrchestration(page, { messagingVersion: 1 });
+  await installOrchestration(page, { messagingVersion: 1, uiVersion: 1 });
   await page.addInitScript(options => {
     const w = window as any;
     const generation = 'g1';
