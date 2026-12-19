@@ -1,3 +1,4 @@
+import { installOrchestration } from './orchestration-fixture.ts';
 /** 1.4 C command palette (⌘⇧P). Real shell/CSS/xterm; synthetic Tauri boundary
  * only (no runner, providers or profiles). Run from desktop:
  * node --test tests/browser/command-palette.test.ts
@@ -17,6 +18,7 @@ await server.listen();
 const url = server.resolvedUrls!.local[0];
 
 async function install(page: Page, options: { codex?: boolean; pending?: boolean; idle?: boolean } = {}) {
+  await installOrchestration(page);
   await page.addInitScript(options => {
     const w = window as any;
     const sessions = [
@@ -57,6 +59,8 @@ async function install(page: Page, options: { codex?: boolean; pending?: boolean
         return { ok: true, result };
       }
       if (cmd === 'runner_request') {
+        const orchestrationReply = (window as any).orchestrationFixture.rpc(a, status);
+        if (orchestrationReply) return orchestrationReply;
         calls.push(a.op);
         if (a.op === 'status') return { ok: true, result: status() };
         if (a.op === 'telemetry') return { ok: true, result: {} };

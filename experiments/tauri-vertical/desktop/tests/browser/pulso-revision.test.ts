@@ -1,3 +1,4 @@
+import { installOrchestration } from './orchestration-fixture.ts';
 /** Delivery 1.4 E (client): Pulso revision in status, sidebar_summary, board
  * card footers and phases in the palette, against a synthetic native boundary
  * that can announce or omit the runner 1.4 capabilities. No runner, provider
@@ -18,6 +19,7 @@ await server.listen();
 const url = server.resolvedUrls!.local[0];
 
 async function install(page: Page, caps: boolean) {
+  await installOrchestration(page);
   await page.addInitScript(caps => {
     const w = window as any;
     const sessions: any[] = [
@@ -91,6 +93,8 @@ async function install(page: Page, caps: boolean) {
         return { ok: true, result };
       }
       if (cmd === 'runner_request') {
+        const orchestrationReply = (window as any).orchestrationFixture.rpc(a, status);
+        if (orchestrationReply) return orchestrationReply;
         if (a.op === 'status') return { ok: true, result: status() };
         if (a.op === 'get_settings') return { ok: true, result: { schemaVersion: 1, maxConcurrentSessions: 4, maxSupportedSessions: 8 } };
         if (a.op === 'telemetry') return { ok: true, result: {} };

@@ -1,3 +1,4 @@
+import { installOrchestration } from './orchestration-fixture.ts';
 /** Real shell/xterm; synthetic native boundary. No providers or user profiles. */
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -7,7 +8,8 @@ import { mkdir } from 'node:fs/promises';
 const server=await createServer({configFile:false,server:{host:'127.0.0.1',port:0,hmr:false}});await server.listen();
 const url=server.resolvedUrls!.local[0];
 type FixtureOptions = { mainClosed?: boolean; activeContinuation?: boolean; savedProject?: string; volatileStatus?: boolean; ux?: boolean };
-async function install(page:Page, history = '', options: FixtureOptions = {}){await page.addInitScript(({history, options})=>{
+async function install(page:Page, history = '', options: FixtureOptions = {}){await installOrchestration(page);
+  await page.addInitScript(({history, options})=>{
  const w=window as any;const sessions=[{id:'main',title:'Plan sintético · Integración',kind:'claude',cwd:'/synthetic/project',status:'running',rows:24,cols:80},{id:'related',title:'Fase sintética · Validación',kind:'codex',cwd:'/synthetic/other',status:'running',rows:24,cols:80}];
  if(options.mainClosed)sessions[0].status='exited';
  if(options.activeContinuation)sessions.push({...sessions[0],id:'continued',title:'Continuación sintética',status:'running'});
@@ -53,6 +55,8 @@ async function install(page:Page, history = '', options: FixtureOptions = {}){aw
    return{ok:true,result};
   }
   if(cmd==='runner_request'){
+   const orchestrationReply = (window as any).orchestrationFixture.rpc(a, status);
+   if (orchestrationReply) return orchestrationReply;
    runnerCalls.push({op:a.op,args:structuredClone(a.args)});
    if(a.op==='get_settings')return{ok:true,result:{schemaVersion:1,maxConcurrentSessions:2,maxSupportedSessions:8}};
    if(a.op==='status')return{ok:true,result:status()};if(a.op==='telemetry')return{ok:true,result:{}};

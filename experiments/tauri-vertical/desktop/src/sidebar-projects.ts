@@ -119,3 +119,10 @@ export class SidebarProjects {
 export function projectProgressLabel(project: Pick<SidebarProject, 'done' | 'total'>): string {
   return project.total === null || project.done === null ? '' : `${project.done}/${project.total}`;
 }
+
+export function orchestrationLabel(tree: import('./orchestration').Tree | null, id: string): string {
+  const child = tree?.children.find(c => c.id === id);
+  if (child) return `Hija de ${child.parentId}`;
+  const root = tree?.roots.find(r => r.id === id && r.enabled);
+  return root ? `Orquestadora · hasta ${root.maxChildren} ${root.maxChildren === 1 ? 'hija' : 'hijas'}` : '';
+}

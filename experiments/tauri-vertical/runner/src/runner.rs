@@ -248,6 +248,8 @@ pub struct Runner {
     codex_jobs:Mutex<HashMap<String,CodexJob>>,
     resources: Mutex<crate::resources::ResourcesSampler>,
     terminal_streams: Arc<crate::terminal_stream::TerminalStreams>,
+    confirmation: Mutex<()>,
+    revocations: AtomicUsize,
     status_cache: Mutex<Value>,
     settings: crate::app_settings::AppSettings,
     pulso: Option<Arc<crate::pulso::Service>>,
@@ -351,7 +353,7 @@ impl Runner {
         };
         let retention=Arc::new(crate::auto_purge::Wake::default());
         terminal_streams.set_retention_wake(retention.clone());
-        let runner=Self {data_dir, socket, token, generation, terminal_streams, settings, pulso, attention, retention, retention_worker:Mutex::new(None), status_cache:Mutex::new(Value::Null), _lock:lock, db, owned:Mutex::new(HashMap::new()), mutations:Arc::new(Mutex::new(())), workspace_mutations:Mutex::new(()), quitting:AtomicBool::new(false), quota_cache:Mutex::new(json!({"codex":{"available":false,"error":"Pulsa actualizar para consultar"},"claude":{"available":false,"error":"Sin consultar"}})), quota_refreshing:AtomicBool::new(false), quota_task:Mutex::new(None),codex_jobs:Mutex::new(HashMap::new()), resources:Mutex::new(crate::resources::ResourcesSampler::default()),
+        let runner=Self {data_dir, socket, token, generation, terminal_streams, settings, pulso, attention, retention, retention_worker:Mutex::new(None), confirmation:Mutex::new(()),revocations:AtomicUsize::new(0),status_cache:Mutex::new(Value::Null), _lock:lock, db, owned:Mutex::new(HashMap::new()), mutations:Arc::new(Mutex::new(())), workspace_mutations:Mutex::new(()), quitting:AtomicBool::new(false), quota_cache:Mutex::new(json!({"codex":{"available":false,"error":"Pulsa actualizar para consultar"},"claude":{"available":false,"error":"Sin consultar"}})), quota_refreshing:AtomicBool::new(false), quota_task:Mutex::new(None),codex_jobs:Mutex::new(HashMap::new()), resources:Mutex::new(crate::resources::ResourcesSampler::default()),
             #[cfg(test)] inventory: Arc::new(session_survivors),
             #[cfg(test)] test_hooks: Default::default(),
         };
@@ -367,7 +369,7 @@ impl Runner {
     /// order as rename: a pre-rename snapshot cannot overwrite the renamed fallback.
     fn refresh_status_cache(&self, db: &Store) {
         let value=(|| -> Result<Value> {
-            Ok(json!({"pid":std::process::id(),"generation":self.generation,"sessions":db.sessions()?,"lastSeq":db.last_seq()?,"statusVersion":2,"pulsoVersion":1,"pulsoBoardVersion":1,"pulsoAvailable":self.pulso.as_ref().is_some_and(|p|p.available()),"nativeResumeVersion":1,"terminalSessionVersion":1,"normalTerminalVersion":1,"claudeNativeConfigVersion":1,"terminalStreamVersion":1,"nativePermissionsVersion":1,"runnerVersion":env!("CARGO_PKG_VERSION"),"runnerCommit":env!("JAURIA_RUNNER_COMMIT"),"telemetryVersion":1,"codexVersion":1,"retention":db.retention()?}))
+            Ok(json!({"pid":std::process::id(),"generation":self.generation,"sessions":db.sessions()?,"lastSeq":db.last_seq()?,"statusVersion":2,"orchestrationVersion":1,"orchestrationRevision":crate::orchestration_store::revision(&db.0)?,"pulsoVersion":1,"pulsoBoardVersion":1,"pulsoAvailable":self.pulso.as_ref().is_some_and(|p|p.available()),"nativeResumeVersion":1,"terminalSessionVersion":1,"normalTerminalVersion":1,"claudeNativeConfigVersion":1,"terminalStreamVersion":1,"nativePermissionsVersion":1,"runnerVersion":env!("CARGO_PKG_VERSION"),"runnerCommit":env!("JAURIA_RUNNER_COMMIT"),"telemetryVersion":1,"codexVersion":1,"retention":db.retention()?}))
         })();
         if let Ok(value)=value { *self.status_cache.lock().unwrap()=value; }
     }
@@ -492,6 +494,50 @@ impl Runner {
         Ok(())
     }
 
+    fn set_orchestration(&self,args:&Value)->Result<Value>{
+        let (id,generation,enabled,max)=crate::rpc_contract::orchestration_args(args).map_err(anyhow::Error::msg)?;
+        let check=|db:&Store|->Result<()>{
+            let session=db.session(id)?.context("Sesión desconocida")?;
+            let expected=match session["codex"]["generation"].as_i64(){
+                Some(n)=>format!("{}:{n}",self.generation),None=>self.generation.clone()
+            };
+            ensure!(generation==expected,"La sesión cambió de generación");
+            Ok(())
+        };
+        // Never hold the admission or storage locks while awaiting a human.
+        let fence=self.revocations.load(Ordering::Acquire);
+        let pending=if enabled {
+            let dialog=self.confirmation.try_lock().map_err(|_|anyhow::anyhow!("Ya hay una confirmación pendiente"))?;
+            let (decision,dir)={
+                let db=self.db.lock().unwrap();
+                check(&db)?;
+                crate::orchestration::Decision::prepare(&db.0,id,max,self.settings.limit())?
+            };
+            Some((decision.confirm()?,dir,dialog))
+        }else{None};
+        let _gate=self.mutations.lock().unwrap();
+        ensure!(!self.quitting.load(Ordering::Acquire),"runner is shutting down");
+        let mut db=self.db.lock().unwrap();
+        check(&db)?;
+        let tx=db.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some((decision,_dir,_dialog))=pending{
+            ensure!(self.revocations.load(Ordering::Acquire)==fence,"Autorización cancelada");
+            decision.commit(&tx,self.settings.limit())?;
+            // Re-read the effective process scope before publishing the grant.
+            // No credential leaves this process in orchestrationVersion 1.
+            crate::orchestration::ProcessGrant::current(&tx,&self.generation,id)?;
+        }else{
+            self.revocations.fetch_add(1,Ordering::AcqRel);
+            crate::orchestration_store::revoke(&tx,id)?;
+        }
+        let max=tx.query_row("SELECT coalesce((SELECT max_children FROM orchestration_grants WHERE session_id=?1),?2)",
+            rusqlite::params![id,max as i64],|r|r.get::<_,i64>(0))?;
+        let revision=crate::orchestration_store::revision(&tx)?;
+        tx.commit()?;
+        self.refresh_status_cache(&db);
+        Ok(json!({"id":id,"enabled":enabled,"maxChildren":max,"revision":revision}))
+    }
+
     fn request(self: &Arc<Self>, request: Value) -> Result<Value> {
         ensure!(request["version"] == 1, "unsupported protocol version");
         let supplied = request["token"].as_str().unwrap_or("");
@@ -503,6 +549,8 @@ impl Runner {
         let allowed = crate::rpc_contract::allowed_args(op).context("unknown operation")?;
         ensure!(args.keys().all(|k| allowed.contains(&k.as_str())), "unexpected argument");
         let args = &request["args"];
+        if op=="orchestration_tree" {return crate::orchestration_store::tree(&self.db.lock().unwrap().0);}
+        if op=="orchestration_set" {return self.set_orchestration(args);}
         if op == "get_settings" { return Ok(self.settings.snapshot()); }
         // Seen state only: no mutation gate, no custody, no permission change.
         if op == "mark_seen" {
@@ -2293,6 +2341,59 @@ mod pulso_revision_tests {
         let value=status(&runner)?;
         assert_eq!(value["pulsoAvailable"],false);
         assert!(value.get("pulsoRevision").is_none() && value.get("pulsoRevisionVersion").is_none());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod orchestration_tests {
+    use super::*;
+
+    #[test]
+    fn authenticated_requests_fence_generations_and_restore_ancestry_without_socket() -> Result<()> {
+        let tmp=tempfile::Builder::new().prefix("aw-orq-").tempdir_in("/tmp")?;
+        let root=fs::canonicalize(tmp.path())?;
+        fs::set_permissions(&root,fs::Permissions::from_mode(0o700))?;
+        let open=|| Runner::open(root.join("data"),root.join("sock"),root.join("token")).map(Arc::new);
+        let rpc=|r:&Arc<Runner>,op:&str,args:Value|r.request(json!({"version":1,"token":r.token,"op":op,"args":args}));
+        let r=open()?;
+        let status=rpc(&r,"status",json!({}))?;
+        assert_eq!(status["orchestrationVersion"],1);
+        assert_eq!(status["orchestrationRevision"],0);
+        {
+            let mut db=r.db.lock().unwrap();
+            for id in ["parent","child"] {
+                db.insert(&json!({"id":id,"title":id,"kind":"codex","cwd":root,"status":"running","rows":24,"cols":80}))?;
+            }
+            let (decision,_dir)=crate::orchestration::Decision::prepare(&db.0,"parent",1,2)?;
+            decision.confirmed_for_test().commit(&db.0,2)?;
+            db.0.execute("INSERT INTO orchestration_links VALUES('child','parent','parent','codex',?,1)",[root.to_str()])?;
+            db.output("child","AQ==")?;
+            for id in ["parent","child"] { db.state(id,"exited",json!({}))?; }
+        }
+        let tree=rpc(&r,"orchestration_tree",json!({}))?;
+        assert_eq!(tree["revision"],2);
+        let purged=rpc(&r,"purge_history",json!({"id":"child","confirmed":true}))?;
+        assert_eq!(purged["purgedRanges"],1);
+        assert_eq!(rpc(&r,"orchestration_tree",json!({}))?,tree);
+        let mut args=json!({"id":"parent","generation":r.generation,"enabled":false,"maxChildren":1});
+        let mut forged=args.clone();
+        forged["enabled"]=json!(true);
+        forged["nativeConfirmed"]=json!(true);
+        assert!(rpc(&r,"orchestration_set",forged).is_err());
+        drop(r);
+        let r=open()?;
+        assert_eq!(rpc(&r,"orchestration_tree",json!({}))?,tree);
+        assert!(rpc(&r,"orchestration_set",args.clone()).is_err());
+        args["generation"]=json!(r.generation);
+        let revoke=rpc(&r,"orchestration_set",args.clone())?;
+        assert_eq!(revoke["revision"],3);
+        assert_eq!(rpc(&r,"orchestration_set",args.clone())?,revoke);
+        args["id"]=json!("child");
+        args["enabled"]=json!(true);
+        assert!(rpc(&r,"orchestration_set",args).unwrap_err().to_string().contains("hija"));
+        assert_eq!(rpc(&r,"orchestration_tree",json!({}))?["children"],tree["children"]);
+        assert_eq!(rpc(&r,"status",json!({}))?["orchestrationRevision"],3);
         Ok(())
     }
 }

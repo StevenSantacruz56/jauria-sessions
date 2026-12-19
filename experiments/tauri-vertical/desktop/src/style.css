@@ -737,3 +737,6 @@ html[data-theme="dark"] .brand-dark { display: block; }
 .status-version { color: var(--dim); }
 .status-version[data-mismatch="true"]::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--state-attention); }
 @media (max-width: 1199px) { .status-version { display: none; } }
+
+.session-item[data-orchestration="root"] .provider-badge { outline: 1px solid currentColor; outline-offset: 2px; }
+.session-item[data-orchestration="child"] .session-item-title::before { content: "↳ "; }

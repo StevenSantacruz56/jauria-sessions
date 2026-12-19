@@ -12,6 +12,8 @@ pub fn allowed_args(op: &str) -> Option<&'static [&'static str]> {
         // workspaceAfter is still accepted, and ignored, so a 1.3.x app can
         // connect while this runner keeps serving its sessions.
         "status" => &["workspaceAfter"],
+        "orchestration_tree" => &[],
+        "orchestration_set" => &["id","generation","enabled","maxChildren"],
         "get_settings" => &[],
         "set_settings" => &["maxConcurrentSessions", "pulsoAutoAccess"],
         "set_provider_signals" => &["enabled"],
@@ -121,4 +123,13 @@ mod tests {
         assert!(allowed_args("register_project").is_none());
         assert!(allowed_args("set_settings").unwrap().contains(&"pulsoAutoAccess"));
     }
+}
+
+// No MCP operations in v1. Restricted operations never enter allowed_args.
+pub fn orchestration_args(args:&Value)->Result<(&str,&str,bool,usize), &'static str>{
+    let id=args["id"].as_str().filter(|id|!id.is_empty() && id.len()<=64 && id.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-')).ok_or("ID inválido")?;
+    let generation=args["generation"].as_str().filter(|g|!g.is_empty() && g.len()<=128).ok_or("Generación inválida")?;
+    let enabled=args["enabled"].as_bool().ok_or("enabled inválido")?;
+    let max=args["maxChildren"].as_u64().filter(|n|(1..=7).contains(n)).ok_or("Cuota inválida")?;
+    Ok((id,generation,enabled,max as usize))
 }

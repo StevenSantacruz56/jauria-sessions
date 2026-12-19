@@ -1,3 +1,4 @@
+import { installOrchestration } from './orchestration-fixture.ts';
 /** Live sessions first (1.4.1). With a runner that announces
  * sessionEventsVersion, connecting follows the open sessions at once and reads
  * the saved history of each session on its own (`session_events`): a closed
@@ -25,6 +26,7 @@ const url = server.resolvedUrls!.local[0];
 type Options = { lazy: boolean; bulk: number; holdLegacy?: boolean; holdPrior?: boolean; extra?: boolean; codex?: boolean; fails?: Record<string, number>; purgeRuns?: boolean; rolled?: boolean; tail?: boolean; rows?: number };
 
 async function install(page: Page, options: Options) {
+  await installOrchestration(page);
   await page.addInitScript(options => {
     const w = window as any;
     const generation = 'g1';
@@ -144,6 +146,8 @@ async function install(page: Page, options: Options) {
       if (cmd.startsWith('plugin:')) return cmd === 'plugin:event|listen' ? 1 : cmd === 'plugin:notification|is_permission_granted' ? false : undefined;
       if (cmd === 'confirm_history') { calls.push({ op: a.op, args: a.args }); w.archiveFixture.purge(a.args.id); return { ok: true }; }
       if (cmd !== 'runner_request') throw new Error(`Unexpected invoke ${cmd}`);
+      const orchestrationReply = (window as any).orchestrationFixture.rpc(a, status);
+      if (orchestrationReply) return orchestrationReply;
       calls.push({ op: a.op, args: structuredClone(a.args) });
       const args = a.args;
       if (a.op === 'status') return { ok: true, result: status() };

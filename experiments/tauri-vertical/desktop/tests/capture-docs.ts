@@ -1,3 +1,4 @@
+import { installOrchestration } from './browser/orchestration-fixture.ts';
 /** Documentation screenshots of Jauría 1.4.0, regenerated with one command.
  * Real shell, CSS and xterm in Chrome; synthetic Tauri boundary and synthetic
  * data only (no runner, providers, profile, real names or real paths).
@@ -20,6 +21,7 @@ await server.listen();
 const url = server.resolvedUrls!.local[0];
 
 async function install(page: Page) {
+  await installOrchestration(page);
   await page.addInitScript(() => {
     const w = window as any;
     const HOME = '/Users/tu-usuario';
@@ -101,6 +103,8 @@ async function install(page: Page) {
         return { ok: true, result: structuredClone(result) };
       }
       if (cmd === 'runner_request') {
+        const orchestrationReply = (window as any).orchestrationFixture.rpc(a, status);
+        if (orchestrationReply) return orchestrationReply;
         if (a.op === 'status') return { ok: true, result: status() };
         if (a.op === 'telemetry') return { ok: true, result: telemetry() };
         if (a.op === 'get_settings') return { ok: true, result: status().settings };

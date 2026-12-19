@@ -1,3 +1,4 @@
+import { installOrchestration } from './orchestration-fixture.ts';
 /**
  * Runner 1.4 E attention in the real app (main.ts + xterm), synthetic Tauri
  * boundary only: no runner, profile, provider or OS settings. The harness
@@ -25,6 +26,7 @@ const shots = process.env.AGENT_ATTENTION_SCREENSHOT_DIR;
  */
 type Options = { runner: boolean; closed?: number; maxAgents?: number; pulso?: boolean; viewport?: { width: number; height: number } };
 async function install(page: Page, options: Options) {
+  await installOrchestration(page);
   await page.addInitScript((options: Options) => {
     const w = window as any;
     const generation = 'agent-fixture';
@@ -136,6 +138,8 @@ async function install(page: Page, options: Options) {
           if (op === 'links') return { ok: true, result: { links: [] } };
         }
         if (cmd === 'runner_request') {
+          const orchestrationReply = (window as any).orchestrationFixture.rpc(request, status);
+          if (orchestrationReply) return orchestrationReply;
           const { op, args } = request; calls.push(op);
           if (op === 'input') return { ok: true, result: { written: String(args?.data ?? '').length } };
           if (op === 'status') return { ok: true, result: status() };

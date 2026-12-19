@@ -6,7 +6,7 @@ use std::path::Path;
 pub const PAGE_BYTES: usize = 256 * 1024;
 pub const PAGE_ROWS: usize = 256;
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 pub const SESSION_METADATA_BYTES: usize = 2 * 1024 * 1024;
 // Keep a global safety floor, plus transport-specific nonfinal growth reserves.
 // Native terminal detail is clamped to 32 KiB by the runtime; legacy/structured
@@ -241,6 +241,7 @@ fn validate_layout(db: &Connection, version: i64, existing: bool) -> Result<()> 
     }
     if version>=4 {crate::legacy_tasks::validate_verification_schema(db)?;}
     if version>=5 {crate::codex_store::validate_schema(db)?;}
+    if version>=6 {crate::orchestration_store::validate_schema(db)?;}
     Ok(())
 }
 
@@ -337,7 +338,7 @@ impl Store {
             tx.pragma_update(None,"user_version",3)?;
             tx.commit()?;
         }
-        if version < SCHEMA_VERSION {
+        if version < 5 {
             let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             crate::codex_store::init(&tx)?;
             for name in &STORAGE_OBJECTS[2..] {tx.execute_batch(&format!("DROP TRIGGER {name}"))?;}
@@ -350,10 +351,18 @@ impl Store {
             // so a 1.3.x runner that reopens this profile can still distinguish
             // them from lost handoff reservations. Part of the v5 migration only.
             tx.execute("UPDATE task_artifacts SET payload=json_set(payload,'$.originalKind','legacy_pre_handoff') WHERE kind='purged' AND json_type(payload,'$.originalKind') IS NULL",[])?;
+            tx.pragma_update(None,"user_version",5)?;
+            tx.commit()?;
+        } else if version>=6 {
+            crate::codex_store::init(&db)?;
+        }
+        if version < 6 {
+            let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if version==5 {crate::codex_store::init(&tx)?;}
+            tx.execute_batch(crate::orchestration_store::SCHEMA)?;
+            validate_layout(&tx,6,true)?;
             tx.pragma_update(None,"user_version",SCHEMA_VERSION)?;
             tx.commit()?;
-        } else {
-            crate::codex_store::init(&db)?;
         }
         let store=Self(db);
         store.retention()?; // Over-quota profiles open: admission is blocked, recovery is not.
