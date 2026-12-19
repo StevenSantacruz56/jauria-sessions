@@ -11,7 +11,7 @@
 
 Jauria es una aplicación de escritorio para macOS que reúne **Codex, Claude Code y terminales zsh**. Abre sesiones en cualquier carpeta, organízalas, consulta su historial y trabaja con dos paneles lado a lado. Puedes ejecutar hasta 8 sesiones simultáneas configurables; ver dos paneles no limita el número de sesiones abiertas. Para editar un mismo repositorio en paralelo, usa un worktree Git distinto por sesión.
 
-**Versión 1.4.2 · macOS Apple Silicon · código GPLv3.** Consulta [VERSION](VERSION), el [changelog](CHANGELOG.md) y las [notas de 1.4.2](docs/RELEASE_1.4.2.md) (la interfaz es la de [1.4.0](docs/RELEASE_1.4.0.md)). La última release publicada en GitHub es la [1.4.2](https://github.com/StevenSantacruz56/jauria-sessions/releases/tag/v1.4.2). El DMG se publica sin firma Developer ID ni notarización; consulta sus límites antes de instalarlo.
+**Versión 2.0.0 en preparación · macOS Apple Silicon · código GPLv3.** Consulta [VERSION](VERSION), el [changelog](CHANGELOG.md) y las [notas de 2.0.0](docs/RELEASE_2.0.0.md). Para descargar una versión publicada, consulta [GitHub Releases](https://github.com/StevenSantacruz56/jauria-sessions/releases). El DMG se publica sin firma Developer ID ni notarización. Revisa sus límites antes de instalarlo.
 
 Proyecto independiente, sin afiliación con OpenAI ni Anthropic.
 
@@ -77,7 +77,7 @@ Puedes volver directamente a una sesión viva, consultar su historial o editar y
 
 ### Pulso con Claude Code y Codex
 
-Pulso es el tablero local de proyectos, fases y avances de Jauría. Desde 1.3.3, las sesiones nuevas de Claude Code y Codex iniciadas desde Jauría reciben automáticamente el MCP `jauria-pulso` y acceso a todos los proyectos locales, incluida la creación. El interruptor **Configuración → Pulso y agentes → Acceso automático a Pulso** está activado por defecto y permite apagarlo. Cada sesión usa una credencial privada revocada al terminar; Jauría no cambia los permisos nativos de archivos, comandos o red.
+Pulso es el tablero local de proyectos, fases y avances de Jauría. Las sesiones hijas de Codex no reciben acceso automático a Pulso. Desde 1.3.3, las demás sesiones nuevas de Claude Code y Codex iniciadas desde Jauría reciben automáticamente el MCP `jauria-pulso` y acceso a todos los proyectos locales, incluida la creación. El interruptor **Configuración → Pulso y agentes → Acceso automático a Pulso** está activado por defecto y permite apagarlo. Cada sesión usa una credencial privada revocada al terminar; Jauría no cambia los permisos nativos de archivos, comandos o red.
 
 Una conversación ya abierta no carga el MCP añadido después de iniciarse. Para continuar allí, usa **Configuración → Pulso y agentes → Dar o quitar acceso a una sesión ya abierta** y **Copiar instrucciones para el agente**. Ese texto incluye la ruta del permiso privado, pero no su token; compártelo únicamente en la conversación elegida. Las políticas manuales recordadas pueden acotar el acceso por proyecto, herramienta y carpeta. [Alcance y seguridad](docs/PULSO.md#privacidad-permisos-y-límites).
 

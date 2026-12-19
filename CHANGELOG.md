@@ -4,6 +4,10 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-19
+
+Una sesión de Codex autorizada puede lanzar sesiones hijas, enviarles instrucciones y recoger resultados. La bandeja reúne las decisiones pendientes y el historial ofrece contexto local para retomar una conversación. Consulta la migración y los riesgos conocidos en las [notas de 2.0.0](docs/RELEASE_2.0.0.md).
+
 ### Orquestación: interfaz
 
 - La barra lateral agrupa las hijas por sesión y muestra carpeta, proveedor, estado, cuota y cola. Permite abrir una hija, revocar la autorización, cancelar mensajes en cola y revisar resultados como texto no confiable.
@@ -20,7 +24,7 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 - En Nueva sesión, elige Codex y «Abrir Codex para orquestar». Cuando esté listo, autoriza el lanzamiento desde el menú de la sesión. Tras revocar, reconecta Codex o abre otra sesión y vuelve a confirmar.
 - El orquestador puede lanzar hijas Codex en su carpeta o subcarpetas, listar sus estados y consultar cada recibo por clave. Las hijas no pueden lanzar otras sesiones ni reciben acceso automático a Pulso. Los permisos siguen requiriendo intervención humana.
-- Las entregas inciertas quedan registradas sin reenvío automático. El perfil se respalda antes de migrar a SQLite v7.
+- Las entregas inciertas quedan registradas sin reenvío automático. El runner respalda la base existente antes de migrar el esquema de SQLite hasta v9.
 
 ### Orquestación: identidad y autorización
 
