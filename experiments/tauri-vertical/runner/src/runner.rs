@@ -774,6 +774,7 @@ impl Runner {
             })();
             match result {
                 Ok((mut value,available))=>{
+                    self.admissions.lock().unwrap().revision+=1;
                     self.terminal_streams.purged(id);
                     if available {self.terminal_streams.retention_changed();}
                     self.retention_into(&mut value["retention"]);
