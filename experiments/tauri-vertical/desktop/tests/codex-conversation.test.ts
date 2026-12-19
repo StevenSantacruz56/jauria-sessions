@@ -2,6 +2,7 @@
  * No WebKit, layout, native dialog, process execution or provider is exercised.
  * Run from desktop: node --experimental-strip-types --test tests/*.test.ts
  */
+import { continuation } from '../src/session-lifecycle.ts';
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { setImmediate as nextImmediate } from 'node:timers/promises';
@@ -455,10 +456,15 @@ test('history retries back off to 30 seconds and stop on deselection, close and 
   f.view.select(session, [], failure);
   for (let i = 0; i < 7; i++) {
     f.view.select(session, [], failure);
-    await f.poll();
+    const retry = [...f.timers].filter(([id]) => f.delays[id - 1] !== 3000);
+    assert.equal(retry.length, 1);
+    const [[id, callback]] = retry;
+    f.timers.delete(id);
+    callback();
+    await settle();
     assert.equal(f.input().disabled, true);
   }
-  assert.deepEqual(f.delays, [1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
+  assert.deepEqual(f.delays.filter(ms => ms !== 3000), [1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
   assert.equal(reads, 7);
   f.view.select(null);
   assert.equal(f.timers.size, 0);
@@ -469,5 +475,26 @@ test('history retries back off to 30 seconds and stop on deselection, close and 
   f.view.select(session, [], failure);
   f.view.dispose();
   assert.equal(f.timers.size, 0);
-  assert.deepEqual(f.calls, []);
+  assert.ok(f.calls.every(call => call.op === 'codex_state'));
+});
+
+test('a failed local excerpt keeps Continuar conversación tied to codex_state', async t => {
+  const f = fixture(t);
+  const session = { id: 'a', status: 'interrupted', kind: 'codex', transport: 'app-server',
+    codex: { generation: 1, nativeThreadId: 'native-thread' } };
+  f.snapshot = ready('a', { status: session.status, connectionStatus: session.status, hasNativeTurns: true });
+  const action = () => continuation(session, { nativeResume: false, codex: true },
+    f.view.recovery(1, 'native-thread', session.status)).action;
+  f.view.select(session);
+  await settle();
+  assert.equal(action(), 'continue');
+  f.view.select(session, [], { auto: false, retry: async () => {} });
+  assert.equal(action(), 'continue');
+  await settle();
+  assert.equal(action(), 'continue');
+  assert.ok(f.input().disabled);
+  f.snapshot.hasNativeTurns = false;
+  await f.click('Actualizar estado');
+  assert.equal(action(), 'restart');
+  assert.ok(f.calls.every(call => call.op === 'codex_state'));
 });

@@ -60,6 +60,7 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
   const actions = el('div', '', 'codex-conversation-toolbar');
   const hint = el('p', 'Enter: nueva línea · ⌘/Ctrl + Enter: enviar. La aceptación de la tarea se registra en Revisión.', 'codex-conversation-muted');
   const cache = new Map<string, State>(); let current: State | null = null, disposed = false, reading = false, epoch = 0, composing = false;
+  let historyTimer: ReturnType<typeof setTimeout> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const seenLabels = new Map<string, HTMLElement>();
   let seenRequests: readonly string[] = [];
@@ -77,7 +78,7 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
   let delay = 1000;
   async function retryRead() {
     if (!failure || disposed || retryHistory.disabled) return;
-    stopTimer();
+    clearTimeout(historyTimer);
     const token = epoch;
     retryHistory.disabled = true;
     try { await failure.retry(); }
@@ -85,7 +86,7 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
       if (token === epoch && !disposed && failure) {
         retryHistory.disabled = false;
         delay = Math.min(30000, delay * 2);
-        schedule();
+        scheduleHistory();
       }
     }
   }
@@ -110,12 +111,12 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
   const hiddenWindow = () => typeof doc.visibilityState === 'string' && doc.visibilityState !== 'visible';
   const onVisible = () => { if (!hiddenWindow() && pausedHidden) { pausedHidden = false; void refresh(); } };
   if (typeof doc.addEventListener === 'function') doc.addEventListener('visibilitychange', onVisible);
+  function scheduleHistory(): void {
+    clearTimeout(historyTimer);
+    if (failure?.auto && !retryHistory.disabled) historyTimer = setTimeout(() => { void retryRead(); }, delay);
+  }
   function schedule(): void {
     stopTimer(); if (disposed || !current) return;
-    if (failure) {
-      if (failure.auto && !retryHistory.disabled) timer = setTimeout(() => { void retryRead(); }, delay);
-      return;
-    }
     if (reading) return;
     if (hiddenWindow()) { pausedHidden = true; return; }
     timer = setTimeout(() => { timer = undefined; void refresh(); }, 3000);
@@ -130,7 +131,6 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
     }
   }
   async function refresh(): Promise<void> {
-    if (failure) return;
     stopTimer(); const s = current, token = epoch;
     if (!s || disposed || reading) return;
     reading = true; paint();
@@ -148,7 +148,11 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
       for (const id of s.requestErrors.keys()) if (!liveIds.has(id)) s.requestErrors.delete(id);
       accept(s);
     } catch { if (active(s) && token === epoch) { s.online = false; s.error = 'Sin conexión confirmada con el runner. Se conserva el borrador; no se reenvía ningún mensaje.'; } }
-    finally { reading = false; if (!disposed) { paint(); schedule(); recoveryChanged?.(); } }
+    finally {
+      reading = false;
+      if (!disposed && current && token !== epoch) void refresh();
+      else if (!disposed) { paint(); schedule(); recoveryChanged?.(); }
+    }
   }
   function entry(s: State, value: Entry): void {
     value.key = clipped(value.key, 2048);
@@ -194,17 +198,17 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
     partial.textContent = s.purged ? 'Actividad eliminada. Se muestra únicamente la actividad posterior.' : 'Mostrando actividad reciente. Hay contenido anterior fuera de esta vista.';
     historyError.hidden = !failure;
     input.disabled = !!failure;
-    refreshButton.disabled = reading || !!failure;
+    refreshButton.disabled = reading;
     const live = v?.turns.find(t => t.generation === v.generation && ['running', 'cancel_requested'].includes(t.status));
     stopButton.hidden=!live;
-    stopButton.disabled = !s.online || s.busy || !live || live.status === 'cancel_requested' || s.stopIntent === live.turnId;
+    stopButton.disabled = !!failure || !s.online || s.busy || !live || live.status === 'cancel_requested' || s.stopIntent === live.turnId;
     // Only on change: WebKit drops a click whose text node a repaint replaced between press and release.
     const stopLabel = live && (live.status === 'cancel_requested' || s.stopIntent === live.turnId) ? 'Cancelación solicitada' : 'Cancelar turno';
     if (stopButton.textContent !== stopLabel) stopButton.textContent = stopLabel;
     resumeButton.hidden = (!!recoveryChanged && v?.connectionStatus !== 'running') || !v || !['closed', 'interrupted'].includes(v.status);
     resumeButton.disabled = !canResumeHere();
-    sendButton.disabled = !s.online || s.busy || !!s.pending || v?.status !== 'idle' || v?.acceptingTurns===false || !v?.nativeThreadId || (v?.connectionStatus!==undefined && v.connectionStatus!=='running') || !s.draft.trim();
-    retryButton.hidden = !s.pending; retryButton.disabled = !s.online || s.busy;
+    sendButton.disabled = !!failure || !s.online || s.busy || !!s.pending || v?.status !== 'idle' || v?.acceptingTurns===false || !v?.nativeThreadId || (v?.connectionStatus!==undefined && v.connectionStatus!=='running') || !s.draft.trim();
+    retryButton.hidden = !s.pending; retryButton.disabled = !!failure || !s.online || s.busy;
     // Never replace or rewrite the composer during polling: preserve focus/IME.
     const ts = JSON.stringify(v?.turns ?? []);
     if (ts !== turnSignature) { turnSignature = ts; turns.replaceChildren(); for (const t of v?.turns ?? []) turns.append(el('p', `Turno ${t.turnId} · ${t.status==='running' && !t.nativeTurnId?'Turno solicitado':label(t.status)}${t.outcome ? ` · ${label(t.outcome)}` : ''}`, 'codex-conversation-muted')); }
@@ -234,10 +238,10 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
       const d = s.details.get(r.id), supported = r.method === 'item/commandExecution/requestApproval';
       if (!supported) row.append(el('p', 'Este tipo de solicitud solo admite denegación en esta aplicación.'));
       if (d) { const detail = el('pre', (JSON.stringify(d.payload, null, 2) ?? 'Sin metadatos').replace(/[^\x20-\x7e\n\r\t]/g,c=>`\\u${c.charCodeAt(0).toString(16).padStart(4,'0')}`)); detail.tabIndex = 0; row.append(detail); }
-      const load = button(d ? 'Actualizar comando' : 'Ver comando', () => { void details(s, r); }); load.disabled = s.busy || !s.online; row.append(load);
+      const load = button(d ? 'Actualizar comando' : 'Ver comando', () => { void details(s, r); }); load.disabled = !!failure || s.busy || !s.online; row.append(load);
       for (const decision of ['accept', 'deny'] as const) {
         const b = button(decision === 'accept' ? 'Aceptar comando…' : 'Denegar…', () => { void permission(s, r, decision); });
-        b.disabled = !s.online || s.busy || r.status !== 'pending' || r.generation !== s.summary?.generation || (decision === 'accept' && (!supported || !d || d.status !== 'pending'));
+        b.disabled = !!failure || !s.online || s.busy || r.status !== 'pending' || r.generation !== s.summary?.generation || (decision === 'accept' && (!supported || !d || d.status !== 'pending'));
         if (decision !== 'accept' || supported) row.append(b);
       }
       if (s.online && r.status === 'pending' && r.generation === s.summary?.generation) {
@@ -257,7 +261,7 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
     }
   }
   async function details(s: State, r: Permission): Promise<void> {
-    if (!active(s) || s.busy || !s.online) return;
+    if (failure || !active(s) || s.busy || !s.online) return;
     const token = epoch; s.busy = true; paint();
     try {
       const d = obj(await request<unknown>('codex_request', { id: s.id, requestId: r.id }));
@@ -268,7 +272,7 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
     finally { s.busy = false; if (active(s)) paint(); }
   }
   async function permission(s: State, r: Permission, decision: 'accept' | 'deny'): Promise<void> {
-    if (!active(s) || s.busy || !s.online || r.status !== 'pending' || !s.summary?.requests.some(live => live.id === r.id && live.turnId === r.turnId && live.attemptId === r.attemptId && live.status === 'pending') || s.summary?.generation !== r.generation || (decision === 'accept' && (r.method !== 'item/commandExecution/requestApproval' || !s.details.has(r.id)))) return;
+    if (failure || !active(s) || s.busy || !s.online || r.status !== 'pending' || !s.summary?.requests.some(live => live.id === r.id && live.turnId === r.turnId && live.attemptId === r.attemptId && live.status === 'pending') || s.summary?.generation !== r.generation || (decision === 'accept' && (r.method !== 'item/commandExecution/requestApproval' || !s.details.has(r.id)))) return;
     s.busy = true; const generation = r.generation; paint();
     try {
       const result = await confirm<unknown>('codex_permission', { id: s.id, requestId: r.id, generation, decision });
@@ -278,7 +282,7 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
     finally { s.busy = false; if (active(s)) { paint(); void refresh(); } }
   }
   async function submit(s: State, prior?: Submission): Promise<void> {
-    if (!active(s) || s.busy || !s.online || !s.summary || (!prior && (s.pending || s.summary.status !== 'idle' || s.summary.acceptingTurns===false || !s.summary.nativeThreadId || (s.summary.connectionStatus!==undefined && s.summary.connectionStatus!=='running') || !s.draft.trim()))) return;
+    if (failure || !active(s) || s.busy || !s.online || !s.summary || (!prior && (s.pending || s.summary.status !== 'idle' || s.summary.acceptingTurns===false || !s.summary.nativeThreadId || (s.summary.connectionStatus!==undefined && s.summary.connectionStatus!=='running') || !s.draft.trim()))) return;
     const p = prior ?? { id: s.id, commandId: crypto.randomUUID(), turnId: crypto.randomUUID(), attemptId: crypto.randomUUID(), generation: s.summary.generation, prompt: s.draft };
     s.pending = p; s.busy = true; s.error = ''; s.message = prior ? 'Consultando el mismo envío, sin crear otro intento…' : 'Enviando al runner…'; paint();
     try {
@@ -300,7 +304,7 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
   }
   async function stop(s: State): Promise<void> {
     const v = s.summary, t = v?.turns.find(t => t.generation === v.generation && t.status === 'running');
-    if (!active(s) || !s.online || s.busy || !v || !t || s.stopIntent === t.turnId) return;
+    if (failure || !active(s) || !s.online || s.busy || !v || !t || s.stopIntent === t.turnId) return;
     s.busy = true; s.stopIntent = t.turnId; paint();
     try { await request('codex_interrupt', { id: s.id, turnId: t.turnId, attemptId: t.attemptId, generation: t.generation }); if (!disposed && s.summary?.generation === t.generation) s.message = 'Cancelación solicitada. El acuse solo registra la intención; esperando estado del turno.'; }
     catch { if (!disposed && s.summary?.generation === t.generation) { s.online = false; s.error = 'Respuesta de interrupción desconocida. Actualiza el estado; el proceso no se considera detenido.'; s.stopIntent = ''; } }
@@ -342,15 +346,15 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
         if (current && changed) updateSeenLabels();
         return;
       }
-      stopTimer(); epoch++; current = session ? state(session.id) : null; root.hidden = !current; composing = false;
+      stopTimer(); clearTimeout(historyTimer); epoch++; current = session ? state(session.id) : null; root.hidden = !current; composing = false;
       delay = 1000; retryHistory.disabled = false;
       entryNodes.clear(); seenLabels.clear(); history.replaceChildren(); turns.replaceChildren(); permissions.replaceChildren(); turnSignature = ''; permissionSignature = '';
       if (!current) { input.value = ''; return; }
       input.value = current.draft;
-      current.online = false;
+      if (!same) current.online = false;
       paint();
-      if (failure) schedule();
-      else if (!reading) void refresh();
+      scheduleHistory();
+      if (!reading) void refresh();
     },
     applyEvent(event) {
       if (disposed || !Number.isSafeInteger(event.seq) || !event.sessionId) return;
@@ -379,6 +383,6 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
       // A successful retry paints the complete ordered transcript on selection.
       if (active(s) && !failure) paint();
     },
-    dispose() { if (disposed) return; disposed = true; epoch++; stopTimer(); if (typeof doc.removeEventListener === 'function') doc.removeEventListener('visibilitychange', onVisible); current = null; cache.clear(); entryNodes.clear(); root.remove(); }
+    dispose() { if (disposed) return; disposed = true; epoch++; stopTimer(); clearTimeout(historyTimer); if (typeof doc.removeEventListener === 'function') doc.removeEventListener('visibilitychange', onVisible); current = null; cache.clear(); entryNodes.clear(); root.remove(); }
   };
 }

@@ -20,6 +20,8 @@ export type WorkbenchOptions = {
   bindings?: string[];
   failFirstBinding?: string;
   failHistory?: string;
+  /** A structured turn finishes during the failed read, after the initial selection. */
+  persistentAttention?: string;
   archive?: 'pages' | 'tail';
   nativeTurns?: string[];
   limit?: number;
@@ -63,8 +65,18 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
     else if (options.historyAutoPurge) settings.historyAutoPurge = true;
     const out = (sessionId: string, data: string) => events.push({ seq: events.length + 1, sessionId, kind: 'output', data: btoa(unescape(encodeURIComponent(data))) });
     for (const event of options.history ?? []) events.push({ seq: events.length + 1, ...event });
+    const agent = options.persistentAttention ? { epoch: 1, alertSeq: 0, seenSeq: 0, pending: {} } : undefined;
+    if (agent) {
+      sessions.find(s => s.id === options.persistentAttention).agent = agent;
+      Object.defineProperty(document, 'hasFocus', { value: () => true });
+    }
+    const finishTurn = () => {
+      if (agent) agent.pending = { finished: { seq: ++agent.alertSeq, frame: null } };
+    };
     const status = () => structuredClone({ pid: 77, generation: 'workbench', ...(options.runnerVersion === null ? {} : { runnerVersion: options.runnerVersion ?? '1.4.0' }),
       pulsoVersion: 1, pulsoBoardVersion: 1, pulsoAvailable: true, pulsoSummaryVersion: 1, pulsoRevisionVersion: 1, pulsoRevision: 1,
+      ...(agent ? { agentAttentionVersion: 1, agentAttention: { hasMore: false, durable: true, maxAgents: 128,
+        pendingSessions: Number(agent.alertSeq > 0), pendingAlerts: Number(agent.alertSeq > 0) } } : {}),
       ...(options.archive ? { sessionEventsVersion: 1 } : {}), ...(options.archive === 'tail' ? { sessionTailVersion: 1 } : {}),
       normalTerminalVersion: 1, sessionRenameVersion: 1, ...(options.nativeResume ? { nativeResumeVersion: 1, pulsoBoardCardsVersion: 1 } : {}), telemetryVersion: 1, codexVersion: 1, terminalSessionVersion: 1, claudeNativeConfigVersion: 1, terminalStreamVersion: undefined, nativePermissionsVersion: 1,
       ...(options.settingsVersion === null ? {} : { settingsVersion: options.settingsVersion ?? 2, settings }), ...(retention ? { retention } : {}), ...(options.historyUsage ? { historyUsageVersion: 1 } : {}), ...(options.historyAutoPurge ? { historyAutoPurgeVersion: 1 } : {}), sessions, lastSeq: events.length });
@@ -79,7 +91,7 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
       provider(sessionId: string, method: string, params: unknown) {
         return events.push({ seq: events.length + 1, sessionId, kind: 'provider', data: JSON.stringify({ method, params }) });
       },
-      restoreHistory() { options.failHistory = undefined; }, reads: [], unexpected: [], out, resizes, inputs, calls, native, sessions, links, linkCalls, resumeMode(mode: typeof resumeMode) { resumeMode = mode; },
+      finishTurn, restoreHistory() { options.failHistory = undefined; }, reads: [], unexpected: [], out, resizes, inputs, calls, native, sessions, links, linkCalls, resumeMode(mode: typeof resumeMode) { resumeMode = mode; },
       setTelemetry(value: any) { telemetry = value; }, setRetention(value: any) { retention = value; }, get retention() { return retention; },
       remove(id: string) { const index = sessions.findIndex(s => s.id === id); if (index >= 0) sessions.splice(index, 1); }, get settings() { return settings; },
       setStatus(id: string, value: string) { sessions.find(s => s.id === id).status = value; }, setTitle(id: string, value: string) { sessions.find(s => s.id === id).title = value; }, failStart(error = 'No se pudo abrir la carpeta sintética.', blockingSessionId?: string) { failNextStart = { error, blockingSessionId }; },
@@ -142,7 +154,10 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
         calls.push(a.op);
         if (options.archive && (a.op === 'session_events' || (a.op === 'session_tail_start' && options.archive === 'tail'))) {
           w.workbench.reads.push([a.op, a.args.id]);
-          if (a.op === 'session_events' && options.failHistory === a.args.id) return { ok: false, error: 'Lectura rechazada' };
+          if (a.op === 'session_events' && options.failHistory === a.args.id) {
+            if (agent?.alertSeq === 0) finishTurn();
+            return { ok: false, error: 'Lectura rechazada' };
+          }
           const rows = events.filter(e => e.sessionId === a.args.id && e.seq > (a.args.after ?? 0));
           return { ok: true, result: a.op === 'session_tail_start'
             ? { after: 0, skippedBytes: 0, skippedFrames: 0, totalBytes: rows.reduce((sum, e) => sum + e.data.length, 0) }
@@ -156,6 +171,7 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
           }
           return { ok: true, result: { sessionId: s.id, ...s.codex, connectionStatus: s.status, hasNativeTurns: options.nativeTurns.includes(s.id), turns: [], requests: [] } };
         }
+        if (agent && a.op === 'mark_seen') return { ok: false, error: 'No se permite marcar visto durante la recuperación' };
         if (a.op === 'status') return { ok: true, result: status() };
         if (a.op === 'telemetry') return { ok: true, result: structuredClone(typeof telemetry === 'function' ? telemetry() : telemetry) };
         if (a.op === 'refresh_quotas') return { ok: true, result: { refreshing: true } };

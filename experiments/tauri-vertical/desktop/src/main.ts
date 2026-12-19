@@ -1,7 +1,7 @@
 import { listen } from '@tauri-apps/api/event';
 import { appVersion } from './app-version';
 import { buildCommit, commitLabel, commitsDiffer } from './build-info';
-import { type ArchiveCursor, globalEventApplies, historyExcerpt, historyCoverPatienceMs, historyPageLimit, historyProgress, historyTailBytes, loadAllColumn, loadAllLabel, mebibytes, omittedLine, parseTailStart, tailOmits, transientHistoryError, validArchivePage } from './history-replay';
+import { type ArchiveCursor, type HistoryOrigin, globalEventApplies, historyExcerpt, historyCoverPatienceMs, historyPageLimit, historyProgress, historyTailBytes, loadAllColumn, loadAllLabel, mebibytes, omittedLine, parseTailStart, tailOmits, cancelledHistoryRead, readHistoryPage, validArchivePage } from './history-replay';
 import { mountSettings, settingsArgs, type AppSettings } from './settings-panel';
 import { isPermissionGranted, onAction, requestPermission, sendNotification } from '@tauri-apps/plugin-notification';
 import { NativeAttention, clickedNotice, nativeNoticeContent } from './native-attention';
@@ -967,6 +967,7 @@ function syncVersion() {
   if (suffix.dataset.mismatch !== String(mismatch)) suffix.dataset.mismatch = String(mismatch);
 }
 function refresh() {
+  for (const check of pendingHistoryRetries) check();
   const planning = stageView === 'pulso';
   $('#pulso-panel-host').hidden = !planning;
   $('#open-pulso').setAttribute('aria-pressed', String(planning));
@@ -1149,7 +1150,7 @@ function refresh() {
     view.chat.select(visible && (failed || !historyPending(session)) ? session : null,
       alertById.get(session.id)?.seenRequests, failed ? {
         auto: isLive(session) && stageView === 'terminal' && focusedView === view,
-        retry: () => loadSessionHistory(session.id),
+        retry: () => loadSessionHistory(session.id, 'selection'),
       } : undefined);
   }
   const hasVisibleSession = panes.some((pane, index) => !!pane.id && (index === 0 || split));
@@ -1361,7 +1362,7 @@ function configureConversation(view:View){
   if(view.session.transport!=='app-server' || view.chat)return;
   const inputVersion=loopVersion;
   const guarded=async<T>(op:string,args:Record<string,unknown>):Promise<T>=>{
-    if(!connected || inputVersion!==loopVersion || replaying || historyPending(view.session))throw new Error('La conexión cambió o está recuperando historial. No se reenvía el mensaje.');
+    if(!connected || inputVersion!==loopVersion || replaying || (op !== 'codex_state' && historyPending(view.session)))throw new Error('La conexión cambió o está recuperando historial. No se reenvía el mensaje.');
     const result=await request<T>(op,args);
     if(inputVersion!==loopVersion)throw new Error('Entrega sin confirmar tras reconexión; consulta el mismo envío.');
     return result;
@@ -1505,6 +1506,7 @@ async function evidence(force = false) {
 let lazyHistory = false;
 type SessionArchive = ArchiveCursor & { failed?: boolean; promise?: Promise<void> };
 const archives = new Map<string, SessionArchive>();
+const pendingHistoryRetries = new Set<() => void>();
 const deferredOpen = new Map<string, () => void>();
 let terminalsOpened = 0;
 /**
@@ -1520,7 +1522,7 @@ function needsArchive(session: Session, generation = runner?.generation) {
 function openTerminal(view: View, read = true) {
   const open = deferredOpen.get(view.session.id);
   if (open) { deferredOpen.delete(view.session.id); open(); }
-  if (read && lazyHistory && archives.get(view.session.id)?.state === 'idle' && needsArchive(view.session)) void loadSessionHistory(view.session.id);
+  if (read && lazyHistory && archives.get(view.session.id)?.state === 'idle' && needsArchive(view.session)) void loadSessionHistory(view.session.id, 'selection');
 }
 async function flushArchive(batch: ArchiveBatch) {
   try { await Promise.all(batch.writes); }
@@ -1599,20 +1601,6 @@ async function applyArchiveEvent(event: Event, batch: ArchiveBatch, historical: 
   }
   return true;
 }
-/**
- * Paints the saved history of one session from the runner's archive (sessionEventsVersion 1),
- * oldest first and before anything newer reaches its view, without waiting for other sessions.
- * One read at a time per session; resolves once the archive is caught up. Rows stored meanwhile
- * are read again here, never applied out of order. Writes nothing to the session.
- */
-/**
- * Waits before each retry of a failed `session_events` request: three retries,
- * 0,5 s, 1,5 s and 3 s. A busy store (automatic retention purging a large
- * interleaved session holds it about 3,6 s) makes the bridge give up after 3 s;
- * the next attempt finds it free. Only the bridge's own passing failures are
- * retried (1.4.3): an answer of the runner (`Unknown session`) or an invalid page fails at once.
- */
-const archiveRetryDelays = [500, 1500, 3000];
 /** Sessions whose whole saved history the person asked for («Cargar todo»): no tail replay for them. */
 const fullHistory = new Set<string>();
 type HistoryCover = { node: HTMLElement; timer?: ReturnType<typeof setTimeout> };
@@ -1664,9 +1652,15 @@ async function loadFullHistory(id: string) {
   view.term.reset(); view.stream = undefined; view.purgedText = undefined; view.trimPending = undefined;
   archive.state = 'idle'; archive.seq = 0; archive.missed = false;
   refresh();
-  await loadSessionHistory(id);
+  await loadSessionHistory(id, 'selection');
 }
-function loadSessionHistory(id: string): Promise<void> {
+/**
+ * Paints the saved history of one session from the runner's archive (sessionEventsVersion 1),
+ * oldest first and before anything newer reaches its view, without waiting for other sessions.
+ * One read at a time per session; resolves once the archive is caught up. Rows stored meanwhile
+ * are read again here, never applied out of order. Writes nothing to the session.
+ */
+function loadSessionHistory(id: string, origin: HistoryOrigin): Promise<void> {
   const archive = archives.get(id);
   if (!lazyHistory || !archive || archive.state === 'done') return Promise.resolve();
   if (archive.promise) return archive.promise;
@@ -1676,23 +1670,17 @@ function loadSessionHistory(id: string): Promise<void> {
   let shown = false;
   archive.state = 'loading';
   const failure = `No se pudo recuperar el historial de «${title}»: `;
-  const stale = () => version !== loopVersion || disposed || !views.has(id);
+  const stale = () => version !== loopVersion || disposed || !view || views.get(id) !== view;
   // A closed session (Historial, Interrumpidas) opens on its last screen: covered while it is replayed.
   const view = views.get(id);
   const closedPty = () => !!view && !isLive(view.session) && view.session.transport !== 'app-server';
   let closed = closedPty();
   if (closed) coverView(view!, 'Cargando historial…');
-  /** One page; a passing bridge failure (a busy store answers late) is retried after each delay, from the same cursor. */
-  const readPage = async (): Promise<unknown> => {
-    for (let attempt = 0; ; attempt++) {
-      try { return await request<unknown>('session_events', { id, after: archive.seq, limit: historyPageLimit }); }
-      catch (e) {
-        if ((view?.chat && archive.failed) || attempt >= archiveRetryDelays.length || !transientHistoryError(message(e))) throw e;
-        await new Promise(resolve => setTimeout(resolve, archiveRetryDelays[attempt]));
-        if (stale()) return null;
-      }
-    }
-  };
+  const readPage = () => readHistoryPage(
+    () => request<unknown>('session_events', { id, after: archive.seq, limit: historyPageLimit }),
+    () => ({ selected: stageView === 'history' ? historyId === id : stageView === 'terminal' && activeView() === view,
+      closed: !!view && isClosed(view.session.status), generation: view?.session.codex?.generation }),
+    () => stale() || !!(view?.chat && archive.failed), pendingHistoryRetries, origin);
   let finished = false;
   /** Saved bytes this read will go through (from session_tail_start; 0: unknown) and those read so far: the cover's progress. */
   let readTotal = 0, readBytes = 0;
@@ -1715,6 +1703,7 @@ function loadSessionHistory(id: string): Promise<void> {
         archive.missed = false;
         const page = await readPage();
         if (stale()) return;
+        if (page === cancelledHistoryRead) { archive.state = 'idle'; return; }
         if (!validArchivePage(page)) throw new Error('Respuesta de historial inválida.');
         const events = page.events as Event[];
         // Serialized with terminal_live for the same view: one response at a time enters its parser.
@@ -1950,7 +1939,7 @@ async function pollNativeView(view: View, version: number, stale = () => false):
       if (page.sessionId !== view.session.id) throw new Error('Invalid archived terminal session');
       view.archivedOnly = true; view.liveReady = true;
       // Its ring is gone in this generation: what it printed is only in the archive, which nothing else reads for it.
-      if (lazyHistory && archives.get(view.session.id)?.state === 'idle') void loadSessionHistory(view.session.id);
+      if (lazyHistory && archives.get(view.session.id)?.state === 'idle') void loadSessionHistory(view.session.id, 'background');
       if (source === runnerAttention) runnerAttention.live(view.session.id, page, false, 0);
       ensure(view.session);
       if (runner) runner.sessions = runner.sessions.map(s => s.id === view.session.id ? view.session : s);
@@ -1968,7 +1957,7 @@ async function pollNativeView(view: View, version: number, stale = () => false):
       ? {...page.session, status:view.session.status} : page.session;
     if (deferTerminalGap(after, page.gap, page.durableFrame, page.history, !archiveUnavailable)) {
       if (!view.catchup) { $('#notice').hidden = true; $('#notice').dataset.persistent = 'true'; }
-      if (lazyHistory) void loadSessionHistory(view.session.id);
+      if (lazyHistory) void loadSessionHistory(view.session.id, 'background');
       view.catchup = true;
       view.catchupThrough = page.gap!.lastFrame;
       ensure({...session, terminalStream:{generation:page.generation, history:page.history}});
@@ -2188,7 +2177,7 @@ async function connect() {
       if (filter === 'open' || filter === 'activity') filter = openFilter();
     }
     updateStatus(config.status);
-    for (const s of backfill) void loadSessionHistory(s.id);
+    for (const s of backfill) void loadSessionHistory(s.id, 'background');
     if (previousSelection.some(Boolean)) {
       for (const pane of panes) assign(pane, null);
       previousSelection.forEach((id, i) => { if (id && views.has(id)) assign(panes[i], id); });

@@ -188,8 +188,23 @@ try {
         }), [false, []]);
       });
 
+      await t.test('a rejected local excerpt preserves the verified Codex continuation', async () => {
+        const page = await open({ open: 1, closed: 0, nativeTurns: ['excerpt'], archive: 'pages', failHistory: 'excerpt', sessions: [{
+          id: 'excerpt', title: 'Extracto', cwd: '/synthetic/app', kind: 'codex', transport: 'app-server', status: 'interrupted',
+          codex: { generation: 4, nativeThreadId: 'thread', status: 'interrupted' },
+        }] });
+        await page.locator('#session-list .session-item[data-session-id="excerpt"]').click();
+        const card = page.locator('.pane-recovery:visible');
+        const resume = card.getByRole('button', { name: 'Continuar conversación' });
+        await resume.waitFor();
+        await card.locator('summary').click();
+        await page.locator('#notice-text').filter({ hasText: 'Lectura rechazada' }).waitFor();
+        assert.ok(await resume.isVisible());
+        assert.ok(await resume.isEnabled());
+      });
+
       for (const mode of ['manual', 'automatic']) await t.test(`Codex blocks input and restores missed output once on ${mode} retry`, async () => {
-        const page = await open({ open: 1, closed: 0, nativeTurns: ['retry'], archive: 'pages', failHistory: 'retry', sessions: [{
+        const page = await open({ open: 1, closed: 0, nativeTurns: ['retry'], archive: 'pages', failHistory: 'retry', persistentAttention: 'retry', sessions: [{
           id: 'retry', title: 'Reintento', cwd: '/synthetic/app', kind: 'codex', transport: 'app-server', status: 'interrupted',
           codex: { generation: 4, nativeThreadId: 'thread', status: 'interrupted' },
         }], history: [{ sessionId: 'retry', kind: 'provider', data: JSON.stringify({ method: 'notice', params: { text: 'texto recuperado' } }) }] });
@@ -209,6 +224,16 @@ try {
         assert.ok(await composer.isVisible());
         assert.ok(await composer.isDisabled());
         assert.ok(await page.locator('.codex-conversation:visible button[type=submit]').isDisabled());
+        const assertUnseen = async () => {
+          assert.equal(await row.getAttribute('data-unseen'), 'true');
+          assert.equal(await page.locator('#session-alerts').getAttribute('data-unread'), '1');
+          assert.equal(await page.evaluate(() => (window as any).workbench.calls.includes('mark_seen')), false);
+        };
+        await page.locator('#session-list [data-session-id="retry"][data-unseen="true"]').waitFor();
+        await assertUnseen();
+        // Explicit reselection would queue mark_seen for delivery when history becomes ready.
+        await row.click();
+        await assertUnseen();
         const seq = await page.evaluate(() => {
           const w = (window as any).workbench;
           w.provider('retry', 'userPrompt', { text: 'pregunta previa' });
@@ -228,6 +253,16 @@ try {
         await retry.waitFor({ state: 'hidden' });
         assert.ok(await composer.isEnabled());
         assert.ok(await reads() > before);
+        await assertUnseen();
+        // A new frameless finish on a focused, recovered pane would be marked automatically
+        // without the read-only visit. Wait for two status reads to cover a poll already in flight.
+        const polls = await page.evaluate(() => {
+          const w = (window as any).workbench;
+          w.finishTurn();
+          return w.calls.filter((op: string) => op === 'status').length;
+        });
+        await page.waitForFunction(n => (window as any).workbench.calls.filter((op: string) => op === 'status').length >= n + 2, polls);
+        await assertUnseen();
         assert.deepEqual(await entries.allTextContents(), ['texto recuperado', 'pregunta previa', 'respuesta durante el fallo']);
         assert.deepEqual(await page.evaluate(() => {
           const w = (window as any).workbench;
