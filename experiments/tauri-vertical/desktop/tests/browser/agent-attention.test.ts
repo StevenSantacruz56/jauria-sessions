@@ -26,7 +26,7 @@ const shots = process.env.AGENT_ATTENTION_SCREENSHOT_DIR;
  */
 type Options = { runner: boolean; closed?: number; maxAgents?: number; pulso?: boolean; viewport?: { width: number; height: number } };
 async function install(page: Page, options: Options) {
-  await installOrchestration(page);
+  await installOrchestration(page, { messagingVersion: 1 });
   await page.addInitScript((options: Options) => {
     const w = window as any;
     const generation = 'agent-fixture';
@@ -72,7 +72,7 @@ async function install(page: Page, options: Options) {
     // Closed sessions come from a previous runner generation: only status carries their agent (no terminal_live ring).
     const row = (s: any, listed?: Set<string>) => ({ ...s, terminalStream: { generation: s.id.startsWith('closed-') ? 'previous-generation' : generation, history: history(s.id) }, ...(options.runner && listed?.has(s.id) ? { agent: structuredClone(agents.get(s.id)) } : {}) });
     const status = () => { const { listed, summary } = listing();
-      return structuredClone({ pid: 123, generation, terminalStreamVersion: 1, normalTerminalVersion: 1, sessions: sessions.map(s => row(s, listed)), lastSeq: 0,
+      return structuredClone({ ...(window as any).orchestrationFixture.status(), pid: 123, generation, terminalStreamVersion: 1, normalTerminalVersion: 1, sessions: sessions.map(s => row(s, listed)), lastSeq: 0,
         ...(options.pulso ? { pulsoVersion: 1, pulsoBoardVersion: 1, pulsoAvailable: true } : {}),
         ...(options.runner ? { agentAttentionVersion: 1, agentAttention: summary } : {}) }); };
     Object.defineProperty(document, 'hasFocus', { value: () => focused });

@@ -30,7 +30,7 @@ await server.listen();
 const url = server.resolvedUrls!.local[0];
 
 async function installMock(page: Page) {
-  await installOrchestration(page);
+  await installOrchestration(page, { messagingVersion: 1 });
   await page.addInitScript(() => {
     const w = window as any;
     const session = { id: 'foreground', title: 'Codex PTY geometry fixture', kind: 'codex',
@@ -47,7 +47,7 @@ async function installMock(page: Page) {
     let focused = true, holdReplay = false, interruptError = '', evidence: any, agent: any = null;
     const marks: any[] = [];
     // agent !== null: a 1.4 E runner (agentAttentionVersion) delivering state and alerts through status.
-    const status = () => structuredClone({ pid: 123, generation: 'synthetic-geometry',
+    const status = () => structuredClone({ ...(window as any).orchestrationFixture.status(), pid: 123, generation: 'synthetic-geometry',
       normalTerminalVersion: 1, sessions: [agent ? { ...session, agent } : session, other, closed], lastSeq: events.length,
       ...(agent ? { agentAttentionVersion: 1, agentAttention: { hasMore: false, pendingSessions: Object.keys(agent.pending).length ? 1 : 0,
         pendingAlerts: Object.keys(agent.pending).length, durable: true, maxAgents: 128 } } : {}) });

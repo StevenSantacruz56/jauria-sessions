@@ -57,7 +57,7 @@ for line in sys.stdin:
     elif method == "account/read":
         result = dict(account=dict(type="chatgpt"))
     elif method in ("thread/start", "thread/resume"):
-        if servers:
+        if servers and params["cwd"] != ".":
             threading.Thread(target=launch, daemon=True).start()
         else:
             (home / "thread-request").touch()
@@ -74,7 +74,7 @@ for line in sys.stdin:
                       sandbox=dict(type="workspaceWrite", networkAccess=False, writableRoots=[]),
                       thread=dict(id="thread-"+cwd.name, environments=[env]))
     elif method == "turn/start":
-        assert not servers and params["input"][0]["text"] == "fixture"
+        assert params["input"][0]["text"] == "fixture"
         (home / ("sent-"+cwd.name)).touch()
         result = dict(turn=dict(id="native-"+cwd.name))
     print(json.dumps(dict(id=msg["id"], result=result)), flush=True)

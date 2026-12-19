@@ -156,6 +156,8 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
         return { ok: false, error: 'unexpected' };
       }
       if (cmd === 'runner_request') {
+        if (['orchestration_send','orchestration_wait','orchestration_report','orchestration_results'].includes(a.op))
+          throw new Error('Restricted operation on bridge');
         const orchestrationReply = (window as any).orchestrationFixture.rpc(a, status);
         if (orchestrationReply?.ok && a.op === 'start_codex') sessions.push(structuredClone(orchestrationReply.result));
         if (orchestrationReply) return orchestrationReply;

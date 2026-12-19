@@ -233,6 +233,7 @@ impl CodexJob {
 
 #[path="runner_orchestration.rs"] mod runner_orchestration;
 
+#[path="orchestration_queue.rs"] pub(crate) mod orchestration_queue;
 #[path="runner_launch.rs"] pub(crate) mod runner_launch;
 
 pub struct Runner {
@@ -384,7 +385,7 @@ impl Runner {
     fn refresh_status_cache(&self, db: &Store) {
         let value=(|| -> Result<Value> {
             self.admissions.lock().unwrap().observe(&db.0)?;
-            Ok(json!({"pid":std::process::id(),"generation":self.generation,"sessions":db.sessions()?,"lastSeq":db.last_seq()?,"statusVersion":2,"orchestrationVersion":1,"orchestrationLaunchVersion":1,"pulsoVersion":1,"pulsoBoardVersion":1,"pulsoAvailable":self.pulso.as_ref().is_some_and(|p|p.available()),"nativeResumeVersion":1,"terminalSessionVersion":1,"normalTerminalVersion":1,"claudeNativeConfigVersion":1,"terminalStreamVersion":1,"nativePermissionsVersion":1,"runnerVersion":env!("CARGO_PKG_VERSION"),"runnerCommit":env!("JAURIA_RUNNER_COMMIT"),"telemetryVersion":1,"codexVersion":1,"retention":db.retention()?}))
+            Ok(json!({"pid":std::process::id(),"generation":self.generation,"sessions":db.sessions()?,"lastSeq":db.last_seq()?,"statusVersion":2,"orchestrationVersion":1,"orchestrationLaunchVersion":1,"orchestrationMessagingVersion":crate::rpc_contract::ORCHESTRATION_MESSAGING_VERSION,"pulsoVersion":1,"pulsoBoardVersion":1,"pulsoAvailable":self.pulso.as_ref().is_some_and(|p|p.available()),"nativeResumeVersion":1,"terminalSessionVersion":1,"normalTerminalVersion":1,"claudeNativeConfigVersion":1,"terminalStreamVersion":1,"nativePermissionsVersion":1,"runnerVersion":env!("CARGO_PKG_VERSION"),"runnerCommit":env!("JAURIA_RUNNER_COMMIT"),"telemetryVersion":1,"codexVersion":1,"retention":db.retention()?}))
         })();
         if let Ok(value)=value {
             *self.status_cache.lock().unwrap()=value;
@@ -660,7 +661,7 @@ impl Runner {
             self.db.try_lock().ok().map(|db| self.refresh_status_cache(&db));
             let mut result=self.status_cache.lock().unwrap().clone();
             ensure!(!result.is_null(),"Storage status unavailable; terminal_live and owned controls remain available");
-            result["orchestrationRevision"]=json!(self.admissions.lock().unwrap().revision);
+            result["orchestrationRevision"]=json!(self.orchestration_revision());
             // Settings remain current even when SQLite uses the cached fallback.
             result["pulsoAvailable"]=json!(self.pulso.as_ref().is_some_and(|p|p.available()));
             result["settings"]=self.settings.snapshot();
@@ -2360,6 +2361,7 @@ mod orchestration_tests {
         let r=open()?;
         let status=rpc(&r,"status",json!({}))?;
         assert_eq!(status["orchestrationVersion"],1);
+        assert_eq!(status["orchestrationMessagingVersion"],1);
         assert_eq!(status["orchestrationRevision"],0);
         {
             let mut db=r.db.lock().unwrap();

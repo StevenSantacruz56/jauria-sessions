@@ -21,7 +21,7 @@ await server.listen();
 const url = server.resolvedUrls!.local[0];
 
 async function install(page: Page) {
-  await installOrchestration(page);
+  await installOrchestration(page, { messagingVersion: 1 });
   await page.addInitScript(() => {
     const w = window as any;
     const HOME = '/Users/tu-usuario';
@@ -54,7 +54,7 @@ async function install(page: Page) {
       item('p1', null as any, 'Renovar el certificado del dominio', 'todo'), item('p2', null as any, 'Responder a soporte', 'doing'),
     ];
     const open = () => projects.filter(p => !p.archived);
-    const status = () => structuredClone({ pid: 4242, generation: 'docs', runnerVersion: '1.4.0', pulsoVersion: 1, pulsoBoardVersion: 1, pulsoAvailable: true,
+    const status = () => structuredClone({ ...(window as any).orchestrationFixture.status(), pid: 4242, generation: 'docs', runnerVersion: '1.4.0', pulsoVersion: 1, pulsoBoardVersion: 1, pulsoAvailable: true,
       pulsoSummaryVersion: 1, pulsoRevisionVersion: 1, pulsoRevision: revision, pulsoBoardCardsVersion: 1, nativeResumeVersion: 1, normalTerminalVersion: 1, sessionRenameVersion: 1,
       telemetryVersion: 1, codexVersion: 1, terminalSessionVersion: 1, claudeNativeConfigVersion: 1, nativePermissionsVersion: 1,
       settingsVersion: 2, settings: { schemaVersion: 2, maxConcurrentSessions: 6, maxSupportedSessions: 8, pulsoAutoAccess: true }, sessions, lastSeq: events.length });

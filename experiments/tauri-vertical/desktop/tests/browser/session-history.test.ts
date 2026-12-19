@@ -26,7 +26,7 @@ const url = server.resolvedUrls!.local[0];
 type Options = { lazy: boolean; bulk: number; holdLegacy?: boolean; holdPrior?: boolean; extra?: boolean; codex?: boolean; fails?: Record<string, number>; purgeRuns?: boolean; rolled?: boolean; tail?: boolean; rows?: number };
 
 async function install(page: Page, options: Options) {
-  await installOrchestration(page);
+  await installOrchestration(page, { messagingVersion: 1 });
   await page.addInitScript(options => {
     const w = window as any;
     const generation = 'g1';
@@ -120,7 +120,7 @@ async function install(page: Page, options: Options) {
       // A live structured Codex conversation: its history comes only from the archive.
       ...(options.codex ? [{ ...base, id: 'chat', title: 'Conversación', kind: 'codex', transport: 'app-server', status: 'running', codex: { generation: 1, status: 'idle', nativeThreadId: 'synthetic' } }] : []),
     ];
-    const status = () => structuredClone({ pid: 5, generation, terminalStreamVersion: 1, normalTerminalVersion: 1, ...(options.lazy ? { sessionEventsVersion: 1 } : {}), ...(options.tail || options.rows ? { sessionTailVersion: 1 } : {}), sessions: sessions(), lastSeq: events.length });
+    const status = () => structuredClone({ ...(window as any).orchestrationFixture.status(), pid: 5, generation, terminalStreamVersion: 1, normalTerminalVersion: 1, ...(options.lazy ? { sessionEventsVersion: 1 } : {}), ...(options.tail || options.rows ? { sessionTailVersion: 1 } : {}), sessions: sessions(), lastSeq: events.length });
     const calls: any[] = []; const inputs: any[] = [];
     let firstLive: number | null = null; let tick = 0; let release: (() => void) | null = null;
     const page = (list: any[], after: number, limit: number) => {

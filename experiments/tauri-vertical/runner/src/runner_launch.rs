@@ -4,11 +4,11 @@ use crate::{orchestration::{Directory,ProcessGrant},orchestration_store as store
 use sha2::{Digest,Sha256};
 use rusqlite::params;
 
-#[derive(Clone)]
+#[derive(Clone,PartialEq,Eq)]
 pub(super) struct Scope{pub parent:String,pub generation:String,pub epoch:u64}
 
 pub(crate) struct Initial{
-    owner:std::sync::Weak<Runner>, scope:Scope,
+    owner:std::sync::Weak<Runner>, pub(super) scope:Scope,
     pub directory:Directory, cwd:PathBuf,
     key:String,digest:String,operation:String, command:Value,
 }
@@ -17,7 +17,7 @@ impl Initial {
     pub(super) fn parent(&self) -> &str{&self.scope.parent}
     pub(super) fn insert(&self,session:&Value) -> Result<Value> {
         let runner=self.owner.upgrade().context("Runner cerrado")?;
-        runner.authorized(&self.scope,|grant|{
+        runner.authorized(&self.scope,|grant,_|{
                 let mut db=runner.db.lock().unwrap();
                 let current=grant.directory(&db.0,&runner.data_dir,&self.cwd,runner.settings.limit())?;
                 ensure!(current.root()==self.directory.root() && current.identity()?==self.directory.identity()?,"Cambió la carpeta");
@@ -38,18 +38,18 @@ impl Initial {
     // Called under the same admission lock as dialog publication and revocation.
     pub fn check(&self) -> Result<()> {
         let runner=self.owner.upgrade().context("Runner cerrado")?;
-        runner.authorized(&self.scope,|grant|{
+        runner.authorized(&self.scope,|grant,_|{
                 grant.check_directory(&self.directory,&self.cwd)
             })
     }
 
     // Synchronously use the actor's regular Start path before exposing ready.
-    // Keep custody and admission through the one actual write, never through a reply.
+    // Keep admission and recheck custody immediately before the native write.
     pub fn submit(self,control:&Control,send:impl FnOnce(Intent) -> Result<()>) -> Result<()> {
         let runner=self.owner.upgrade().context("Runner cerrado")?;
         let _gate=runner.mutations.lock().unwrap();
         self.check()?;
-        runner.authorized(&self.scope,|_|{
+        runner.authorized(&self.scope,|_,check|{
                 let id=self.command["sessionId"].as_str().unwrap();
                 ensure!(control.generation==1 && !control.stop.load(Ordering::Acquire),"Hija detenida");
                 let db=runner.db.lock().unwrap();
@@ -61,13 +61,21 @@ impl Initial {
                 let start=crate::codex_store::start_initial(&db.0,&self.command)?;
                 ensure!(start["shouldSend"]==true,"Entrega ya registrada");
                 drop(db);
+                check()?;
                 send(Intent::Start{claim:start["result"].clone(),command_id:self.command["commandId"].as_str().unwrap().into(),prompt:self.command["prompt"].as_str().unwrap().into()})
             })
     }
 }
 
 impl Runner {
-    fn authorized<T>(&self,scope:&Scope,action:impl FnOnce(&ProcessGrant) -> Result<T>) -> Result<T> {
+    pub(super) fn check_epoch(&self,scope:&Scope)->Result<()> {
+        let authority=self.authority.lock().unwrap();
+        ensure!(authority.epoch(&scope.parent)==scope.epoch,"Canal caducado");
+        authority.current(&scope.parent,&scope.generation)?;
+        Ok(())
+    }
+
+    pub(super) fn authorized<T>(&self,scope:&Scope,action:impl FnOnce(&ProcessGrant,&dyn Fn()->Result<()>) -> Result<T>) -> Result<T> {
         ensure!(!self.quitting.load(Ordering::Acquire),"Runner cerrado");
         let id=&scope.parent;
         let observed=self.db.lock().unwrap().session(id)?;
@@ -76,26 +84,37 @@ impl Runner {
             self.admissions.lock().unwrap().revision+=1;
         }
         let session=observed.context("Padre ausente")?;
-        self.with_custody(&session,|check|{
-                let authority=self.authority.lock().unwrap();
-                ensure!(authority.epoch(id)==scope.epoch && self.process_generation(&session)==scope.generation && session["codex"]["generation"].is_number(),"Canal caducado");
-                let grant=authority.current(id,&scope.generation)?;
-                ensure!(grant.scope().0=="codex" && session["cwd"]==grant.scope().1,"Padre incompatible");
-                self.admissions.lock().unwrap().verify(&self.data_dir,id,false)?;
-                check()?;
-                action(grant)
-            })
+        let check=||{
+            self.check_custody(&session)?;
+            self.check_epoch(scope)
+        };
+        ensure!(self.process_generation(&session)==scope.generation && session["codex"]["generation"].is_number(),"Canal caducado");
+        let grant={
+            let authority=self.authority.lock().unwrap();
+            ensure!(authority.epoch(id)==scope.epoch,"Canal caducado");
+            authority.current(id,&scope.generation)?.clone()
+        };
+        ensure!(grant.scope().0=="codex" && session["cwd"]==grant.scope().1,"Padre incompatible");
+        self.admissions.lock().unwrap().verify(&self.data_dir,id,false)?;
+        check()?;
+        let result=action(&grant,&check)?;
+        check()?;
+        Ok(result)
     }
 
     pub(super) fn restricted(self:&Arc<Self>,scope:&Scope,op:&str,args:&Value) -> Result<Value> {
         crate::rpc_contract::restricted_args(op,args).map_err(anyhow::Error::msg)?;
+        if matches!(op,"orchestration_wait"|"orchestration_send"|"orchestration_results"){
+            return self.messaging(scope,op,args,None)
+        }
+        ensure!(op!="orchestration_report","Solo la hija puede informar");
         let _workspace=if op=="orchestration_launch"{Some(self.workspace_mutations.lock().unwrap())}else{None};
         let _gate=self.mutations.lock().unwrap();
         let parent=&scope.parent;
         let key=args["idempotencyKey"].as_str().unwrap_or_default();
         let digest=format!("{:x}",Sha256::digest(serde_json::to_vec(args)?));
         let mut pending=None;
-        let existing=self.authorized(scope,|grant|{
+        let existing=self.authorized(scope,|grant,_|{
                 let db=self.db.lock().unwrap();
                 if op=="orchestration_children"{
                     let rows=db.0.prepare("SELECT l.child_id,s.status FROM orchestration_links l JOIN sessions s ON s.id=l.child_id WHERE l.parent_id=? ORDER BY l.created_at,l.child_id")?
@@ -128,7 +147,7 @@ impl Runner {
 
     // One private socket per worker. Its bearer can authorize only the next
     // confirmed epoch. Revocation cannot be undone by reusing an old handle.
-    pub(super) fn channel(self:&Arc<Self>,id:&str,generation:i64,done:Arc<AtomicBool>) -> Result<Channel> {
+    pub(super) fn channel(self:&Arc<Self>,id:&str,generation:i64,done:Arc<AtomicBool>,child:Option<Arc<orchestration_queue::Mailbox>>) -> Result<Channel> {
         let scope=Scope{parent:id.into(),generation:format!("{}:{generation}",self.generation),epoch:self.authority.lock().unwrap().epoch(id)+1};
         let name=new_uuid()?;
         let socket=self.socket.with_file_name(&name[..12]);
@@ -142,9 +161,10 @@ impl Runner {
         listener.set_nonblocking(true)?;
         let mut bytes=[0u8;32];File::open("/dev/urandom")?.read_exact(&mut bytes)?;
         let credential=STANDARD.encode(bytes);
-        serde_json::to_writer(&mut file,&json!({"socket":channel.socket,"credential":credential}))?;
+        serde_json::to_writer(&mut file,&json!({"socket":channel.socket,"credential":credential,"child":child.is_some()}))?;
         let owner=Arc::downgrade(self);
         thread::Builder::new().name("jauria-sesiones".into()).spawn(move||{
+                let clients=Arc::new(AtomicUsize::new(0));
                 while !done.load(Ordering::Acquire) && owner.strong_count()>0 {
                     let mut stream=match listener.accept() {
                         Ok((s,_))=>s,
@@ -152,15 +172,23 @@ impl Runner {
                         Err(_)=>break
                     };
                     // Do not expose transport or provider errors to the agent.
+                    if clients.load(Ordering::Acquire)>=8 {continue}
                     if let Some(runner)=owner.upgrade() {
-                        let _=runner.serve_channel(&mut stream,&scope,&credential);
+                        // A wait must not monopolize the listener for other destinations.
+                        clients.fetch_add(1,Ordering::AcqRel);
+                        let permit=ClientPermit(clients.clone());
+                        let (scope,credential,child)=(scope.clone(),credential.clone(),child.clone());
+                        let _=thread::Builder::new().name("jauria-restricted".into()).spawn(move||{
+                            let _permit=permit;
+                            let _=runner.serve_channel(&mut stream,&scope,&credential,child.as_ref());
+                        });
                     }
                 }
             })?;
         Ok(channel)
     }
 
-    fn serve_channel(self:&Arc<Self>,stream:&mut UnixStream,scope:&Scope,credential:&str) -> Result<()> {
+    fn serve_channel(self:&Arc<Self>,stream:&mut UnixStream,scope:&Scope,credential:&str,child:Option<&Arc<orchestration_queue::Mailbox>>) -> Result<()> {
         stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -176,7 +204,12 @@ impl Runner {
             let job=jobs.get(&scope.parent).context("Canal cerrado")?;
             verify_peer(&stream,job.control.pid.load(Ordering::Acquire))?;
         }
-        let reply=self.restricted(scope,v["op"].as_str().unwrap_or_default(),&v["args"])?;
+        let op=v["op"].as_str().unwrap_or_default();
+        let reply=if let Some(mail)=child{
+            ensure!(op=="orchestration_report" && scope.parent==mail.id,"Operación no permitida");
+            crate::rpc_contract::restricted_args(op,&v["args"]).map_err(anyhow::Error::msg)?;
+            self.messaging(&mail.scope,op,&v["args"],Some(mail))?
+        }else{self.restricted(scope,op,&v["args"])?};
         writeln!(stream,"{reply}")?;
         Ok(())
     }

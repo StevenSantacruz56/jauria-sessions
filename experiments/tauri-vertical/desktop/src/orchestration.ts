@@ -1,9 +1,9 @@
-type Status = { sessions?: Pick<Session, 'id' | 'status' | 'codex'>[]; generation: string; orchestrationVersion?: number; orchestrationLaunchVersion?: number; orchestrationRevision?: number };
+type Status = { sessions?: Pick<Session, 'id' | 'status' | 'codex'>[]; generation: string; orchestrationVersion?: number; orchestrationLaunchVersion?: number; orchestrationMessagingVersion?: number; orchestrationRevision?: number };
 type Session = { id: string; kind: string; cwd: string | null; status: string; codex?: { generation: number } };
 export type Tree = {
   revision: number;
   roots: { id: string; enabled: boolean; requiresConfirmation?: boolean; maxChildren: number; rootCwd: string }[];
-  children: { id: string; parentId: string; rootId: string; provider: string; canonicalCwd: string }[];
+  children: { id: string; parentId: string; rootId: string; provider: string; canonicalCwd: string; queue?: string }[];
 };
 type Request = <T>(op: string, args: object) => Promise<T>;
 
@@ -30,7 +30,8 @@ export class Orchestration {
     if (!supported(status)) { this.reset(); return false; }
     if (status.generation !== this.generation) { this.reset(); this.generation = status.generation; }
     // Resumes and exits change effective authority or ancestry without a history write.
-    const processes = JSON.stringify(status.sessions?.map(s => [s.id, s.status, s.codex?.generation]) ?? []);
+    const messaging = status.orchestrationLaunchVersion === 1 && status.orchestrationMessagingVersion === 1;
+    const processes = JSON.stringify([messaging, status.sessions?.map(s => [s.id, s.status, s.codex?.generation])]);
     const key = String(status.orchestrationRevision) + processes;
     if (this.pending === key || (this.tree && this.processes === processes && this.tree.revision >= status.orchestrationRevision)) return false;
     const serial = ++this.serial;
@@ -41,7 +42,7 @@ export class Orchestration {
       if (serial !== this.serial || !Number.isSafeInteger(tree.revision) || tree.revision < status.orchestrationRevision
         || !Array.isArray(tree.roots) || !Array.isArray(tree.children)) return false;
       this.processes = processes;
-      this.tree = tree;
+      this.tree = messaging ? tree : { ...tree, children: tree.children.map(({ queue, ...child }) => child) };
       return true;
     } finally {
       if (serial === this.serial) this.pending = '';

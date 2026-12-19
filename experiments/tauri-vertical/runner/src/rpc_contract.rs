@@ -134,20 +134,34 @@ pub fn orchestration_args(args:&Value)->Result<(&str,&str,bool,usize), &'static 
     Ok((id,generation,enabled,max as usize))
 }
 
+pub const ORCHESTRATION_MESSAGING_VERSION:u8=1;
+
 /// Never merge this allowlist into allowed_args or bridge_fields.
 pub fn restricted_args(op:&str,args:&Value)->Result<(), &'static str>{
     let keys:&[&str]=match op{
         "orchestration_launch"=>&["provider","cwd","title","prompt","idempotencyKey"],
         "orchestration_receipt"=>&["idempotencyKey"],
         "orchestration_children"=>&[],
+        "orchestration_send"=>&["sessionId","text","idempotencyKey"],
+        "orchestration_wait"=>&["sessionId","afterEvent","timeoutMs"],
+        "orchestration_report"=>&["turnId","status","result","idempotencyKey"],
+        "orchestration_results"=>&["sessionId","after","maxBytes"],
         _=>return Err("Operación restringida desconocida"),
     };
     if args.as_object().map(|a|a.len())!=Some(keys.len()){return Err("Argumentos inválidos")}
     for &k in keys {
+        if matches!(k,"after"|"afterEvent"|"timeoutMs"|"maxBytes"){
+            let n=args[k].as_u64().ok_or("Se requiere entero")?;
+            if !match k {"timeoutMs"=>n<=30000,"maxBytes"=>(1..=8192).contains(&n),_=>n<=9007199254740991} {return Err("Fuera de límites")}
+            continue
+        }
         let s=args[k].as_str().ok_or("Se requiere texto")?;
         if s.trim().is_empty() || s.contains('\0') || !match k {
             "provider"=>s=="codex",
             "prompt"=>s.len()<=16384,
+            "text"|"result"=>s.len()<=8192,
+            "status"=>matches!(s,"completed"|"failed"|"blocked"|"partial"|"success"),
+            "turnId"=>s.len()<=256,
             "title"=>s.chars().count()<=120 && !s.chars().any(char::is_control),
             "cwd"=>s.len()<=4096 && !s.chars().any(char::is_control),
             _=>s.len()<=128,

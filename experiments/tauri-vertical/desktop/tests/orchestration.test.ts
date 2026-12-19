@@ -102,6 +102,18 @@ test('reconstruir el historial con la misma revisión permite revocar tras confi
   assert.equal(model.change(snapshot, session, 1)?.enabled, false);
 });
 
+test('avisos de cola solo con las tres capacidades y sin RPC de agente', async () => {
+  const model = new Orchestration();
+  const child = { id:'c', parentId:'s', rootId:'s', canonicalCwd:'/a', provider:'codex', queue:'permission_pending' };
+  const calls:string[] = [];
+  for (const [launch, messaging] of [[1,0],[0,1],[1,1],[1,2]]) {
+    await model.load({ ...status, orchestrationLaunchVersion:launch, orchestrationMessagingVersion:messaging },
+      async <T>(op:string) => { calls.push(op); return { ...empty, children:[child] } as T; });
+    assert.equal(orchestrationLabel(model.tree,'c').includes('permiso pendiente'),launch===1 && messaging===1);
+  }
+  assert.deepEqual(calls, ['orchestration_tree','orchestration_tree','orchestration_tree']);
+});
+
 test('lanzamiento restringido, respuesta perdida y revocación sin entrada ni aprobación', async () => {
   const { canLaunchChildren } = await import('../src/new-session.ts');
   const full = { ...status, codexVersion: 1, orchestrationLaunchVersion: 1 };
@@ -131,4 +143,40 @@ test('lanzamiento restringido, respuesta perdida y revocación sin entrada ni ap
   assert.ok(set(false).ok);
   assert.throws(launch, /Unauthorized/);
   assert.deepEqual(bridge.calls, ['start_codex','orchestration_set','orchestration_set']);
+});
+
+test('mensajería separa el resultado declarado del fin nativo y del bridge', async () => {
+  const { installOrchestration } = await import('./browser/orchestration-fixture.ts');
+  const w: any = {};
+  await installOrchestration({ addInitScript(fn: Function, options: object) {
+    Function('window','options', `(${fn.toString()})(options)`)(w, options);
+  } } as any, { version:1, launchVersion:1, messagingVersion:1, queueState:'permission_pending', confirm:true });
+  const bridge = w.orchestrationFixture;
+  const mcp = w.orchestrationMcp;
+  const parent = bridge.rpc({ op:'start_codex', args:session }).result;
+  const change = (enabled:boolean) => bridge.rpc({ op:'orchestration_set', args:{ id:'s', generation:'one:1', maxChildren:1, enabled } },
+    () => ({ ...status, sessions:[parent] }));
+  assert.ok(change(true).ok);
+  const { sessionId, turnId } = mcp.rpc('orchestration_launch',
+    { provider:'codex',cwd:'.',title:'Prueba',prompt:'Analiza',idempotencyKey:'launch' }, 's');
+  const send = (key:string) => mcp.rpc('orchestration_send',{sessionId,text:'Continuar',idempotencyKey:key},'s');
+  const read = () => mcp.rpc('orchestration_results',{sessionId,after:0,maxBytes:8192},'s');
+  const wait = (afterEvent:number) => mcp.rpc('orchestration_wait',{sessionId,afterEvent,timeoutMs:0},'s');
+  assert.equal(send('one').state,'permission_pending');
+  assert.deepEqual(send('one'),send('one'));
+  assert.deepEqual(read().items,[]);
+  const args = {turnId,status:'partial',result:'Avance',idempotencyKey:'reply'};
+  assert.throws(() => mcp.rpc('orchestration_report',args,'s'));
+  const report = () => mcp.rpc('orchestration_report',args,sessionId);
+  assert.deepEqual(report(),report());
+  assert.equal(wait(0).state,'permission_pending');
+  mcp.complete(sessionId,turnId);
+  mcp.complete(sessionId,turnId);
+  assert.equal(wait(0).outcome,'completed');
+  assert.equal(wait(1).state,'permission_pending');
+  assert.deepEqual(read().items,[{turnId,status:'partial',result:'Avance',untrusted:true}]);
+  assert.ok(change(false).ok);
+  assert.throws(read);
+  assert.throws(() => mcp.rpc('session_events',{},'s'));
+  assert.deepEqual(bridge.calls,['start_codex','orchestration_set','orchestration_set']);
 });

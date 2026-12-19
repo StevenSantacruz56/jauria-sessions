@@ -23,7 +23,7 @@ await server.listen();
 const url = server.resolvedUrls!.local[0];
 
 async function install(page: Page) {
-  await installOrchestration(page);
+  await installOrchestration(page, { messagingVersion: 1 });
   await page.addInitScript(() => {
     const w = window as any;
     const sessions = [
@@ -42,7 +42,7 @@ async function install(page: Page) {
       item('fluidez', 'Validar la fluidez de las terminales', 'doing', 'Contenido sintético para comprobar la navegación entre sesiones, el desplazamiento y la posición de lectura.'),
       item('shell', 'Integrar el tablero con el shell', 'doing'),
       item('model', 'Modelo y checkpoints verificados', 'done', 'Revisado con datos sintéticos.')];
-    const status = () => structuredClone({ pid: 4242, generation: 'capture', runnerVersion: '1.4.0', pulsoVersion: 1, pulsoBoardVersion: 1, pulsoAvailable: true, nativeResumeVersion: 1,
+    const status = () => structuredClone({ ...(window as any).orchestrationFixture.status(), pid: 4242, generation: 'capture', runnerVersion: '1.4.0', pulsoVersion: 1, pulsoBoardVersion: 1, pulsoAvailable: true, nativeResumeVersion: 1,
       normalTerminalVersion: 1, sessionRenameVersion: 1, settingsVersion: 2, settings: { schemaVersion: 2, maxConcurrentSessions: 4, maxSupportedSessions: 8, pulsoAutoAccess: true },
       sessions, lastSeq: events.length });
     w.capture = { out, resizes, inputs, focus(value: boolean) { focused = value; } };

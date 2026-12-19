@@ -11,7 +11,7 @@ await server.listen();
 const url = server.resolvedUrls!.local[0];
 
 async function install(page:Page) {
-  await installOrchestration(page);
+  await installOrchestration(page, { messagingVersion: 1 });
   await page.addInitScript(() => {
     const w=window as any;
     const generation='priority-fixture';
@@ -24,7 +24,7 @@ async function install(page:Page) {
     let hold=false,waiting=false,release:(()=>void)|undefined,connectCount=0;
     const history=(id:string)=>({state:'recording',durableFrame:frames.get(id)!.length,lastFrame:frames.get(id)!.length});
     const row=(s:any)=>({...s,terminalStream:{generation,history:history(s.id)}});
-    const status=()=>({pid:123,generation,terminalStreamVersion:1,normalTerminalVersion:1,sessions:sessions.map(row),lastSeq:0});
+    const status=()=>({...(window as any).orchestrationFixture.status(), pid:123,generation,terminalStreamVersion:1,normalTerminalVersion:1,sessions:sessions.map(row),lastSeq:0});
     w.priorityFixture={inputs,get waiting(){return waiting;},get connectCount(){return connectCount;},hold(){hold=true;},finishBackground(){sessions[1].status='exited';},release(){release?.();release=undefined;waiting=false;}};
     w.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'}},async invoke(command:string,request:any){
       if(command==='connect_runner'){connectCount++;return{dataDir:'/synthetic',socket:'/synthetic',status:status(),smoke:false};}

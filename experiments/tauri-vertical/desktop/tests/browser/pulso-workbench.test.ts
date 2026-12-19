@@ -8,7 +8,7 @@ import { mkdir } from 'node:fs/promises';
 const server=await createServer({configFile:false,server:{host:'127.0.0.1',port:0,hmr:false}});await server.listen();
 const url=server.resolvedUrls!.local[0];
 type FixtureOptions = { mainClosed?: boolean; activeContinuation?: boolean; savedProject?: string; volatileStatus?: boolean; ux?: boolean };
-async function install(page:Page, history = '', options: FixtureOptions = {}){await installOrchestration(page);
+async function install(page:Page, history = '', options: FixtureOptions = {}){await installOrchestration(page, { messagingVersion: 1 });
   await page.addInitScript(({history, options})=>{
  const w=window as any;const sessions=[{id:'main',title:'Plan sintético · Integración',kind:'claude',cwd:'/synthetic/project',status:'running',rows:24,cols:80},{id:'related',title:'Fase sintética · Validación',kind:'codex',cwd:'/synthetic/other',status:'running',rows:24,cols:80}];
  if(options.mainClosed)Object.assign(sessions[0],{status:'exited',pid:41});
@@ -29,7 +29,7 @@ async function install(page:Page, history = '', options: FixtureOptions = {}){aw
  // Keep every board column populated for visual review; the phase under test stays first.
  for(const [id,title,status] of [['scope','Definir el alcance de la entrega','todo'],['implementation','Integrar el tablero con el shell','doing'],['model','Modelo y checkpoints verificados','done']])items.push({...items[0],id,title,status,note:'Datos de prueba sintéticos.',revision:1});
  if(options.ux)for(const [id,projectId,status] of [['d1','done-p','done'],['d2','done-p','done'],['o1','open-p','done'],['o2','open-p','doing'],['o3','open-p','todo']])items.push({...items[0],id,projectId,title:`Fase ${id}`,status,note:'',revision:1});
- const status=()=>{statusReads++;w.pulsoFixture.statusReads=statusReads;return{pid:123,generation:'pulso-synthetic',pulsoVersion:1,pulsoBoardVersion:1,pulsoAvailable:true,nativeResumeVersion:1,workspaceVersion:1,projectLifecycleVersion:1,projects:[],tasks:[],normalTerminalVersion:1,settingsVersion:1,settings:{schemaVersion:1,maxConcurrentSessions:2,maxSupportedSessions:8},sessions:structuredClone(sessions).map(s=>options.volatileStatus?{...s,lastObservedAt:statusReads}:s),lastSeq:events.length};};
+ const status=()=>{statusReads++;w.pulsoFixture.statusReads=statusReads;return{...(window as any).orchestrationFixture.status(), pid:123,generation:'pulso-synthetic',pulsoVersion:1,pulsoBoardVersion:1,pulsoAvailable:true,nativeResumeVersion:1,workspaceVersion:1,projectLifecycleVersion:1,projects:[],tasks:[],normalTerminalVersion:1,settingsVersion:1,settings:{schemaVersion:1,maxConcurrentSessions:2,maxSupportedSessions:8},sessions:structuredClone(sessions).map(s=>options.volatileStatus?{...s,lastObservedAt:statusReads}:s),lastSeq:events.length};};
  w.pulsoFixture={calls,runnerCalls,resizes,inputs,sessions,statusReads:0,connections:0,holdNext:null,held:[],output(data:string){events.push({seq:events.length+1,sessionId:'main',kind:'output',data:btoa(data)});},phase:()=>structuredClone(items[0])};
  w.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'}},async invoke(cmd:string,a:any){
   if(cmd==='connect_runner'){w.pulsoFixture.connections++;return{dataDir:'/synthetic',socket:'/synthetic/sock',status:status(),smoke:true};}

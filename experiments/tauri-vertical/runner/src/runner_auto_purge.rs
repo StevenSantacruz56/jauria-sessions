@@ -178,6 +178,7 @@ impl Runner {
                 // or the backup check (which also retries failed sessions).
                 if woken.finished || woken.backup { exhausted = false; } else if exhausted { continue; }
                 let Some(runner) = weak.upgrade() else { return };
+                if woken.backup {let _=crate::orchestration_store::messages::expire(&runner.db.lock().unwrap().0);}
                 match runner.auto_purge_pass() {
                     Ok(pass) => { wake.record(pass.sessions, pass.rows, pass.bytes); exhausted = pass.exhausted; }
                     Err(error) => eprintln!("Borrado automático del historial: {error:#}"),
