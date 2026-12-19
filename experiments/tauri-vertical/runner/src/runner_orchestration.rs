@@ -93,18 +93,21 @@ impl Runner {
 
     pub(super) fn set_orchestration(&self,args:&Value)->Result<Value>{
         let (id,generation,enabled,max)=crate::rpc_contract::orchestration_args(args).map_err(anyhow::Error::msg)?;
+        // One read per check: the grant is reconciled with what this read
+        // observed before the request may be refused for another generation,
+        // so neither a stale request nor an external writer between two reads
+        // can leave a mismatched grant alive.
         let session=||->Result<Value>{
             ensure!(!self.quitting.load(Ordering::Acquire),"runner is shutting down");
-            let s=self.db.lock().unwrap().session(id)?.context("Sesión desconocida")?;
-            ensure!(generation==self.process_generation(&s),"La sesión cambió de generación");
+            let s=self.db.lock().unwrap().session(id)?;
+            let observed=s.as_ref().map(|s|self.process_generation(s));
+            if self.authority.lock().unwrap().drop_stale(id,observed.as_deref()) {self.admissions.lock().unwrap().revision+=1;}
+            let s=s.context("Sesión desconocida")?;
+            ensure!(Some(generation)==observed.as_deref(),"La sesión cambió de generación");
             Ok(s)
         };
         if !enabled {
             let _gate=self.mutations.lock().unwrap();
-            // A stale request must not keep alive a grant the session no longer
-            // matches, nor revoke a grant of a later generation.
-            let observed=self.db.lock().unwrap().session(id)?.map(|s|self.process_generation(&s));
-            if self.authority.lock().unwrap().drop_stale(id,observed.as_deref()) {self.admissions.lock().unwrap().revision+=1;}
             session()?;
             let mut authority=self.authority.lock().unwrap();
             let quota=authority.current(id,generation).ok().map(|g|g.scope().2);
@@ -257,6 +260,21 @@ mod tests {
         assert!(rpc(&r,"orchestration_set",off).is_err(),"a request for another generation is refused");
         external.execute("UPDATE codex_sessions SET generation=?1 WHERE session_id='a'",[generation])?;
         assert_eq!(rpc(&r,"orchestration_tree",json!({}))?["roots"][0]["enabled"],false,"the stale disable saw another generation and dropped the grant");
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_enable_still_drops_a_grant_the_session_no_longer_matches()->Result<()> {
+        let (_tmp,r)=fixture()?;
+        let _worker=codex(&r,"a")?;
+        *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+        rpc(&r,"orchestration_set",args(&r,"a",true))?;
+        let external=rusqlite::Connection::open(r.data_dir.join("runner.sqlite"))?;
+        let generation:i64=external.query_row("SELECT generation FROM codex_sessions WHERE session_id='a'",[],|row|row.get(0))?;
+        external.execute("UPDATE codex_sessions SET generation=?1 WHERE session_id='a'",[generation+1])?;
+        assert!(rpc(&r,"orchestration_set",args(&r,"a",true)).is_err(),"a request for another generation is refused");
+        external.execute("UPDATE codex_sessions SET generation=?1 WHERE session_id='a'",[generation])?;
+        assert_eq!(rpc(&r,"orchestration_tree",json!({}))?["roots"][0]["enabled"],false,"the stale enable saw another generation and dropped the grant");
         Ok(())
     }
 
