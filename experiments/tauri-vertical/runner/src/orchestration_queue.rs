@@ -79,6 +79,7 @@ impl Mailbox{
             drop(db);
             verify(&dir,cwd)?;
             ensure!(Self::open(c) && Self::open(&parent),"Canal cerrado");
+            r.check_epoch(&self.scope)?;
             send(Intent::Start{claim:start["result"].clone(),prompt,command_id:cid})
         });
         if result.is_err(){
@@ -121,7 +122,7 @@ impl Runner{
             let answer=self.authorized(scope,|_|{
                 let db=self.db.lock().unwrap();
                 ensure!(db.0.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_links WHERE child_id=? AND parent_id=? AND provider='codex')",params![child,scope.parent],|r|r.get::<_,bool>(0))?,"Parentesco inválido");
-                if op=="orchestration_send"{store::expire(&db.0)?;}
+
                 if op=="orchestration_results"{
                     return store::results(&db.0,child,args["after"].as_i64().unwrap(),args["maxBytes"].as_u64().unwrap() as usize).map(Some)
                 }
@@ -129,12 +130,15 @@ impl Runner{
                 let s=db.session(child)?.context("Hija ausente")?;
                 let active=mail.as_ref().zip(control.as_ref()).filter(|(m,c)|m.scope==*scope && m.live(c,&s));
                 let Some((m,c))=active else{
+                    let reason=if s["status"]=="starting"{"connection_changed"}
+                        else if store::notice(&db.0,child)?.as_deref()==Some("uncertain"){"uncertain"}
+                        else{"closed"};
                     if s["status"]!="starting"{
-                        store::suspend(&db.0,Some(child),"closed")?;
+                        store::suspend(&db.0,Some(child),reason)?;
                         if let Some(m)=&mail{m.suspended.store(true,Ordering::Release);m.notify();}
                     }
                     ensure!(reporter.is_none(),"Canal caducado");
-                    return Ok(Some(json!({"state":"suspended","reason":if s["status"]=="starting"{"connection_changed"}else{"closed"},"cursor":after})))
+                    return Ok(Some(json!({"state":"suspended","reason":reason,"cursor":after})))
                 };
                 if m.suspended.load(Ordering::Acquire){
                     ensure!(reporter.is_none(),"Canal suspendido");
@@ -142,7 +146,11 @@ impl Runner{
                 }
                 if let Some(source)=reporter{
                     ensure!(Arc::ptr_eq(source,m),"Generación caducada");
-                    return store::report(&db.0,child,c.generation,args).map(Some)
+                    let tx=db.0.unchecked_transaction()?;
+                    let receipt=store::report(&tx,child,c.generation,args)?;
+                    self.check_epoch(scope)?;
+                    tx.commit()?;
+                    return Ok(Some(receipt))
                 }
                 if !matches!(s["codex"]["status"].as_str(),Some("running"|"idle")){
                     m.suspended.store(true,Ordering::Release);
@@ -151,8 +159,12 @@ impl Runner{
                     return Ok(Some(json!({"state":"suspended","reason":"uncertain","cursor":after})))
                 }
                 if op=="orchestration_send"{
+                    let tx=db.0.unchecked_transaction()?;
+                    store::expire(&tx)?;
                     db.ensure_capacity()?;
-                    let receipt=store::enqueue(&db.0,&scope.parent,child,c.generation,scope.epoch,args)?;
+                    let receipt=store::enqueue(&tx,&scope.parent,child,c.generation,scope.epoch,args)?;
+                    self.check_epoch(scope)?;
+                    tx.commit()?;
                     m.ready();
                     m.notify();
                     return Ok(Some(receipt))

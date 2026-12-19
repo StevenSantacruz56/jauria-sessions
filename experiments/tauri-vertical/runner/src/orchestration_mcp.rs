@@ -59,24 +59,82 @@ fn response(message: &Value) -> Option<Value> {
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 
+fn write_reply(value:&Value)->Result<()> {
+    let mut line=serde_json::to_vec(value)?;
+    line.push(b'\n');
+    let mut output=io::stdout().lock();
+    output.write_all(&line)?;
+    output.flush()?;
+    Ok(())
+}
+
 pub fn run() -> Result<()> {
-    let stdin=io::stdin();let mut input=BufReader::new(stdin.lock());let stdout=io::stdout();let mut output=stdout.lock();
+    serve(BufReader::new(io::stdin().lock()),|message|{
+        if let Some(value)=response(&message){write_reply(&value)?;}
+        Ok(())
+    })
+}
+
+fn serve(mut input:impl BufRead,handle:impl Fn(Value)->Result<()>+Clone+Send+'static)->Result<()> {
+    let mut workers=Vec::<std::thread::JoinHandle<Result<()>>>::new();
     loop {
         let mut line=Vec::new();
         let count=(&mut input).take(MAX_LINE+1).read_until(b'\n',&mut line)?;
-        if count==0 {return Ok(());}
+        if count==0 {break}
         ensure!(count as u64<=MAX_LINE && line.last()==Some(&b'\n'),"Mensaje MCP demasiado grande o incompleto");
         let message:Value=match serde_json::from_slice(&line) {
             Ok(value)=>value,
-            Err(_)=>{writeln!(output,"{}",json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"JSON inválido"}}))?;output.flush()?;continue;}
+            Err(_)=>{write_reply(&json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"JSON inválido"}}))?;continue;}
         };
-        if let Some(value)=response(&message) {serde_json::to_writer(&mut output,&value)?;output.write_all(b"\n")?;output.flush()?;}
+        if message["method"]!="tools/call" {
+            handle(message)?;
+            continue
+        }
+        if message.get("id").is_none(){continue}
+        while let Some(i)=workers.iter().position(|w|w.is_finished()){
+            workers.swap_remove(i).join().map_err(|_|anyhow::anyhow!("Fallo MCP"))??;
+        }
+        // Keep stdin and ping responsive even if all tool slots are waiting.
+        if workers.len()>=32 {
+            write_reply(&json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32000,"message":"Demasiadas solicitudes activas"}}))?;
+            continue
+        }
+        let request=handle.clone();
+        workers.push(std::thread::Builder::new().spawn(move||request(message))?);
     }
+    for worker in workers {worker.join().map_err(|_|anyhow::anyhow!("Fallo MCP"))??;}
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn messaging_wait_does_not_block_stdin()->Result<()> {
+        use std::{sync::{Arc,Mutex,mpsc::channel},time::Duration};
+        let mut lines=vec![];
+        for (id,name,args) in [
+            (1,"jauria_wait_turn",json!({"sessionId":"a","afterEvent":0,"timeoutMs":30000})),
+            (2,"jauria_read_result",json!({"sessionId":"b","after":0,"maxBytes":8192})),
+        ] {
+            writeln!(lines,"{}",json!({"jsonrpc":"2.0","method":"tools/call","id":id,"params":{"name":name,"arguments":args}}))?;
+        }
+        let (release,wait)=channel();
+        let wait=Arc::new(Mutex::new(wait));
+        let (reply,replies)=channel();
+        let server=std::thread::spawn(move||serve(lines.as_slice(),move|message|{
+            if message["params"]["name"]=="jauria_wait_turn" {
+                wait.lock().unwrap().recv_timeout(Duration::from_secs(30))?;
+            }
+            reply.send(message["id"].clone())?;
+            Ok(())
+        }));
+        assert_eq!(replies.recv_timeout(Duration::from_secs(2))?,2);
+        release.send(())?;
+        assert_eq!(replies.recv_timeout(Duration::from_secs(2))?,1);
+        server.join().unwrap()
+    }
+
     #[test] fn closed_tools() {
         assert_eq!(tools(false).len(),6);assert_eq!(tools(true).len(),1);assert_eq!(tools(true)[0]["name"],"jauria_report_result");
         for tool in tools(false).into_iter().chain(tools(true)){assert_eq!(tool["inputSchema"]["additionalProperties"],false);}

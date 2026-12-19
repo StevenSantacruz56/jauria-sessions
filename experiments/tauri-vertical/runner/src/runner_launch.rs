@@ -61,12 +61,20 @@ impl Initial {
                 let start=crate::codex_store::start_initial(&db.0,&self.command)?;
                 ensure!(start["shouldSend"]==true,"Entrega ya registrada");
                 drop(db);
+                runner.check_epoch(&self.scope)?;
                 send(Intent::Start{claim:start["result"].clone(),command_id:self.command["commandId"].as_str().unwrap().into(),prompt:self.command["prompt"].as_str().unwrap().into()})
             })
     }
 }
 
 impl Runner {
+    pub(super) fn check_epoch(&self,scope:&Scope)->Result<()> {
+        let authority=self.authority.lock().unwrap();
+        ensure!(authority.epoch(&scope.parent)==scope.epoch,"Canal caducado");
+        authority.current(&scope.parent,&scope.generation)?;
+        Ok(())
+    }
+
     pub(super) fn authorized<T>(&self,scope:&Scope,action:impl FnOnce(&ProcessGrant) -> Result<T>) -> Result<T> {
         ensure!(!self.quitting.load(Ordering::Acquire),"Runner cerrado");
         let id=&scope.parent;
@@ -79,11 +87,14 @@ impl Runner {
         self.with_custody(&session,|check|{
                 let authority=self.authority.lock().unwrap();
                 ensure!(authority.epoch(id)==scope.epoch && self.process_generation(&session)==scope.generation && session["codex"]["generation"].is_number(),"Canal caducado");
-                let grant=authority.current(id,&scope.generation)?;
+                let grant=authority.current(id,&scope.generation)?.clone();
+                drop(authority);
                 ensure!(grant.scope().0=="codex" && session["cwd"]==grant.scope().1,"Padre incompatible");
                 self.admissions.lock().unwrap().verify(&self.data_dir,id,false)?;
                 check()?;
-                action(grant)
+                let result=action(&grant)?;
+                self.check_epoch(scope)?;
+                Ok(result)
             })
     }
 

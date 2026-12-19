@@ -176,11 +176,73 @@ fn launch_stdio_discovery_never_grants_access() -> Result<()> {
     drop(input);
     let out=mcp.wait_with_output()?;
     assert!(out.status.success());
-    let replies=serde_json::Deserializer::from_slice(&out.stdout).into_iter::<Value>().collect::<serde_json::Result<Vec<_>>>()?;
+    let mut replies=serde_json::Deserializer::from_slice(&out.stdout).into_iter::<Value>().collect::<serde_json::Result<Vec<_>>>()?;
+    replies.sort_by_key(|reply|reply["id"].as_u64());
     assert_eq!(replies.len(),4);
     assert_eq!(replies[0]["result"]["serverInfo"]["name"],"jauria-sesiones");
     assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(),6);
     assert_eq!(replies[2]["result"]["isError"],true);
     assert_eq!(replies[3]["error"]["code"],-32601);
+    Ok(())
+}
+
+#[test]
+fn messaging_stdio_results_and_ping_overtake_wait()->Result<()>{
+    use std::{io::{BufRead,BufReader,Write},os::unix::{fs::PermissionsExt,net::UnixListener},
+        process::{Command,Stdio},time::{Instant,Duration}};
+    let home=tempfile::tempdir_in("/tmp")?;
+    let socket=home.path().join("sock");
+    let listener=UnixListener::bind(&socket)?;
+    listener.set_nonblocking(true)?;
+    let handle=home.path().join("handle");
+    fs::write(&handle,json!({"socket":socket,"child":false}).to_string())?;
+    fs::set_permissions(&handle,fs::Permissions::from_mode(0o600))?;
+    let mut mcp=Command::new(env!("CARGO_BIN_EXE_aw-runner"))
+        .arg("--orchestration-mcp").env_clear().env("JAURIA_SESIONES_HANDLE",&handle)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let mut input=mcp.stdin.take().unwrap();
+    let (tx,rx)=std::sync::mpsc::channel();
+    let output=mcp.stdout.take().unwrap();
+    let reader=thread::spawn(move||{
+        for line in BufReader::new(output).lines().map_while(Result::ok){
+            let reply:Value=serde_json::from_str(&line).unwrap();
+            if tx.send(reply).is_err(){break}
+        }
+    });
+    let timeout=Duration::from_secs(3);
+    let accept=|op:&str|->Result<_>{
+        let deadline=Instant::now()+timeout;
+        loop {
+            match listener.accept(){
+                Ok((stream,_))=>{
+                    stream.set_read_timeout(Some(timeout))?;
+                    let mut line=String::new();
+                    BufReader::new(&stream).read_line(&mut line)?;
+                    let request:Value=serde_json::from_str(&line)?;
+                    assert_eq!(request["op"],op);
+                    if op=="orchestration_wait"{assert_eq!(request["args"]["timeoutMs"],30000);}
+                    return Ok(stream)
+                }
+                Err(e) if e.kind()==std::io::ErrorKind::WouldBlock && Instant::now()<deadline=>thread::sleep(Duration::from_millis(5)),
+                Err(e)=>return Err(e.into()),
+            }
+        }
+    };
+    let call=|id,name:&str,arguments:Value|json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+    writeln!(input,"{}",call(1,"jauria_wait_turn",json!({"sessionId":"a","afterEvent":0,"timeoutMs":30000})))?;
+    let mut wait=accept("orchestration_wait")?;
+    writeln!(input,"{}",call(2,"jauria_read_result",json!({"sessionId":"b","after":0,"maxBytes":8192})))?;
+    let mut results=accept("orchestration_results")?;
+    writeln!(results,"{}",json!({"items":[]}))?;
+    let reply=rx.recv_timeout(timeout)?;
+    assert_eq!(reply["id"],2);
+    assert_eq!(reply["result"]["structuredContent"]["items"],json!([]));
+    writeln!(input,"{}",json!({"jsonrpc":"2.0","id":3,"method":"ping"}))?;
+    assert_eq!(rx.recv_timeout(timeout)?["id"],3);
+    writeln!(wait,"{}",json!({"state":"timed_out"}))?;
+    assert_eq!(rx.recv_timeout(timeout)?["id"],1);
+    drop(input);
+    assert!(mcp.wait()?.success());
+    reader.join().unwrap();
     Ok(())
 }

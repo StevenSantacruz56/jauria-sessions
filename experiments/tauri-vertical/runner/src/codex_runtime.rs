@@ -232,7 +232,8 @@ impl Actor<'_> {
         ledger::bind_turn(&db.0, &binding)?;
         if self.control.orchestrated_child {
             crate::orchestration_store::reconcile(&db.0,Some(self.sid),false)?;
-            db.0.execute("UPDATE orchestration_messages SET state='delivered',updated=unixepoch() WHERE child=? AND turn=? AND state='uncertain'",rusqlite::params![self.sid,t.identity["turnId"].as_str()])?;
+            let delivered=db.0.execute("UPDATE orchestration_messages SET state='delivered',reason=NULL,updated=unixepoch() WHERE child=? AND turn=? AND state='uncertain'",rusqlite::params![self.sid,t.identity["turnId"].as_str()])?;
+            if delivered>0 && let Some(m)=&self.control.mailbox {m.notify();}
         }
         t.native = Some(native.to_owned()); Ok(())
     }

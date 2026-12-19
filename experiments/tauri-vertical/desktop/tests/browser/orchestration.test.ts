@@ -89,17 +89,36 @@ for (const engine of [chromium, webkit]) {
             catch { return 'unsupported'; }
             return 'unexpected';
           }
-          const send = (key:string) => mcp.rpc('orchestration_send',{sessionId,text:'Revisar',idempotencyKey:key},parent);
+          const send = (key:string) => mcp.rpc('orchestration_send',{sessionId,text:'Revisar '+key,idempotencyKey:key},parent);
           const ids = ['a','b','c','a'].map(k => send(k).messageId);
           const wait = (afterEvent:number) => mcp.rpc('orchestration_wait',{sessionId,afterEvent,timeoutMs:0},parent);
           const read = () => mcp.rpc('orchestration_results',{sessionId,after:0,maxBytes:8192},parent);
           const empty = read().items.length;
           mcp.rpc('orchestration_report',{turnId,status:'partial',result:'Avance',idempotencyKey:'r'},sessionId);
-          mcp.complete(sessionId,turnId);
-          mcp.complete(sessionId,turnId);
-          return [new Set(ids).size,empty,wait(0).outcome,wait(1).state,read().items[0].untrusted];
+          const keys = ['a','b','c'];
+          const states = () => keys.map(k => send(k).state);
+          const sequence = [states()];
+          const turns = new Set([turnId]);
+          let current = turnId;
+          for (const key of keys) {
+            mcp.complete(sessionId,current);
+            mcp.complete(sessionId,current);
+            sequence.push(states());
+            const next = send(key).turnId;
+            if (!next || turns.has(next)) throw new Error('Falta un turno nuevo');
+            turns.add(next);
+            current = next;
+          }
+          mcp.complete(sessionId,current);
+          const completed = [...turns].every((turn,i) => wait(i).turnId === turn);
+          return [new Set(ids).size,empty,wait(0).outcome,wait(4).state,read().items[0].untrusted,completed,sequence];
         }, result[0]);
-        assert.deepEqual(outcome, capabilities.messagingVersion ? [3,0,'completed','timed_out',true] : 'unsupported');
+        assert.deepEqual(outcome, capabilities.messagingVersion ? [3,0,'completed','timed_out',true,true,[
+          ['queued','queued','queued'],
+          ['delivered','queued','queued'],
+          ['delivered','delivered','queued'],
+          ['delivered','delivered','delivered'],
+        ]] : 'unsupported');
       }
       const calls: string[] = await page.evaluate(() => (window as any).orchestrationFixture.calls);
       assert.equal(calls.includes('start_codex'),!!(capabilities.version && capabilities.launchVersion));

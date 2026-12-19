@@ -5,9 +5,14 @@ impl Runner {
     pub(super) fn expire_orchestration(&self,id:&str) {
         // Also called before PTY stop acknowledges exit. Queue consumers
         // reconcile lost custody outside this path (wait polls at most 500 ms).
-        if self.authority.lock().unwrap().revoke(id) {
-            self.admissions.lock().unwrap().revision+=1;
-        }
+        let mut authority=self.authority.lock().unwrap();
+        if authority.revoke(id) {authority.expirations+=1;}
+    }
+
+    // Admissions may be doing SQLite I/O. Expiry never takes that lock.
+    pub(super) fn orchestration_revision(&self)->u64 {
+        let revision=self.admissions.lock().unwrap().revision;
+        revision+self.authority.lock().unwrap().expirations
     }
 
     pub(super) fn process_generation(&self,session:&Value)->String {
@@ -63,9 +68,9 @@ impl Runner {
             }
             (roots,children,revision,db.sessions()?)
         };
-        let mut authority=self.authority.lock().unwrap();
+        let expirations=self.authority.lock().unwrap().expirations;
         // An external deletion of history must not hide the revoke action.
-        for id in authority.sessions() {
+        for id in self.authority.lock().unwrap().sessions() {
             if !roots.iter().any(|row|row["id"]==id) {
                 roots.push(json!({"id":id,"enabled":false}));
             }
@@ -76,7 +81,7 @@ impl Runner {
             let session=sessions.iter().find(|s|s["id"]==id);
             // A grant whose session or generation no longer matches is gone for
             // good: restoring the row or the generation later must not revive it.
-            let grant=session.and_then(|s|authority.current(id,&self.process_generation(s)).ok());
+            let grant=session.and_then(|s|self.authority.lock().unwrap().current(id,&self.process_generation(s)).ok().cloned());
             let keep=match (session,grant) {
                 (Some(session),Some(grant))=>{
                     let (kind,cwd,max)=grant.scope();
@@ -88,10 +93,13 @@ impl Runner {
             };
             if let Some(enabled)=keep {
                 *row=enabled;
-            } else if authority.is_active(id) && authority.revoke(id) {
+            } else if {
+                let mut authority=self.authority.lock().unwrap();
+                authority.is_active(id) && authority.revoke(id)
+            } {
                 store::messages::suspend(&self.db.lock().unwrap().0,Some(id),"revoked")?;
                 self.notify_family(id);
-                for child in children.iter_mut().filter(|c|c["parentId"]==id && c["queue"].is_string()) {
+                for child in children.iter_mut().filter(|c|c["parentId"]==id && c["queue"].is_string() && c["queue"]!="uncertain") {
                     child["queue"]=json!("revoked");
                 }
                 // Restoring evidence later cannot revive a grant lost with custody.
@@ -103,26 +111,33 @@ impl Runner {
         // A closed parent may already have lost its grant before this read.
         // Reconcile only outstanding messages, preserving terminal receipts.
         let mut closed=Vec::new();
-        for row in children.iter_mut().filter(|row|matches!(row["queue"].as_str(),Some("queued"|"permission_pending"))){
+        for row in children.iter_mut().filter(|row|matches!(row["queue"].as_str(),Some("queued"|"permission_pending"|"uncertain"))){
             let id=row["id"].as_str().unwrap();
             let parent=row["parentId"].as_str().unwrap();
             let active=self.codex_jobs.lock().unwrap().get(id).is_some_and(|job|{
                 job.live() && job.control.mailbox.as_ref().is_some_and(|m|{
-                    m.scope.parent==parent && m.scope.epoch==authority.epoch(parent)
-                    && authority.current(parent,&m.scope.generation).is_ok()
+                    m.scope.parent==parent && self.check_epoch(&m.scope).is_ok()
                     && sessions.iter().any(|s|s["id"]==id && m.live(&job.control,s))
                 })
             });
             if !active {
-                closed.push(id.to_owned());
-                row["queue"]=json!("closed");
+                let reason=if row["queue"]=="uncertain"{"uncertain"}else{"closed"};
+                closed.push((id.to_owned(),reason));
+                row["queue"]=json!(reason);
             }
         }
-        drop(authority);
         if !closed.is_empty(){
             let db=self.db.lock().unwrap();
-            for id in closed {store::messages::suspend(&db.0,Some(&id),"closed")?;}
+            for (id,reason) in closed {
+                // An uncertain notice survives suspension. Subsequent reads need no write.
+                if reason=="uncertain" && !db.0.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM orchestration_messages WHERE child=? AND state IN ('queued','uncertain'))",
+                    [&id],|row|row.get::<_,bool>(0))? {continue}
+                store::messages::suspend(&db.0,Some(&id),reason)?;
+            }
         }
+        ensure!(self.authority.lock().unwrap().expirations==expirations,"Cambió la autorización durante la consulta");
+        revision+=expirations;
         roots.retain(|row|row["maxChildren"].is_number());
         Ok(json!({"revision":revision,"roots":roots,"children":children}))
     }
@@ -147,8 +162,9 @@ impl Runner {
             session()?;
             let mut authority=self.authority.lock().unwrap();
             let quota=authority.current(id,generation).ok().map(|g|g.scope().2);
-            if authority.revoke(id){self.admissions.lock().unwrap().revision+=1;}
+            let revoked=authority.revoke(id);
             drop(authority);
+            if revoked {self.admissions.lock().unwrap().revision+=1;}
             self.notify_family(id);
             let mut db=self.db.lock().unwrap();
             let tx=db.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -160,7 +176,7 @@ impl Runner {
             let max=quota.map(|n|n as i64).unwrap_or(stored);
             tx.commit()?;
             self.refresh_status_cache(&db);
-            let revision=self.admissions.lock().unwrap().revision;
+            let revision=self.orchestration_revision();
             return Ok(json!({"id":id,"enabled":false,"maxChildren":max,"revision":revision}))
         }
         let _dialog=self.confirmation.try_lock().map_err(|_|anyhow::anyhow!("Ya hay una confirmación pendiente"))?;
@@ -186,8 +202,7 @@ impl Runner {
         let s=session()?;
         ensure!(s["pid"]==original["pid"] && s["cwd"]==original["cwd"] && s["kind"]==original["kind"],"La sesión cambió");
         self.with_custody(&s,|check|{
-            let mut authority=self.authority.lock().unwrap();
-            ensure!(authority.epoch(id)==fence,"Autorización cancelada");
+            ensure!(self.authority.lock().unwrap().epoch(id)==fence,"Autorización cancelada");
             let mut db=self.db.lock().unwrap();
             let tx=db.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let process=tx.query_row("SELECT c.generation,s.pid,c.native_thread_id FROM sessions s LEFT JOIN codex_sessions c ON c.session_id=s.id WHERE s.id=?",[id],
@@ -195,7 +210,7 @@ impl Runner {
             if !(s["codex"]["generation"]==json!(process.0) && s["pid"]==json!(process.1) && s["codex"]["nativeThreadId"]==json!(process.2)) {
                 // Fail closed: a grant of a session whose process changed under
                 // this check cannot survive a later restore of the old values.
-                if authority.revoke(id) {self.admissions.lock().unwrap().revision+=1;}
+                if self.authority.lock().unwrap().revoke(id) {self.admissions.lock().unwrap().revision+=1;}
                 anyhow::bail!("La sesión cambió de proceso");
             }
             confirmed.record(&tx,&self.data_dir,self.settings.limit())?;
@@ -209,10 +224,14 @@ impl Runner {
                 let current=crate::codex_store::get_session(&db.0,id)?;
                 ensure!(current["nativeThreadId"]==thread && current["generation"]==json!(process.0),"Cambió el hilo nativo de Codex");
             }
-            authority.publish(confirmed,generation);
+            {
+                let mut authority=self.authority.lock().unwrap();
+                ensure!(authority.epoch(id)==fence,"Autorización cancelada");
+                authority.publish(confirmed,generation);
+            }
             self.admissions.lock().unwrap().revision+=1;
             self.refresh_status_cache(&db);
-            let revision=self.admissions.lock().unwrap().revision;
+            let revision=self.orchestration_revision();
             Ok(json!({"id":id,"enabled":true,"maxChildren":max,"revision":revision}))
         })
         })();
@@ -456,7 +475,9 @@ mod tests {
     }
 
     fn start(r:&Arc<Runner>)->Result<Value>{
-        let cwd=r.data_dir.join("worktree");
+        start_at(r,r.data_dir.join("worktree"))
+    }
+    fn start_at(r:&Arc<Runner>,cwd:PathBuf)->Result<Value>{
         ensure!(std::process::Command::new("/usr/bin/git").args(["init","-q"]).arg(&cwd).env("HOME",&r.data_dir).status()?.success(),"fixture git");
         rpc(r,"start",json!({"id":"original","kind":"claude","title":"fixture","cwd":cwd,"rows":24,"cols":80}))
     }
@@ -683,6 +704,64 @@ mod tests {
         let mut pending=None;
         initial.submit(&c,|intent|{pending=Some(intent);Ok(())})?;
         test(&r,&scope,id,&c,&mail,pending.unwrap())
+    }
+
+    #[test]
+    fn messaging_blocked_writer_does_not_delay_pty_done()->Result<()>{
+        static BUSY:AtomicBool=AtomicBool::new(false);
+        with_busy_child(|r,scope,id,_,_,_|{
+            r.settings.set_limit(4)?;
+            start_at(r,r.data_dir.with_file_name("pty-worktree"))?;
+            enable(r,"original")?;
+            let pty=r.owned.lock().unwrap()["original"].clone();
+            let external=rusqlite::Connection::open(r.data_dir.join("runner.sqlite"))?;
+            external.execute_batch("BEGIN IMMEDIATE")?;
+            r.db.lock().unwrap().0.busy_handler(Some(|count|{
+                BUSY.store(true,Ordering::Release);
+                thread::sleep(Duration::from_millis(5));
+                count<600
+            }))?;
+            let (owner,scope,id)=(r.clone(),scope.clone(),id.to_owned());
+            let writer=thread::spawn(move||owner.restricted(&scope,"orchestration_send",
+                &json!({"sessionId":id,"text":"fixture","idempotencyKey":"blocked"})));
+            let deadline=Instant::now()+Duration::from_secs(2);
+            while !BUSY.load(Ordering::Acquire) && Instant::now()<deadline {thread::yield_now();}
+            assert!(BUSY.load(Ordering::Acquire));
+            pty.input(b"exit
+")?;
+            let done=pty.wait_done(Duration::from_secs(1));
+            assert!(!writer.is_finished());
+            // Revocation during the write must also roll back the new receipt.
+            r.expire_orchestration("parent");
+            external.execute_batch("ROLLBACK")?;
+            assert!(writer.join().unwrap().is_err());
+            assert_eq!(external.query_row("SELECT count(*) FROM orchestration_messages",[],|row|row.get::<_,i64>(0))?,0);
+            assert!(done);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn messaging_close_without_ack_preserves_uncertainty()->Result<()>{
+        with_busy_child(|r,scope,id,c,mail,initial|{
+            let args=json!({"sessionId":id,"text":"fixture","idempotencyKey":"lost"});
+            r.restricted(scope,"orchestration_send",&args)?;
+            let tid=crate::codex_runtime::simulated_completion(&r.db,c,initial,"native")?;
+            let mut sent=false;
+            mail.dispatch(c,&tid,|_,_|Ok(()),|_|{sent=true;Ok(())})?;
+            assert!(sent);
+            assert_eq!(r.orchestration_tree()?["children"][0]["queue"],"uncertain");
+            let receipt=r.restricted(scope,"orchestration_send",&args)?;
+            assert_eq!(receipt["reason"],"uncertain");
+            r.codex_jobs.lock().unwrap()[id].done.store(true,Ordering::Release);
+            r.expire_orchestration(id);
+            assert_eq!(r.orchestration_tree()?["children"][0]["queue"],"uncertain");
+            assert!(r.db.lock().unwrap().0.query_row("SELECT state='suspended' AND reason='uncertain' AND body IS NULL FROM orchestration_messages WHERE child=?",[id],|row|row.get::<_,bool>(0))?);
+            assert_eq!(r.restricted(scope,"orchestration_send",&args)?["reason"],"uncertain");
+            mail.ready();
+            mail.dispatch(c,&tid,|_,_|Ok(()),|_|panic!("replay"))?;
+            Ok(())
+        })
     }
 
     #[test]

@@ -169,3 +169,24 @@ fn messaging_three_busy_messages_require_three_distinct_completions()->Result<()
     assert_eq!(db.0.query_row("SELECT count(*) FROM orchestration_messages WHERE body IS NULL AND state='uncertain'",[],|r|r.get::<_,i64>(0))?,3);
     Ok(())
 }
+
+#[test]
+fn messaging_synthetic_sensitive_results_blocked_in_both_directions()->Result<()>{
+    let (_tmp,db)=fixture()?;
+    for body in [
+        "--password dummy","--password=dummy","--token dummy","--token=dummy",
+        "--secret dummy","--secret=dummy","https://hooks.slack.com/services/example",
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----","-----BEGIN OPENSSH PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE KEY-----","-----BEGIN PRIVATE KEY-----",
+        "ghp_dummy","github_pat_dummy","xoxa-dummy","xoxb-dummy","xoxp-dummy",
+        "sk-dummy","AKIAdummy","Authorization: Bearer dummy","https://user:dummy@example.invalid/",
+    ] {
+        let mut args=report();
+        args["result"]=json!(body);
+        assert!(queue::report(&db.0,"c",1,&args).is_err());
+        db.0.execute("INSERT INTO orchestration_results(id,child,turn,status,body,key_hash,digest) VALUES('test','c','t','partial',?,'test','test')",[body])?;
+        assert!(queue::results(&db.0,"c",0,8192).is_err());
+        db.0.execute("DELETE FROM orchestration_results",[])?;
+    }
+    Ok(())
+}

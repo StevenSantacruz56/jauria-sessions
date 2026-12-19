@@ -284,7 +284,7 @@ fn inherit_native(db:&Connection,profile:&Path,rows:&mut Vec<serde_json::Value>,
     Ok(())
 }
 
-#[derive(PartialEq,Eq)]
+#[derive(Clone,PartialEq,Eq)]
 pub struct Decision {
     id:String, provider:String, cwd:String, max:usize, identity:(i64,i64)
 }
@@ -329,11 +329,12 @@ impl Confirmed {
 // Only this runner owns the epochs. SQLite cannot mint, restore or widen a grant.
 #[derive(Default)]
 pub struct Authority {
+    pub expirations:u64,
     epochs:HashMap<String,u64>,
     active:HashMap<String,ProcessGrant>,
 }
 
-#[derive(PartialEq,Eq)]
+#[derive(Clone,PartialEq,Eq)]
 pub struct ProcessGrant {
     decision:Decision,
     generation:String,

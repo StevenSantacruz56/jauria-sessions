@@ -661,7 +661,7 @@ impl Runner {
             self.db.try_lock().ok().map(|db| self.refresh_status_cache(&db));
             let mut result=self.status_cache.lock().unwrap().clone();
             ensure!(!result.is_null(),"Storage status unavailable; terminal_live and owned controls remain available");
-            result["orchestrationRevision"]=json!(self.admissions.lock().unwrap().revision);
+            result["orchestrationRevision"]=json!(self.orchestration_revision());
             // Settings remain current even when SQLite uses the cached fallback.
             result["pulsoAvailable"]=json!(self.pulso.as_ref().is_some_and(|p|p.available()));
             result["settings"]=self.settings.snapshot();

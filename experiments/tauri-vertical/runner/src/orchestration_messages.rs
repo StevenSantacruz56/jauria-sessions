@@ -52,7 +52,7 @@ pub fn expire(db:&Connection)->Result<()>{
 }
 
 pub fn suspend(db:&Connection,id:Option<&str>,reason:&str)->Result<()>{
-    db.execute("UPDATE orchestration_messages SET body=NULL,state='suspended',reason=?2,updated=unixepoch() WHERE (?1 IS NULL OR sender=?1 OR child=?1) AND state IN ('queued','uncertain')",params![id,reason])?;
+    db.execute("UPDATE orchestration_messages SET body=NULL,state='suspended',reason=CASE WHEN state='uncertain' THEN 'uncertain' ELSE ?2 END,updated=unixepoch() WHERE (?1 IS NULL OR sender=?1 OR child=?1) AND state IN ('queued','uncertain')",params![id,reason])?;
     Ok(())
 }
 
@@ -68,7 +68,7 @@ pub fn permission(db:&Connection,id:&str)->Result<bool>{
 }
 
 pub fn notice(db:&Connection,id:&str)->Result<Option<String>>{
-    let reason=db.query_row("SELECT CASE WHEN state='queued' THEN 'queued' ELSE reason END FROM orchestration_messages WHERE child=? ORDER BY seq DESC LIMIT 1",[id],|r|r.get::<_,Option<String>>(0)).optional()?.flatten();
+    let reason=db.query_row("SELECT CASE WHEN state IN ('queued','uncertain') THEN state ELSE reason END FROM orchestration_messages WHERE child=? ORDER BY (state='uncertain') DESC,seq DESC LIMIT 1",[id],|r|r.get::<_,Option<String>>(0)).optional()?.flatten();
     if reason.as_deref()==Some("queued") && permission(db,id)? {return Ok(Some("permission_pending".into()))}
     Ok(reason)
 }
@@ -95,7 +95,7 @@ pub fn enqueue(db:&Connection,parent:&str,child:&str,generation:i64,epoch:u64,ar
 // which may have changed while earlier entries were waiting.
 pub fn reserve(db:&Connection,child:&str,id:&str,previous:&str,turn:&str)->Result<()>{
     let changed=db.execute("UPDATE orchestration_messages SET body=NULL,turn=?4,blocking_turn=?3,
-        state='uncertain',updated=unixepoch()
+        state='uncertain',reason='uncertain',updated=unixepoch()
         WHERE child=?1 AND id=?2 AND state='queued' AND created>unixepoch()-86400
         AND seq=(SELECT min(seq) FROM orchestration_messages WHERE child=?1 AND state='queued')
         AND EXISTS(SELECT 1 FROM orchestration_events e JOIN orchestration_links l ON l.child_id=e.child
@@ -118,13 +118,13 @@ pub fn event(db:&Connection,child:&str,after:i64)->Result<Option<Value>>{
 
 fn sensitive(text:&str)->bool{
     if text.split(|c:char|!c.is_ascii_alphanumeric() && !matches!(c,'_'|'-'|'.')).any(|word|{
-        (word.starts_with("sk-") && word.len()>=12)
-            || (word.len()>=20 && (word.starts_with("AKIA") || word.starts_with("ASIA")))
+        word.starts_with("sk-")
+            || word.starts_with("AKIA") || word.starts_with("ASIA")
             || (word.starts_with("eyJ") && word.matches('.').count()>=2)
             || (word.starts_with("AIza") && word.len()>=30)
     }){return true}
     let s=text.to_lowercase().replace([' ', '\t','\r','\n','"', '\''],"");
-    ["privatekey-----","bearer","authorization:","authorization=","accesskeyid=","accesskeyid:","passwd:","pwd=","pwd:","x-api-key","x-gateway-verify","sk-proj-","sk-ant-","ghp_","gho_","ghs_","github_pat_","xoxb-","xoxp-","xoxa-","xoxs-","xapp-","ghu_","ghr_","glpat-","npm_","rk_live_","sk_live_","sk_test_","aws_secret_access_key","password=","password:","passwd=","secret=","secret:","token=","token:","api_key=","api_key:","apikey=","apikey:","api-key:","api-key=","cookie:"].iter().any(|p|s.contains(p))
+    ["privatekey","--password","--token","--secret","hooks.slack.com/services/","bearer","authorization:","authorization=","accesskeyid=","accesskeyid:","passwd:","pwd=","pwd:","x-api-key","x-gateway-verify","sk-proj-","sk-ant-","ghp_","gho_","ghs_","github_pat_","xoxb-","xoxp-","xoxa-","xoxs-","xapp-","ghu_","ghr_","glpat-","npm_","rk_live_","sk_live_","sk_test_","aws_secret_access_key","password=","password:","passwd=","secret=","secret:","token=","token:","api_key=","api_key:","apikey=","apikey:","api-key:","api-key=","cookie:"].iter().any(|p|s.contains(p))
         || s.split("://").skip(1).any(|part|part.split('/').next().is_some_and(|host|host.contains('@')))
 }
 
