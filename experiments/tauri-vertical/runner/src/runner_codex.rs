@@ -243,6 +243,8 @@ impl Runner {
             if child {let _=crate::orchestration_store::reconcile(&owner.db.lock().unwrap().0,Some(&sid),true);}
             worker_done.store(true,Ordering::Release);
             owner.expire_orchestration(&sid);
+            // Children have no grant to expire. Publish their final receipt and queue suspension.
+            if child { owner.admissions.lock().unwrap().revision+=1; }
             owner.retention.finished();
         });
         let worker=match worker{Ok(worker)=>worker,Err(e)=>{done.store(true,Ordering::Release);self.db.lock().unwrap().state(id,"failed",json!({"reason":"Connection worker not started"}))?;return Err(e.into());}};

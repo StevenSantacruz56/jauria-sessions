@@ -15,7 +15,7 @@ import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 
 type Entry = { op: string; args: Record<string, unknown>; via?: string };
-const contract = JSON.parse(await readFile(new URL('./fixtures/rpc-contract.json', import.meta.url), 'utf8')) as { orchestrationMessagingVersion: number; restricted: Entry[]; runner: Entry[]; pulso: Entry[] };
+const contract = JSON.parse(await readFile(new URL('./fixtures/rpc-contract.json', import.meta.url), 'utf8')) as { orchestrationUiVersion: number; orchestrationMessagingVersion: number; restricted: Entry[]; runner: Entry[]; pulso: Entry[] };
 const entries = [...contract.runner, ...contract.pulso];
 const keysByOp = new Map<string, Set<string>>();
 for (const e of entries) { const set = keysByOp.get(e.op) ?? new Set(); for (const k of Object.keys(e.args)) set.add(k); keysByOp.set(e.op, set); }
@@ -72,7 +72,7 @@ for (const [file, text] of sources) {
 
 test('the scan finds the client calls (sanity)', () => {
   const ops = new Set(found.map(f => f.op));
-  for (const op of ['status', 'orchestration_tree', 'orchestration_set', 'set_settings', 'mark_seen', 'terminal_live', 'sidebar_summary', 'board', 'item_create', 'codex_interrupt']) assert.ok(ops.has(op), op);
+  for (const op of ['status', 'orchestration_detail', 'orchestration_review_result', 'orchestration_cancel_pending', 'orchestration_tree', 'orchestration_set', 'set_settings', 'mark_seen', 'terminal_live', 'sidebar_summary', 'board', 'item_create', 'codex_interrupt']) assert.ok(ops.has(op), op);
   // The extractor itself, on the shapes the client uses.
   assert.deepEqual(keys("{ id, kind, title, rows: 24, cols: 80, ...(cwd ? { cwd } : {}) }"), ['id', 'kind', 'title', 'rows', 'cols', 'cwd']);
   assert.deepEqual(keys("{id:s.id,data:`x,${y}`,...p}"), ['id', 'data']);
@@ -113,6 +113,7 @@ test('set_settings: the payload the app builds for each settingsVersion is a tab
 });
 
 test('el canal MCP no se puede invocar desde el bridge', () => {
+  assert.equal(contract.orchestrationUiVersion, 1);
   assert.equal(contract.orchestrationMessagingVersion, 1);
   assert.deepEqual(contract.restricted.map(e => e.op).sort(), ['orchestration_children', 'orchestration_launch', 'orchestration_receipt', 'orchestration_report', 'orchestration_results', 'orchestration_send', 'orchestration_wait']);
   for (const { op } of contract.restricted) {

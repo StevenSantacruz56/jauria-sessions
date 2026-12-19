@@ -44,7 +44,7 @@ export const shell = `
         <div id="sidebar-agents-body" class="sidebar-agents-body">
         <div class="agent-controls"><div class="session-filters" role="group" aria-label="Filtrar sesiones"><button data-filter="open" aria-pressed="true">Abiertas <span id="open-count">0</span></button><button data-filter="closed" aria-pressed="false">Historial <span id="closed-count">0</span></button></div></div>
         <button id="attention-filter" class="attention-filter quiet" data-filter="attention" aria-pressed="false" hidden><span class="state-dot"></span><span id="attention-count">Requieren atención</span>${icon('chevron')}</button>
-        <div class="workspace-navigation"><nav id="session-list" class="session-list" aria-label="Agentes por proyecto"></nav></div>
+        <div class="workspace-navigation"><section id="orchestration-tree" aria-label="Orquestación" hidden></section><nav id="session-list" class="session-list" aria-label="Agentes por proyecto"></nav></div>
         </div>
       </section>
       </div>

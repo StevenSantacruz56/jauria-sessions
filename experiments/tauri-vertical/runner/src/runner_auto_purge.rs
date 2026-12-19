@@ -110,6 +110,9 @@ impl Runner {
             })();
             match result {
                 Ok((Some(value), available)) => {
+                    // Purging drops orchestration results and queued bodies: the
+                    // window must refetch the tree instead of showing stale ones.
+                    self.admissions.lock().unwrap().revision += 1;
                     self.terminal_streams.purged_with(&id, "automatic_purge");
                     if available { self.terminal_streams.retention_changed(); }
                     pass.sessions += 1;
@@ -178,7 +181,12 @@ impl Runner {
                 // or the backup check (which also retries failed sessions).
                 if woken.finished || woken.backup { exhausted = false; } else if exhausted { continue; }
                 let Some(runner) = weak.upgrade() else { return };
-                if woken.backup {let _=crate::orchestration_store::messages::expire(&runner.db.lock().unwrap().0);}
+                if woken.backup {
+                    let db=runner.db.lock().unwrap();
+                    let before=db.0.total_changes();
+                    let _=crate::orchestration_store::messages::expire(&db.0);
+                    if db.0.total_changes()!=before {runner.admissions.lock().unwrap().revision+=1;}
+                }
                 match runner.auto_purge_pass() {
                     Ok(pass) => { wake.record(pass.sessions, pass.rows, pass.bytes); exhausted = pass.exhausted; }
                     Err(error) => eprintln!("Borrado automático del historial: {error:#}"),
@@ -351,7 +359,9 @@ mod tests {
         ended(&r, "young", 6)?;
         assert_eq!(r.db.lock().unwrap().purge_ranges("young")?, 1);
         pressure(&r)?;
+        let revision = r.admissions.lock().unwrap().revision;
         let pass = r.auto_purge_pass()?;
+        assert!(r.admissions.lock().unwrap().revision > revision, "a purge refreshes the orchestration tree");
         assert_eq!((pass.sessions, saved(&r, "victim"), saved(&r, "young")), (1, LIVE_MAX_RANGES + 5, 0), "the young one goes, the costly one waits");
         // Once no session is live, it is purged at the next pass a session end triggers.
         r.terminal_streams.finish("live", "exited", json!({"exitCode":0}));

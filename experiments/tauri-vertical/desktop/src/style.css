@@ -744,3 +744,14 @@ html[data-theme="dark"] .brand-dark { display: block; }
 .history-recovery, .recovery-context { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .recovery-context summary { cursor: pointer; color: var(--text); padding-block: 5px; }
 .recovery-context pre { margin: 4px 0; padding: 8px; max-height: 10em; overflow: auto; white-space: pre-wrap; background: var(--terminal); color: var(--text); }
+
+#orchestration-tree { margin: 4px 10px 10px; font-size: 12px; overflow-wrap: anywhere; }
+#orchestration-tree details { border-bottom: 1px solid var(--border); padding: 6px 0; }
+#orchestration-tree summary { cursor: pointer; font-weight: 600; padding: 6px; }
+#orchestration-tree details > div { border-left: 2px solid var(--control-border); padding-left: 10px; margin: 10px 0 8px 8px; }
+#orchestration-tree button { font-size: inherit; height: auto; white-space: normal; text-align: left; max-width: 100%; }
+#orchestration-tree p { margin: 6px 0; line-height: 1.45; color: var(--muted); }
+.orchestration-detail { overflow-wrap: anywhere; }
+.orchestration-detail li { margin-block: 12px; }
+.orchestration-detail pre { white-space: pre-wrap; user-select: text; background: var(--surface); }
+.orchestration-detail button { margin: 4px; }

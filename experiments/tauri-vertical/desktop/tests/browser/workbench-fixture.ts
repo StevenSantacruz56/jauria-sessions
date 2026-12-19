@@ -25,6 +25,7 @@ export type WorkbenchOptions = {
   holdFirstHistory?: string;
   /** A structured turn finishes during the failed read, after the initial selection. */
   persistentAttention?: string;
+  pendingApproval?: boolean;
   archive?: 'pages' | 'tail';
   nativeTurns?: string[];
   limit?: number;
@@ -71,7 +72,11 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
     for (const event of options.history ?? []) events.push({ seq: events.length + 1, ...event });
     const agent = options.persistentAttention ? { epoch: 1, alertSeq: 0, seenSeq: 0, pending: {} } : undefined;
     if (agent) {
-      sessions.find(s => s.id === options.persistentAttention).agent = agent;
+      const session = sessions.find(s => s.id === options.persistentAttention);
+      session.agent = agent;
+      if (options.pendingApproval) {
+        agent.pending = { permission: { seq: ++agent.alertSeq, frame: null, requestId: 'approval', generation: session.codex.generation } };
+      }
       Object.defineProperty(document, 'hasFocus', { value: () => true });
     }
     const finishTurn = () => {
@@ -156,8 +161,10 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
         return { ok: false, error: 'unexpected' };
       }
       if (cmd === 'runner_request') {
-        if (['orchestration_send','orchestration_wait','orchestration_report','orchestration_results'].includes(a.op))
+        if (['orchestration_launch','orchestration_children','orchestration_receipt','orchestration_send','orchestration_wait','orchestration_report','orchestration_results'].includes(a.op)) {
+          w.orchestrationFixture.calls.push(a.op);
           throw new Error('Restricted operation on bridge');
+        }
         const orchestrationReply = (window as any).orchestrationFixture.rpc(a, status);
         if (orchestrationReply?.ok && a.op === 'start_codex') sessions.push(structuredClone(orchestrationReply.result));
         if (orchestrationReply) return orchestrationReply;
@@ -177,6 +184,12 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
           return { ok: true, result: a.op === 'session_tail_start'
             ? { after: 0, skippedBytes: 0, skippedFrames: 0, totalBytes: rows.reduce((sum, e) => sum + e.data.length, 0) }
             : { events: rows.slice(0, a.args.limit), hasMore: rows.length > a.args.limit } };
+        }
+        if (options.pendingApproval && a.op === 'codex_state' && a.args.id === options.persistentAttention) {
+          const s = sessions.find(s => s.id === a.args.id);
+          const turn = { turnId: 'turn', attemptId: 'attempt', generation: s.codex.generation, status: 'running', nativeTurnId: 'native' };
+          return { ok: true, result: { sessionId: s.id, ...s.codex, connectionStatus: s.status, acceptingTurns: false,
+            turns: [turn], requests: [{ ...turn, id: 'approval', method: 'item/commandExecution/requestApproval', status: 'pending' }] } };
         }
         if (options.nativeTurns && (a.op === 'codex_state' || a.op === 'codex_resume')) {
           const s = sessions.find(s => s.id === a.args.id);

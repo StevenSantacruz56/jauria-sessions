@@ -132,10 +132,55 @@ impl Runner {
                 store::messages::suspend(&db.0,Some(&id),reason)?;
             }
         }
+        {
+            let db=self.db.lock().unwrap();
+            for row in &mut children {store::messages::annotate(&db.0,row)?;}
+        }
         ensure!(self.authority.lock().unwrap().expirations==expirations,"Cambió la autorización durante la consulta");
         revision+=expirations;
         roots.retain(|row|row["maxChildren"].is_number());
         Ok(json!({"revision":revision,"roots":roots,"children":children}))
+    }
+
+    pub(super) fn orchestration_ui(&self,op:&str,args:&Value)->Result<Value>{
+        let id=crate::rpc_contract::ui_args(op,args).map_err(anyhow::Error::msg)?;
+        let _gate=self.mutations.lock().unwrap();
+        let db=self.db.lock().unwrap();
+        let session=db.session(id)?.context("Hija ausente")?;
+        let generation=self.process_generation(&session);
+        ensure!(db.0.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_links WHERE child_id=?)",[id],|r|r.get::<_,bool>(0))?,"Se necesita una hija");
+        if op=="orchestration_detail" {
+            return store::messages::detail(&db.0,id,&generation,args["after"].as_i64().unwrap(),args["limit"].as_i64().unwrap())
+        }
+        ensure!(args["generation"]==generation,"Generación caducada");
+        if op=="orchestration_review_result" {
+            let cursor=args["cursor"].as_i64().unwrap();
+            if store::messages::review(&db.0,id,cursor)? {self.admissions.lock().unwrap().revision+=1;}
+            return Ok(json!({"id":id,"cursor":cursor}))
+        }
+        drop(db);
+        let message=args["messageId"].as_str().unwrap();
+        let mail=self.codex_jobs.lock().unwrap().get(id).and_then(|j|j.control.mailbox.clone()).context("Canal ausente")?;
+        let live=||->Result<()>{
+            let jobs=self.codex_jobs.lock().unwrap();
+            ensure!(jobs.get(id).is_some_and(|j|j.live() && mail.live(&j.control,&session)
+                && j.control.mailbox.as_ref().is_some_and(|m|Arc::ptr_eq(m,&mail))),"Canal caducado");
+            Ok(())
+        };
+        live()?;
+        self.authorized(&mail.scope,|_,check|{
+            let db=self.db.lock().unwrap();
+            let tx=db.0.unchecked_transaction()?;
+            ensure!(tx.execute("UPDATE orchestration_messages SET body=NULL,state='suspended',reason='cancelled',updated=unixepoch()
+                WHERE child=?1 AND id=?2 AND generation=?3 AND sender=?4 AND epoch=?5 AND state='queued' AND created>unixepoch()-86400
+                AND EXISTS(SELECT 1 FROM orchestration_links WHERE child_id=?1 AND parent_id=?4 AND provider='codex')",
+                rusqlite::params![id,message,session["codex"]["generation"].as_i64(),mail.scope.parent,i64::try_from(mail.scope.epoch)?])?==1,"El mensaje ya no está en cola");
+            live()?;
+            check()?;
+            tx.commit()?;
+            mail.notify();
+            Ok(json!({"id":id,"messageId":message,"state":"suspended","reason":"cancelled"}))
+        })
     }
 
     pub(super) fn set_orchestration(&self,args:&Value)->Result<Value>{
@@ -702,6 +747,148 @@ mod tests {
     }
 
     #[test]
+    fn ui_cancel_is_fenced_and_cannot_cancel_claimed_messages()->Result<()>{
+        with_busy_child(|r,scope,id,c,mail,initial|{
+            assert_eq!(rpc(r,"status",json!({}))?["orchestrationUiVersion"],1);
+            let send=|key|r.restricted(scope,"orchestration_send",&json!({"sessionId":id,"text":"private-fixture","idempotencyKey":key}));
+            let first=send("one")?;
+            let last=send("two")?;
+            let detail=|after|rpc(r,"orchestration_detail",json!({"id":id,"after":after,"limit":1}));
+            let page=detail(0)?;
+            assert_eq!(page["hasMore"],true);
+            assert!(!page.to_string().contains("private-fixture"));
+            assert_eq!(detail(page["nextCursor"].as_i64().unwrap())?["items"][0]["id"],last["messageId"]);
+            let cancel=|child:&str,msg:&Value,g:&Value|rpc(r,"orchestration_cancel_pending",json!({"id":child,"messageId":msg["messageId"],"generation":g}));
+            let g=&page["generation"];
+            assert!(cancel("parent",&last,g).is_err());
+            assert!(cancel(id,&last,&json!("old")).is_err());
+            let revision=r.orchestration_revision();
+            assert_eq!(cancel(id,&last,g)?["reason"],"cancelled");
+            assert!(r.orchestration_revision()>revision);
+            assert!(cancel(id,&last,g).is_err());
+            assert_eq!(send("two")?["reason"],"cancelled");
+            assert_eq!(r.orchestration_tree()?["children"][0]["queue"],"queued");
+            let tid=crate::codex_runtime::simulated_completion(&r.db,c,initial,"native")?;
+            mail.dispatch(c,&tid,|_,_|Ok(()),|_|Ok(()))?;
+            assert!(cancel(id,&first,g).is_err());
+            assert_eq!(detail(0)?["items"][0]["state"],"uncertain");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ui_cancel_loses_authority_after_detail()->Result<()>{
+        with_busy_child(|r,scope,id,_,_,_|{
+            let msg=r.restricted(scope,"orchestration_send",&json!({"sessionId":id,"text":"queued","idempotencyKey":"one"}))?;
+            let page=rpc(r,"orchestration_detail",json!({"id":id,"after":0,"limit":16}))?;
+            r.expire_orchestration("parent");
+            assert!(rpc(r,"orchestration_cancel_pending",json!({"id":id,"messageId":msg["messageId"],"generation":page["generation"]})).is_err());
+            assert!(r.db.lock().unwrap().0.query_row("SELECT state='queued' AND body IS NOT NULL FROM orchestration_messages WHERE child=?",[id],|row|row.get::<_,bool>(0))?);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ui_cancel_rolls_back_when_authority_expires_during_write()->Result<()>{
+        static BUSY:AtomicBool=AtomicBool::new(false);
+        with_busy_child(|r,scope,id,_,_,_|{
+            let msg=r.restricted(scope,"orchestration_send",&json!({"sessionId":id,"text":"queued","idempotencyKey":"one"}))?;
+            let page=rpc(r,"orchestration_detail",json!({"id":id,"after":0,"limit":16}))?;
+            let args=json!({"id":id,"messageId":msg["messageId"],"generation":page["generation"]});
+            let external=rusqlite::Connection::open(r.data_dir.join("runner.sqlite"))?;
+            external.execute_batch("BEGIN IMMEDIATE")?;
+            r.db.lock().unwrap().0.busy_handler(Some(|count|{
+                BUSY.store(true,Ordering::Release);
+                thread::sleep(Duration::from_millis(5));
+                count<600
+            }))?;
+            let owner=r.clone();
+            let writer=thread::spawn(move||rpc(&owner,"orchestration_cancel_pending",args));
+            let deadline=Instant::now()+Duration::from_secs(2);
+            while !BUSY.load(Ordering::Acquire) && Instant::now()<deadline {thread::yield_now();}
+            assert!(BUSY.load(Ordering::Acquire));
+            assert!(r.codex_jobs.try_lock().is_ok() && r.authority.try_lock().is_ok());
+            r.expire_orchestration("parent");
+            external.execute_batch("ROLLBACK")?;
+            assert!(writer.join().unwrap().is_err());
+            assert!(external.query_row("SELECT state='queued' AND body IS NOT NULL FROM orchestration_messages WHERE child=?",[id],|row|row.get::<_,bool>(0))?);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ui_initial_bind_changes_revision_before_completion()->Result<()>{
+        with_busy_child(|r,_,_,c,_,initial|{
+            let tree=r.orchestration_tree()?;
+            assert_eq!(tree["children"][0]["launchUnknown"],true);
+            crate::codex_runtime::simulated_turn(&r.db,c,initial,"native",||{
+                assert!(r.orchestration_revision()>tree["revision"].as_u64().unwrap());
+                assert!(r.orchestration_tree()?["children"][0]["launchUnknown"].is_null());
+                Ok(())
+            })?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ui_corrected_result_follows_later_turn()->Result<()>{
+        use crate::codex_runtime::simulated_completion;
+        with_busy_child(|r,scope,id,c,mail,initial|{
+            r.restricted(scope,"orchestration_send",&json!({"sessionId":id,"text":"second","idempotencyKey":"two"}))?;
+            let first=simulated_completion(&r.db,c,initial,"first")?;
+            let report=|turn:&str,body:&str|r.messaging(scope,"orchestration_report",
+                &json!({"turnId":turn,"status":"partial","result":body,"idempotencyKey":turn}),Some(mail));
+            assert!(report(&first,"--password synthetic").is_err());
+            let mut next=None;
+            mail.dispatch(c,&first,|_,_|Ok(()),|intent|{next=Some(intent);Ok(())})?;
+            let second=simulated_completion(&r.db,c,next.unwrap(),"second")?;
+            report(&second,"B")?;
+            let read=|after:i64|r.restricted(scope,"orchestration_results",&json!({"sessionId":id,"after":after,"maxBytes":8192}));
+            let page=read(0)?;
+            assert_eq!(page["items"][0]["turnId"],second);
+            let cursor=page["nextCursor"].as_i64().unwrap();
+            let detail=rpc(r,"orchestration_detail",json!({"id":id,"after":0,"limit":16}))?;
+            assert_eq!(detail["items"].as_array().unwrap().last().unwrap()["resultCursor"],cursor);
+            let child=||r.orchestration_tree().map(|tree|tree["children"][0].clone());
+            assert_eq!(child()?["latestResult"],cursor);
+            assert!(child()?["reviewedResult"].is_null());
+            let review=|n|rpc(r,"orchestration_review_result",json!({"id":id,"generation":detail["generation"],"cursor":n}));
+            assert!(review(cursor-1).is_err());
+            report(&first,"A")?;
+            review(cursor)?;
+            assert_eq!(child()?["reviewedResult"],cursor);
+            let corrected=read(cursor)?;
+            assert_eq!(corrected["items"][0]["turnId"],first);
+            let latest=corrected["nextCursor"].as_i64().unwrap();
+            assert!(latest>cursor);
+            assert_eq!(child()?["latestResult"],latest);
+            review(latest)?;
+            review(cursor)?;
+            *r.db.lock().unwrap()=Store::open(&r.data_dir.join("runner.sqlite"))?;
+            assert_eq!(child()?["reviewedResult"],latest);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ui_withheld_receipt_survives_restart_without_content()->Result<()>{
+        with_busy_child(|r,scope,id,c,mail,initial|{
+            let tid=crate::codex_runtime::simulated_completion(&r.db,c,initial,"native")?;
+            let args=json!({"turnId":tid,"status":"partial","result":"--password synthetic","idempotencyKey":"reply"});
+            let revision=r.orchestration_revision();
+            assert!(r.messaging(scope,"orchestration_report",&args,Some(mail)).is_err());
+            assert!(r.orchestration_revision()>revision);
+            *r.db.lock().unwrap()=Store::open(&r.data_dir.join("runner.sqlite"))?;
+            assert!(r.orchestration_tree()?["children"][0]["withheld"].is_number());
+            let page=rpc(r,"orchestration_detail",json!({"id":id,"after":0,"limit":16}))?;
+            assert_eq!(page["items"][0]["reason"],"withheld");
+            assert!(page["items"][0].get("result").is_none());
+            assert_eq!(r.db.lock().unwrap().0.query_row("SELECT count(body) FROM orchestration_results",[],|r|r.get::<_,i64>(0))?,0);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn messaging_blocked_writer_does_not_delay_pty_done()->Result<()>{
         static BUSY:AtomicBool=AtomicBool::new(false);
         with_busy_child(|r,scope,id,_,_,_|{
@@ -763,6 +950,9 @@ mod tests {
                     "SELECT reason FROM orchestration_messages WHERE child=? ORDER BY seq DESC LIMIT 1",[id],|row|row.get(0))?;
                 assert_eq!(latest,reason);
                 assert_eq!(r.orchestration_tree()?["children"][0]["queue"],"uncertain","{reason}");
+                let page=rpc(r,"orchestration_detail",json!({"id":id,"after":0,"limit":16}))?;
+                assert_eq!(page["items"][0]["reason"],"uncertain");
+                assert!(page["items"].as_array().unwrap().iter().all(|item|item["state"]=="suspended"));
                 Ok(())
             })?;
         }
@@ -864,7 +1054,9 @@ mod tests {
             }
             assert_eq!(wait(0)?["state"],"permission_pending");
             assert_eq!(send(1)?["state"],"permission_pending");
-            assert_eq!(r.orchestration_tree()?["children"][0]["queue"],"permission_pending");
+            let child=&r.orchestration_tree()?["children"][0];
+            assert_eq!(child["queue"],"permission_pending");
+            assert_eq!(child["permissionPending"],true);
             r.db.lock().unwrap().0.execute_batch("UPDATE provider_requests SET status='invalidated'")?;
             assert_eq!(wait(0)?["state"],"timed_out");
             let mut cursor=0;
@@ -888,6 +1080,9 @@ mod tests {
             for n in 1..=3{assert_eq!(send(n)?["state"],"delivered");}
             let results=r.restricted(scope,"orchestration_results",&json!({"sessionId":id,"after":0,"maxBytes":8192}))?;
             assert_eq!(results["items"].as_array().unwrap().len(),4);
+            let ui=rpc(r,"orchestration_detail",json!({"id":id,"after":0,"limit":16}))?;
+            assert_eq!(ui["items"].as_array().unwrap().iter().filter(|i|i["untrusted"]==true && i["result"]=="ok").count(),4);
+            assert!(!ui.to_string().contains("step-"));
             assert!(!results.to_string().contains("step-"));
             assert_eq!(r.db.lock().unwrap().0.query_row("SELECT count(*) FROM events WHERE data LIKE '%step-%'",[],|r|r.get::<_,i64>(0))?,0);
             send(4)?;

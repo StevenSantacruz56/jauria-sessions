@@ -94,10 +94,26 @@ fn messaging_content_expires_and_receipts_survive()->Result<()>{
 }
 
 #[test]
+fn messaging_v8_keeps_results_pending_until_reviewed()->Result<()>{
+    let (tmp,db)=fixture()?;
+    queue::report(&db.0,"c",1,&report())?;
+    db.0.execute_batch("DROP TABLE orchestration_reviews; PRAGMA user_version=8")?;
+    drop(db);
+    let db=Store::open(&tmp.path().join("runner.sqlite"))?;
+    let mut row=json!({"id":"c"});
+    queue::annotate(&db.0,&mut row)?;
+    assert_eq!(row["latestResult"],1);
+    assert!(row["reviewedResult"].is_null());
+    assert!(queue::review(&db.0,"c",1)?);
+    assert!(!queue::review(&db.0,"c",1)?);
+    Ok(())
+}
+
+#[test]
 fn messaging_v7_backup_transaction_and_validation()->Result<()>{
     let (tmp,db)=fixture()?;
     let path=tmp.path().join("runner.sqlite");
-    db.0.execute_batch("DROP TABLE orchestration_events; DROP TABLE orchestration_results; DROP TABLE orchestration_messages; CREATE TABLE orchestration_results(bad); PRAGMA user_version=7")?;
+    db.0.execute_batch("DROP TABLE orchestration_reviews; DROP TABLE orchestration_events; DROP TABLE orchestration_results; DROP TABLE orchestration_messages; CREATE TABLE orchestration_results(bad); PRAGMA user_version=7")?;
     drop(db);
     assert!(Store::open(&path).is_err());
     let db=Connection::open(&path)?;
@@ -106,7 +122,7 @@ fn messaging_v7_backup_transaction_and_validation()->Result<()>{
     db.execute_batch("DROP TABLE orchestration_results")?;
     drop(db);
     let db=Store::open(&path)?;
-    assert_eq!(db.retention()?["schemaVersion"],8);
+    assert_eq!(db.retention()?["schemaVersion"],9);
     let mut backups=0;
     for entry in std::fs::read_dir(tmp.path())?.flatten().filter(|e|e.file_name().to_string_lossy().starts_with(".storage-backup-")){
         let snapshot=Connection::open(entry.path().join("before-migration.sqlite"))?;

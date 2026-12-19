@@ -385,7 +385,7 @@ impl Runner {
     fn refresh_status_cache(&self, db: &Store) {
         let value=(|| -> Result<Value> {
             self.admissions.lock().unwrap().observe(&db.0)?;
-            Ok(json!({"pid":std::process::id(),"generation":self.generation,"sessions":db.sessions()?,"lastSeq":db.last_seq()?,"statusVersion":2,"orchestrationVersion":1,"orchestrationLaunchVersion":1,"orchestrationMessagingVersion":crate::rpc_contract::ORCHESTRATION_MESSAGING_VERSION,"pulsoVersion":1,"pulsoBoardVersion":1,"pulsoAvailable":self.pulso.as_ref().is_some_and(|p|p.available()),"nativeResumeVersion":1,"terminalSessionVersion":1,"normalTerminalVersion":1,"claudeNativeConfigVersion":1,"terminalStreamVersion":1,"nativePermissionsVersion":1,"runnerVersion":env!("CARGO_PKG_VERSION"),"runnerCommit":env!("JAURIA_RUNNER_COMMIT"),"telemetryVersion":1,"codexVersion":1,"retention":db.retention()?}))
+            Ok(json!({"pid":std::process::id(),"generation":self.generation,"sessions":db.sessions()?,"lastSeq":db.last_seq()?,"statusVersion":2,"orchestrationVersion":1,"orchestrationLaunchVersion":1,"orchestrationUiVersion":crate::rpc_contract::ORCHESTRATION_UI_VERSION,"orchestrationMessagingVersion":crate::rpc_contract::ORCHESTRATION_MESSAGING_VERSION,"pulsoVersion":1,"pulsoBoardVersion":1,"pulsoAvailable":self.pulso.as_ref().is_some_and(|p|p.available()),"nativeResumeVersion":1,"terminalSessionVersion":1,"normalTerminalVersion":1,"claudeNativeConfigVersion":1,"terminalStreamVersion":1,"nativePermissionsVersion":1,"runnerVersion":env!("CARGO_PKG_VERSION"),"runnerCommit":env!("JAURIA_RUNNER_COMMIT"),"telemetryVersion":1,"codexVersion":1,"retention":db.retention()?}))
         })();
         if let Ok(value)=value {
             *self.status_cache.lock().unwrap()=value;
@@ -523,6 +523,7 @@ impl Runner {
         let allowed = crate::rpc_contract::allowed_args(op).context("unknown operation")?;
         ensure!(args.keys().all(|k| allowed.contains(&k.as_str())), "unexpected argument");
         let args = &request["args"];
+        if matches!(op,"orchestration_detail"|"orchestration_review_result"|"orchestration_cancel_pending"){return self.orchestration_ui(op,args);}
         if op=="orchestration_tree" {return self.orchestration_tree();}
         if op=="orchestration_set" {return self.set_orchestration(args);}
         if op == "get_settings" { return Ok(self.settings.snapshot()); }
@@ -773,6 +774,7 @@ impl Runner {
             })();
             match result {
                 Ok((mut value,available))=>{
+                    self.admissions.lock().unwrap().revision+=1;
                     self.terminal_streams.purged(id);
                     if available {self.terminal_streams.retention_changed();}
                     self.retention_into(&mut value["retention"]);
@@ -2377,7 +2379,9 @@ mod orchestration_tests {
         assert!(tree["revision"].as_u64().unwrap()>0);
         let purged=rpc(&r,"purge_history",json!({"id":"child","confirmed":true}))?;
         assert_eq!(purged["purgedRanges"],1);
-        assert_eq!(rpc(&r,"orchestration_tree",json!({}))?,tree);
+        let after=rpc(&r,"orchestration_tree",json!({}))?;
+        assert!(after["revision"].as_u64()>tree["revision"].as_u64(),"a purge refreshes the tree");
+        assert_eq!((&after["roots"],&after["children"]),(&tree["roots"],&tree["children"]),"parentage survives the purge");
         let mut args=json!({"id":"parent","generation":r.generation,"enabled":false,"maxChildren":1});
         let mut forged=args.clone();
         forged["enabled"]=json!(true);

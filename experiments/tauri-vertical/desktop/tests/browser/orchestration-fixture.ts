@@ -1,17 +1,18 @@
 import type { Page } from 'playwright';
-import type { Tree } from '../../src/orchestration.ts';
+import type { Tree, Receipt } from '../../src/orchestration.ts';
 
-export type OrchestrationOptions = Partial<Tree> & { version?: number; launchVersion?: number; messagingVersion?: number; queueState?: 'queued' | 'permission_pending' | 'suspended'; launchState?: 'reserved' | 'starting' | 'submitted' | 'failed' | 'unknown'; confirm?: boolean; omitRevision?: boolean };
+export type OrchestrationOptions = Partial<Tree> & { uiVersion?: number; details?: Record<string, Receipt[]>; version?: number; launchVersion?: number; messagingVersion?: number; queueState?: 'queued' | 'permission_pending' | 'suspended'; launchState?: 'reserved' | 'starting' | 'submitted' | 'failed' | 'unknown'; confirm?: boolean; omitRevision?: boolean };
 
 export async function installOrchestration(page: Page, options: OrchestrationOptions = {}) {
   await page.addInitScript(options => {
     const calls: string[] = [];
+    const details = options.details ?? {};
     const structured = new Map<string, any>();
     const tree = { revision: options.revision ?? 0, roots: options.roots ?? [], children: options.children ?? [] };
     (window as any).orchestrationFixture = {
       calls, tree, confirm: options.confirm ?? false,
       status() {
-        return { orchestrationMessagingVersion: options.messagingVersion, orchestrationLaunchVersion: options.launchVersion, orchestrationVersion: options.version,
+        return { orchestrationUiVersion: options.uiVersion, orchestrationMessagingVersion: options.messagingVersion, orchestrationLaunchVersion: options.launchVersion, orchestrationVersion: options.version,
           ...(options.omitRevision ? {} : { orchestrationRevision: tree.revision }) };
       },
       rpc({ op, args }: any, status: () => any) {
@@ -26,6 +27,43 @@ export async function installOrchestration(page: Page, options: OrchestrationOpt
           ...structured.get(args.id).codex, sessionId: args.id, acceptingTurns: true, requests: [], turns: [], connectionStatus: 'running' } };
         if (!op.startsWith('orchestration_')) return;
         if (op === 'orchestration_tree') return { ok: true, result: structuredClone(tree) };
+        if (op === 'orchestration_detail' || op === 'orchestration_review_result' || op === 'orchestration_cancel_pending') {
+          const child = tree.children.find(c => c.id === args.id);
+          if (!child || options.uiVersion !== 1 || options.version !== 1 || options.launchVersion !== 1 ||
+              options.messagingVersion !== 1 || options.omitRevision) throw new Error('Unsupported UI');
+          const snapshot = status();
+          const session = snapshot.sessions.find((s: any) => s.id === child.id);
+          const generation = session?.codex ? snapshot.generation + ':' + session.codex.generation : snapshot.generation;
+          const items = details[child.id] ?? [];
+          if (op === 'orchestration_detail') {
+            if (!Number.isSafeInteger(args.after) || args.after < 0 || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 32)
+              throw new Error('Invalid page');
+            const page = items.slice(args.after, args.after + args.limit);
+            const nextCursor = args.after + page.length;
+            return { ok: true, result: { id: child.id, generation, items: structuredClone(page), nextCursor, hasMore: nextCursor < items.length } };
+          }
+          if (op === 'orchestration_review_result') {
+            if (generation !== args.generation || !Number.isSafeInteger(args.cursor) || args.cursor < 1 ||
+                !items.some(i => i.kind === 'result' && i.resultCursor === args.cursor && i.result && i.reason !== 'withheld'))
+              return { ok: false, error: 'Invalid review' };
+            if (args.cursor > (child.reviewedResult ?? 0)) {
+              child.reviewedResult = args.cursor;
+              tree.revision++;
+            }
+            return { ok: true, result: { id: child.id, cursor: args.cursor } };
+          }
+          const item = items.find(i => i.kind === 'message' && i.id === args.messageId);
+          if (generation !== args.generation || item?.state !== 'queued') return { ok: false, error: 'Not queued' };
+          item.state = 'suspended';
+          item.reason = 'cancelled';
+          const queue = queues.get(child.id) ?? [];
+          const index = queue.findIndex(m => m.messageId === item.id);
+          if (index >= 0) queue.splice(index, 1)[0].state = 'suspended';
+          child.pending = items.filter(i => i.state === 'queued').length;
+          if (!child.pending && child.queue !== 'uncertain') child.queue = 'cancelled';
+          tree.revision++;
+          return { ok: true, result: { id: child.id, messageId: item.id, state: item.state, reason: item.reason } };
+        }
         if (op !== 'orchestration_set') throw new Error('Unknown orchestration operation');
         const { id, generation, enabled, maxChildren } = args;
         const snapshot = status();
@@ -38,6 +76,15 @@ export async function installOrchestration(page: Page, options: OrchestrationOpt
         if (previous ? previous.enabled !== enabled || previous.maxChildren !== maxChildren : enabled) {
           tree.roots = tree.roots.filter(r => r.id !== id);
           tree.roots.push({ id, enabled, maxChildren, rootCwd: s.cwd });
+          if (!enabled) for (const child of tree.children.filter(c => c.parentId === id)) {
+            for (const item of details[child.id] ?? []) if (item.kind === 'message' && item.state === 'queued') {
+              item.state = 'suspended';
+              item.reason = 'revoked';
+            }
+            if (child.queue !== 'uncertain') child.queue = 'revoked';
+            child.pending = 0;
+            queues.delete(child.id);
+          }
           tree.revision++;
         }
         return { ok: true, result: { id, enabled, maxChildren, revision: tree.revision } };
@@ -66,6 +113,9 @@ export async function installOrchestration(page: Page, options: OrchestrationOpt
         const next = queue.shift()!;
         next.turnId = 'turn-' + next.messageId;
         next.state = 'delivered';
+        const item = details[sessionId]?.find(i => i.id === next.messageId);
+        if (item) item.state = 'delivered';
+        child.pending = queue.length;
         active.set(sessionId, next.turnId);
         if (!queue.length) delete child.queue;
         tree.revision++;
@@ -99,6 +149,11 @@ export async function installOrchestration(page: Page, options: OrchestrationOpt
             const key = JSON.stringify([id, args.idempotencyKey]);
             const payload = JSON.stringify(args);
             if (results.has(id) && reports.get(key) !== payload) throw new Error('Conflict');
+            if (!reports.has(key)) {
+              child.latestResult = (child.latestResult ?? 0) + 1;
+              (details[id] ??= []).push({ id: 'result-' + id, resultCursor: child.latestResult, kind: 'result', state: args.status, untrusted: true, result: args.result });
+              tree.revision++;
+            }
             reports.set(key, payload);
             results.set(id, { turnId: active.get(id), status: args.status, result: args.result, untrusted: true });
             return { resultId: 'result-' + id, accepted: true };
@@ -111,6 +166,8 @@ export async function installOrchestration(page: Page, options: OrchestrationOpt
             const queue = queues.get(id) ?? [];
             if (state === 'queued') queue.push(receipt);
             queues.set(id, queue);
+            (details[id] ??= []).push({ id: receipt.messageId, kind: 'message', state: state === 'permission_pending' ? 'queued' : state });
+            child.pending = queue.length;
             child.queue = state === 'suspended' ? 'uncertain' : state;
             tree.revision++;
           }
@@ -133,7 +190,7 @@ export async function installOrchestration(page: Page, options: OrchestrationOpt
         const receipt = { operationId: 'op-' + id, sessionId: id, state: options.launchState ?? 'submitted', turnId: 'turn-' + id };
         receipts.set(key, { payload, receipt });
         active.set(id, receipt.turnId);
-        tree.children.push({ id, parentId: parent, rootId: parent, provider: 'codex', canonicalCwd: root.rootCwd });
+        tree.children.push({ id, parentId: parent, rootId: parent, provider: 'codex', canonicalCwd: root.rootCwd, launchUnknown: receipt.state === 'unknown' });
         tree.revision++;
         return receipt;
       }

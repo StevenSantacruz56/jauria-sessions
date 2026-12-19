@@ -14,6 +14,7 @@ export type ExternalCauses = { causes(session: Session): ExternalCause[]; permis
 
 /** Window-local observations. Acknowledgement never changes custody or permissions. */
 export class SessionAttention {
+  orchestration = new Map<string, { key: string; reason: string }[]>();
   private permissions = new Map<string, Observation>();
   // A quiet baseline is not evidence that the person saw a request.
   private seenRequests = new Map<string, Set<string>>();
@@ -97,6 +98,10 @@ export class SessionAttention {
       // With the runner, «arrived and not seen» is its pending.permission, not a window diff.
       if (p?.count && external?.permissionsSeen) this.seen.add(`${s.id}:${permissionKey(p)}`);
       if (p?.count) add(permissionKey(p), `${p.count} ${p.count === 1 ? 'permiso pendiente' : 'permisos pendientes'}${p.generation !== s.codex?.generation ? ' · generación anterior, caducado' : stale ? ' · sin confirmar' : ''}`);
+      for (const cause of this.orchestration.get(s.id) ?? []) {
+        if (cause.key === 'permission' && p?.count) continue;
+        add('orchestration:' + cause.key, cause.reason);
+      }
       if (s.programState === 'blocked' || s.programState === 'error') add('program:needs', s.programState === 'error' ? 'El agente informó un error' : 'El agente solicita atención');
       if (s.programFinishedUnseen) add('program:done', 'El agente terminó su turno');
       let urgent = false;
@@ -111,7 +116,7 @@ export class SessionAttention {
       // was looking (UI closed, runner crash): it is a new alert.
       if (!this.initialized.has(s.id)) {
         for (const key of keys) {
-          if (outside.has(key)) continue;
+          if (outside.has(key) || key.includes(':orchestration:')) continue;
           const incident = /:state:(interrupted|failed)$/.exec(key);
           if (incident && key === `${s.id}:state:${incident[1]}`) {
             if (this.stored !== null && !this.baselineIncidents) continue;

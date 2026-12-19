@@ -15,7 +15,7 @@ const url = server.resolvedUrls!.local[0];
 
 type Fixture = { sessions?: 'none' | 'two' };
 async function install(page: Page, options: Fixture = {}) {
-  await installOrchestration(page, { messagingVersion: 1 });
+  await installOrchestration(page, { messagingVersion: 1, uiVersion: 1 });
   await page.addInitScript(options => {
     const w = window as any;
     const sessions = options.sessions === 'none' ? [] : [

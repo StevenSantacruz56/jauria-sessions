@@ -41,7 +41,8 @@ import { mountPulsoPanel } from './pulso-panel';
 import { programStateLabel, type ProgramState } from './program-status';
 import { seenPending, type ActivityKind } from './session-activity';
 import { paintAgentIndicator, providerBadge, compactDuration, groupAgents, projectSessionIndex, readAgentGrouping, saveAgentGrouping, type AgentGrouping } from './agent-list';
-import { Orchestration } from './orchestration';
+import { orchestrationPanel } from './orchestration-panel';
+import { Orchestration, uiSupported, childCauses } from './orchestration';
 import { SidebarProjects, orchestrationLabel, projectProgressLabel } from './sidebar-projects';
 import { statusLabel, providerLabel, matchesSession, type SessionFilter } from './workspace';
 import { CommandPalette, type PaletteItem } from './command-palette';
@@ -56,7 +57,7 @@ import { linkRequestId } from './pulso-link-id';
 import { category, categoryLabel, continuation, resumeClaude, claudeIdentity, type Identity, endCause, processClosed, isClosed, isLiveStatus, orderRecent, readDismissed, saveDismissed, withDismissed, readSeenIncidents, saveSeenIncidents, type DismissedSessions } from './session-lifecycle';
 
 type Session = { agent?: unknown; programState?:ProgramState|null; programFinishedUnseen?:boolean; terminalStream?: TerminalStream; detail?: {terminalStream?: TerminalStream; [key:string]:unknown}; transport?:string; codex?:{generation:number;status:string;nativeThreadId:string|null}; id: string; title: string; kind: string; cwd: string | null; workspace?: string | null; status: string; pid?: number; rows: number; cols: number };
-type RunnerStatus = { codexVersion?: number; orchestrationLaunchVersion?: number; orchestrationMessagingVersion?: number; orchestrationVersion?: number; orchestrationRevision?: number; /** 1.4.3: `session_tail_start` (runner). */ sessionTailVersion?: number; /** 1.4.3: short commit of the runner build; absent before. */ runnerCommit?: string; agentAttentionVersion?: number; agentAttention?: object; settings?: AppSettings; settingsVersion?: number; pulsoVersion?:number; pulsoBoardVersion?:number; pulsoAvailable?:boolean; pulsoRevision?: number; pulsoRevisionVersion?: number; pulsoSummaryVersion?: number; pulsoBoardCardsVersion?: number; nativeResumeVersion?:number; sessionRenameVersion?: number; terminalStreamVersion?: number; sessionEventsVersion?: number; historyUsageVersion?: number; historyAutoPurgeVersion?: number; nativePermissionsVersion?: number; runnerVersion?: string; claudeNativeConfigVersion?: number; normalTerminalVersion?: number; pid: number; generation: string; statusVersion?:number; sessions: Session[]; lastSeq: number; retention?: HistoryRetention };
+type RunnerStatus = { orchestrationUiVersion?: number; codexVersion?: number; orchestrationLaunchVersion?: number; orchestrationMessagingVersion?: number; orchestrationVersion?: number; orchestrationRevision?: number; /** 1.4.3: `session_tail_start` (runner). */ sessionTailVersion?: number; /** 1.4.3: short commit of the runner build; absent before. */ runnerCommit?: string; agentAttentionVersion?: number; agentAttention?: object; settings?: AppSettings; settingsVersion?: number; pulsoVersion?:number; pulsoBoardVersion?:number; pulsoAvailable?:boolean; pulsoRevision?: number; pulsoRevisionVersion?: number; pulsoSummaryVersion?: number; pulsoBoardCardsVersion?: number; nativeResumeVersion?:number; sessionRenameVersion?: number; terminalStreamVersion?: number; sessionEventsVersion?: number; historyUsageVersion?: number; historyAutoPurgeVersion?: number; nativePermissionsVersion?: number; runnerVersion?: string; claudeNativeConfigVersion?: number; normalTerminalVersion?: number; pid: number; generation: string; statusVersion?:number; sessions: Session[]; lastSeq: number; retention?: HistoryRetention };
 type Event = { seq: number; sessionId: string; kind: string; data: string };
 type View = { /** Closed session whose ring was read through this frame by a final terminal_live page; no more polling. */ drainedThrough?: number; /** 1.4.3: the opaque cover while its saved history is read («Cargando historial… N %»). */ cover?: HistoryCover; /** The next frame starts the saved tail (session_tail_start). */ tailPending?: boolean; /** Bytes the tail replay left out («Cargar todo» brings them). */ tailOmitted?: number; tailLink?: { dispose(): void }; outputSeen?: boolean; purgedSeen?: boolean; /** A rolling-trim marker arrived before this view had a cursor: the retained start it expects (0: unknown). */ trimPending?: number; /** Last purge marker printed with no output since. */ purgedText?: string; rebuilding?: boolean; gapDismissed?: number; catchup?: boolean; catchupThrough?: number; archivedOnly?: boolean; stream?: TerminalStreamCursor; streamReplay?: boolean; liveReplayThrough?: number; liveReady?: boolean; session: Session; term: Terminal; fit: FitAddon; host: HTMLDivElement; sentSize: string; lastAttemptSize: string; resizeBusy: boolean; resizeAgain: boolean; input: OrderedInput; disposal: () => void; chat?:ReturnType<typeof mountCodexConversation> };
 type Pane = { root: HTMLElement; host: HTMLElement; trigger: HTMLButtonElement; picker: SessionPicker; id: string | null };
@@ -175,6 +176,20 @@ let sessionSetKey = '';
 const programSeen = new Map<string, string>();
 // Pulso summary for the sidebar. Never a timer: see sidebar-projects.ts.
 const orchestration = new Orchestration();
+let attentionTree: Orchestration['tree'] = null;
+const renderFamilies = orchestrationPanel($('#orchestration-tree'), {
+  request, session: id => views.get(id)?.session, open: id => selectSession(id, false),
+  revoke(id) {
+    const s = views.get(id)?.session;
+    const change = s && orchestration.change(runner, s, 0);
+    if (!connected || !uiSupported(runner) || !change || change.enabled) return;
+    void action(async () => {
+      await orchestration.set(request, change);
+      updateStatus(await request<RunnerStatus>('status', {}));
+      notice('Autorización revocada. Las hijas permanecen abiertas.');
+    });
+  },
+});
 const sidebarProjects = new SidebarProjects((op, args) => requestPulso(op, args), () => runner?.pulsoSummaryVersion === 1);
 function pulsoReadable() { return connected && !connecting && runner?.pulsoVersion === 1 && !!runner.pulsoAvailable; }
 /** Runner 1.4 (pulsoRevisionVersion): the confirmed Pulso revision from status; null with older runners. */
@@ -240,7 +255,7 @@ const lastUsed = new Map<string, number>(); let usedClock = 0;
 const newDialog = $<HTMLDialogElement>('#new-session-dialog');
 const claudeTrust = createClaudeTrustLookup(cwd => invoke<unknown>('claude_folder_trust', { cwd }), () => refresh());
 const alertsPopover = new AlertsPopover({ button: $<HTMLButtonElement>('#session-alerts'), panel: $('#attention-banner'), list: $('#attention-list'),
-  onOpenSession: id => { if (views.has(id)) selectSession(id); },
+  onOpenSession: openAlertSession,
   onMarkRow: row => { source.markKeys(row.id, row.keys, attentionSessions()); refresh(); },
   onToggle: () => queueMicrotask(() => { if (!disposed) refresh(); }) });
 const stopDialog = $<HTMLDialogElement>('#stop-session-dialog');
@@ -1026,13 +1041,27 @@ function refresh() {
     if (session?.transport === 'app-server' && session.codex) attention.seeVisibleRequests(id, session.codex.generation);
   }
   source.paint(attended);
+  const families = connected && uiSupported(runner) ? orchestration.tree : null;
+  renderFamilies(families);
+  if (families !== attentionTree) {
+    attentionTree = families;
+    attention.orchestration = new Map(families?.children.map(child => [child.id, childCauses(child)]));
+  }
   const alerts = source.list(sessions);
   // Runner hasMore: sessions with pending alerts that status did not list.
   const hidden = source.hiddenUnseen();
   const unread = alerts.filter(item => item.unseen && !item.stale && !isAttended(item.id));
   dockBadge.setCount(connected && !replaying ? dockUnreadCount(unread) + hidden : 0);
   const alertById = new Map(alerts.map(item => [item.id, item]));
-  const activityById = new Map(sessions.map(s => [s.id, source.activity(s, alertById.get(s.id))]));
+  const activityById = new Map(sessions.map(s => {
+    const activity = source.activity(s, alertById.get(s.id));
+    const cause = activity.facts.find(f => f.cause);
+    if (cause) {
+      activity.kind = 'needs';
+      if (!activity.facts.some(f => !f.cause && f.kind === 'needs')) activity.label = cause.reason;
+    }
+    return [s.id, activity] as const;
+  }));
   currentActivity = activityById;
   const unseen = unread.length + hidden, total = alerts.length + hidden;
   // Abiertas (open/activity) never list an Interrumpida among the agents: it has its own section on top.
@@ -2757,7 +2786,10 @@ $('#attention-filters').addEventListener('click', event => {
 });
 $('#attention-show-list').addEventListener('click', () => { alertsPopover.close(false); showAttention(); });
 $('#status-needs').addEventListener('click', () => { const id = $('#status-needs').dataset.sessionId; if (id && views.has(id)) selectSession(id); });
-$('#open-attention-session').addEventListener('click', () => { const id = $('#open-attention-session').dataset.sessionId; alertsPopover.close(false); if (id && views.has(id)) selectSession(id); });
+function openAlertSession(id: string) {
+  if (views.has(id)) selectSession(id, !attention.orchestration.has(id));
+}
+$('#open-attention-session').addEventListener('click', () => { const id = $('#open-attention-session').dataset.sessionId; alertsPopover.close(false); if (id) openAlertSession(id); });
 /** Marking seen is presentation only; persistent causes stay. */
 function markAlertsSeen() { source.markAll(attentionSessions()); refresh(); }
 $('#see-attention').addEventListener('click', () => {

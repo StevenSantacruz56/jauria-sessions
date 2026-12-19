@@ -95,16 +95,18 @@ pub fn validate_launches(db:&Connection)->Result<()> {
 
 // A claim alone cannot distinguish a crash before write from a lost reply.
 // Only native evidence can upgrade an uncertain delivery. Never replay.
-pub fn reconcile(db:&Connection,child:Option<&str>,ended:bool)->Result<()> {
-    db.execute("UPDATE orchestration_launches AS a SET updated_at=unixepoch(), state=CASE
+pub fn reconcile(db:&Connection,child:Option<&str>,ended:bool)->Result<bool> {
+    let changed=db.execute("WITH resolved AS (SELECT a.operation_id, CASE
         WHEN EXISTS(SELECT 1 FROM model_turns t JOIN model_attempts m ON m.turn_id=t.id
          WHERE t.id=a.turn_id AND t.session_id=a.child_id AND m.id=a.attempt_id AND m.generation=a.generation AND t.native_turn_id IS NOT NULL) THEN 'submitted'
         WHEN EXISTS(SELECT 1 FROM provider_commands WHERE id=a.command_id AND state='completed' AND
           (json_extract(result,'$.delivery')='not_sent' OR json_extract(result,'$.error')='native_start_rejected')) THEN 'failed'
         WHEN EXISTS(SELECT 1 FROM provider_commands WHERE id=a.command_id) THEN 'unknown'
-        WHEN ?2 THEN 'failed' ELSE state END
-        WHERE (?1 IS NULL OR child_id=?1) AND state IN ('reserved','starting','unknown')",params![child,ended])?;
-    Ok(())
+        WHEN ?2 THEN 'failed' ELSE state END AS next_state FROM orchestration_launches a
+        WHERE (?1 IS NULL OR child_id=?1) AND state IN ('reserved','starting','unknown'))
+        UPDATE orchestration_launches SET updated_at=unixepoch(),state=resolved.next_state FROM resolved
+        WHERE orchestration_launches.operation_id=resolved.operation_id AND state<>resolved.next_state",params![child,ended])?;
+    Ok(changed>0)
 }
 
 pub fn receipt(db:&Connection,parent:&str,key:&str,digest:Option<&str>)->Result<Option<Value>>{

@@ -120,17 +120,17 @@ export function projectProgressLabel(project: Pick<SidebarProject, 'done' | 'tot
   return project.total === null || project.done === null ? '' : `${project.done}/${project.total}`;
 }
 
+const queueLabels = new Map([
+  ['queued', 'Mensajes en cola'], ['permission_pending', 'Cola detenida por permiso pendiente'],
+  ['revoked', 'Cola suspendida por revocación'], ['closed', 'Cola suspendida por cierre o reconexión'],
+  ['restart', 'Cola suspendida tras reinicio'], ['uncertain', 'Cola suspendida por entrega incierta'],
+  ['purged', 'Cola suspendida por borrado'], ['cancelled', 'Mensaje cancelado'], ['expired', 'Mensajes caducados'],
+]);
+export function queueLabel(queue?: string): string { return queueLabels.get(queue ?? '') ?? ''; }
+
 export function orchestrationLabel(tree: import('./orchestration').Tree | null, id: string): string {
   const child = tree?.children.find(c => c.id === id);
-  if (child) {
-    const labels = new Map([
-      ['queued', 'Mensajes en cola'], ['permission_pending', 'Cola detenida por permiso pendiente'],
-      ['revoked', 'Cola suspendida por revocación'], ['closed', 'Cola suspendida por cierre o reconexión'],
-      ['restart', 'Cola suspendida tras reinicio'], ['uncertain', 'Cola suspendida por entrega incierta'],
-      ['expired', 'Mensajes caducados'],
-    ]);
-    return [`Hija de ${child.parentId}`, labels.get(child.queue ?? '')].filter(Boolean).join(' · ');
-  }
+  if (child) return [`Hija de ${child.parentId}`, queueLabel(child.queue)].filter(Boolean).join(' · ');
   const root = tree?.roots.find(r => r.id === id);
   if (!root?.enabled) return root?.requiresConfirmation ? 'Orquestación pendiente de reconfirmación' : '';
   return `Orquestadora · hasta ${root.maxChildren} ${root.maxChildren === 1 ? 'hija' : 'hijas'}`;

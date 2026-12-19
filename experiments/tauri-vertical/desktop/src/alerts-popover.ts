@@ -27,12 +27,12 @@ export function decisionRows(alerts: readonly (AlertInput & { keys: string[]; un
     const facts = activityOf(alert.id)?.facts ?? [];
     const used = new Set<string>();
     for (const fact of facts) {
-      const keys = alert.keys.filter(key => !used.has(key) && (fact.kind === 'finished' ? /(:agent:finished:|:program:done$)/.test(key)
+      const keys = alert.keys.filter(key => !used.has(key) && (fact.cause ? key === fact.cause || (fact.cause.endsWith(':permission') && key.includes(':agent:permission:')) : fact.kind === 'finished' ? /(:agent:finished:|:program:done$)/.test(key)
         : fact.kind === 'closed' ? /(:agent:ended:|:signal:ended$|:state:(exited|failed|interrupted|stopped)$)/.test(key)
         : fact.reason === seenPending || fact.reason === 'Permiso pendiente' ? key.includes(':permissions:') || key.includes(':agent:permission:')
         : /(:agent:needs:|:program:needs$|:state:)/.test(key)));
       keys.forEach(key => used.add(key));
-      const identity = fact.kind === 'needs' ? (fact.reason === seenPending || fact.reason === 'Permiso pendiente' ? 'permission' : 'needs') : fact.kind;
+      const identity = fact.cause ?? (fact.kind === 'needs' ? (fact.reason === seenPending || fact.reason === 'Permiso pendiente' ? 'permission' : 'needs') : fact.kind);
       rows.push({ id: alert.id, rowId: `${alert.id}:${identity}`, title: titleOf(alert.id) ?? 'Sesión', label: fact.label,
         reason: fact.reason, origin: fact.origin, kind: fact.kind, keys, unseen: keys.some(key => alert.unseenKeys?.includes(key)),
         unseenKeys: keys.filter(key => alert.unseenKeys?.includes(key)) });

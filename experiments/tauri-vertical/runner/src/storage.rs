@@ -6,7 +6,7 @@ use std::path::Path;
 pub const PAGE_BYTES: usize = 256 * 1024;
 pub const PAGE_ROWS: usize = 256;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 pub const SESSION_METADATA_BYTES: usize = 2 * 1024 * 1024;
 // Keep a global safety floor, plus transport-specific nonfinal growth reserves.
 // Native terminal detail is clamped to 32 KiB by the runtime; legacy/structured
@@ -241,6 +241,10 @@ fn validate_layout(db: &Connection, version: i64, existing: bool) -> Result<()> 
     }
     if version>=4 {crate::legacy_tasks::validate_verification_schema(db)?;}
     if version>=5 {crate::codex_store::validate_schema(db)?;}
+    if version>=9 {
+        let sql:String=db.query_row("SELECT sql FROM sqlite_master WHERE name='orchestration_reviews'",[],|r|r.get(0))?;
+        ensure!(sql==crate::orchestration_store::messages::REVIEWS,"Unsupported review schema");
+    }
     if version>=8 {crate::orchestration_store::messages::validate(db)?;}
     if version>=7 {crate::orchestration_store::validate_launches(db)?;}
     if version>=6 {crate::orchestration_store::validate_schema(db)?;}
@@ -379,6 +383,13 @@ impl Store {
             if version==7 {crate::codex_store::init(&tx)?;}
             tx.execute_batch(crate::orchestration_store::messages::SCHEMA)?;
             validate_layout(&tx,8,true)?;
+            tx.pragma_update(None,"user_version",8)?;
+            tx.commit()?;
+        }
+        if version<9 {
+            let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute_batch(crate::orchestration_store::messages::REVIEWS)?;
+            validate_layout(&tx,9,true)?;
             tx.pragma_update(None,"user_version",SCHEMA_VERSION)?;
             tx.commit()?;
         }

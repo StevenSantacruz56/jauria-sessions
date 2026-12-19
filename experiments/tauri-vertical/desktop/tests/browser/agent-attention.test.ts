@@ -26,7 +26,7 @@ const shots = process.env.AGENT_ATTENTION_SCREENSHOT_DIR;
  */
 type Options = { runner: boolean; closed?: number; maxAgents?: number; pulso?: boolean; viewport?: { width: number; height: number } };
 async function install(page: Page, options: Options) {
-  await installOrchestration(page, { messagingVersion: 1 });
+  await installOrchestration(page, { messagingVersion: 1, uiVersion: 1 });
   await page.addInitScript((options: Options) => {
     const w = window as any;
     const generation = 'agent-fixture';
