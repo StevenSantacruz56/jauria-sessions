@@ -146,7 +146,12 @@ impl Runner {
             let tx=db.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let process=tx.query_row("SELECT c.generation,s.pid,c.native_thread_id FROM sessions s LEFT JOIN codex_sessions c ON c.session_id=s.id WHERE s.id=?",[id],
                 |row|Ok((row.get::<_,Option<i64>>(0)?,row.get::<_,Option<u32>>(1)?,row.get::<_,Option<String>>(2)?)))?;
-            ensure!(s["codex"]["generation"]==json!(process.0) && s["pid"]==json!(process.1) && s["codex"]["nativeThreadId"]==json!(process.2),"La sesión cambió de proceso");
+            if !(s["codex"]["generation"]==json!(process.0) && s["pid"]==json!(process.1) && s["codex"]["nativeThreadId"]==json!(process.2)) {
+                // Fail closed: a grant of a session whose process changed under
+                // this check cannot survive a later restore of the old values.
+                if authority.revoke(id) {self.admissions.lock().unwrap().revision+=1;}
+                anyhow::bail!("La sesión cambió de proceso");
+            }
             confirmed.record(&tx,&self.data_dir,self.settings.limit())?;
             let verify=||self.admissions.lock().unwrap().verify(&self.data_dir,id,s["kind"]=="claude");
             check()?;
