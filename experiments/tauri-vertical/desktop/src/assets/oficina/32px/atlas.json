@@ -1,0 +1,53 @@
+{
+  "frameWidth": 32,
+  "frameHeight": 32,
+  "columns": 8,
+  "rows": 3,
+  "spacing": 0,
+  "margin": 0,
+  "origin": {
+    "x": 16,
+    "y": 31
+  },
+  "animations": {
+    "walk_right": {
+      "row": 0,
+      "start": 0,
+      "count": 8,
+      "fps": 10,
+      "loop": true
+    },
+    "walk_left": {
+      "row": 1,
+      "start": 0,
+      "count": 8,
+      "fps": 10,
+      "loop": true
+    }
+  },
+  "poses": {
+    "sit": [
+      0,
+      2
+    ],
+    "greet": [
+      1,
+      2
+    ],
+    "jump": [
+      2,
+      2
+    ],
+    "sleep": [
+      3,
+      2
+    ]
+  },
+  "files": [
+    "01-perro.png",
+    "02-gato-gris-azul.png",
+    "03-gata-naranja-rosa.png",
+    "04-gato-gris-verde.png",
+    "05-gato-naranja.png"
+  ]
+}

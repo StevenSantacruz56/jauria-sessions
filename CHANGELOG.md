@@ -4,6 +4,10 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 ## [Unreleased]
 
+### La Oficina
+
+- Nueva pestaña en la barra y la paleta con Billie en Aduana y Magnus en Soporte. El modo demo simula trabajo, esperas, fallos y descanso sin acceder a los bots. Las fichas y bandejas se consultan con clic o teclado y respetan la preferencia de movimiento reducido.
+
 ## [2.0.0] - 2026-12-19
 
 Una sesión de Codex autorizada puede lanzar sesiones hijas, enviarles instrucciones y recoger resultados. La bandeja reúne las decisiones pendientes y el historial ofrece contexto local para retomar una conversación. Consulta la migración y los riesgos conocidos en las [notas de 2.0.0](docs/RELEASE_2.0.0.md).

@@ -1,0 +1,17 @@
+#office { flex: 1; min-height: 0; overflow: auto; padding: 12px; display: flex; }
+.office-content { flex: none; width: 480px; margin: auto; display: grid; gap: 12px; }
+.office-content header, .office-content label { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.office-content label { font-size: 12px; color: var(--muted); }
+.office-content select { color: var(--text); }
+.office-content h2 { font-size: 20px; margin: 0; }
+.office-scene { position: relative; width: 100%; }
+.office-scene canvas { display: block; width: 100%; height: auto; image-rendering: pixelated; }
+.office-scene .office-hit { position: absolute; width: calc(100% * 64 / 480); height: calc(100% * 64 / 270); padding: 0; background: transparent; border: none; }
+.office-hit:hover:not(:disabled), .office-hit:focus-visible { outline: 2px solid white; box-shadow: 0 0 0 6px #322a45; }
+.office-state { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.office-state button { align-items: start; flex-direction: column; text-align: left; padding: 10px 12px; }
+.office-state span { color: var(--muted); font-size: 12px; }
+.office-state [data-health="error"] span { color: var(--error); }
+.office-details { padding: 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-row); }
+.office-details h3 { margin: 0; font-size: 13px; }
+.office-details ul { display: flex; flex-wrap: wrap; gap: 6px 20px; color: var(--muted); margin: 8px 0 0; padding: 0; list-style: none; font-size: 12px; }

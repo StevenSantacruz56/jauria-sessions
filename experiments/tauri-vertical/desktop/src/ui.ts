@@ -59,6 +59,7 @@ export const shell = `
         <nav id="session-tabs" class="top-tabs" aria-label="Sesiones abiertas"></nav>
         <button id="tab-new-session" class="icon-button top-add" aria-label="Nueva sesión" aria-keyshortcuts="Meta+N" title="Nueva sesión (⌘N)">${icon('plus')}</button>
         <div id="pulso-tabs-host" class="top-pulso-tabs" hidden></div>
+        <button id="open-office" class="quiet" aria-pressed="false" aria-controls="office" title="La Oficina">La Oficina</button>
         <span class="top-spacer"></span>
         <div class="workbench-actions"><button id="open-command-palette" class="quiet palette-trigger" aria-label="Paleta de comandos" aria-haspopup="dialog" aria-expanded="false" title="Paleta de comandos">${icon('search')}<kbd id="open-command-palette-hint" aria-hidden="true"></kbd></button><button id="toggle-split" class="quiet" aria-pressed="false" title="Mostrar dos sesiones">${icon('split')}<span>Dividir</span></button><button id="session-alerts" class="icon-button" aria-label="Avisos" hidden>${icon('bell')}<span class="sr-only">Avisos</span><span id="session-alerts-count" class="session-alerts-count" aria-hidden="true" hidden></span></button></div>
         <section id="attention-banner" class="alerts-popover" role="dialog" aria-label="Bandeja de decisiones" hidden><div class="alerts-popover-head"><h2>Decisiones</h2><p id="attention-summary"></p></div><div id="attention-filters" class="alerts-filters" aria-label="Filtrar decisiones"><button class="quiet" data-decision-filter="all" aria-pressed="true">Todas</button><button class="quiet" data-decision-filter="needs" aria-pressed="false">Decisiones</button><button class="quiet" data-decision-filter="finished" aria-pressed="false">Turnos</button><button class="quiet" data-decision-filter="closed" aria-pressed="false">Procesos</button></div><ul id="attention-list" class="alerts-list" aria-label="Decisiones y avisos por sesión"></ul><div class="alerts-popover-actions"><button id="attention-show-list" class="quiet">Ver en la lista</button><button id="see-attention" class="quiet" title="No cambia el estado de la sesión ni responde permisos">Marcar vistos</button><button id="open-attention-session" class="secondary">Abrir sesión</button></div></section>
@@ -66,6 +67,7 @@ export const shell = `
       </header>
       <div id="workspace-body" class="workspace-body">
         <section id="stage" class="stage" aria-label="Área de trabajo">
+          <section id="office" aria-label="La Oficina" hidden></section>
           <section id="pulso-panel-host" class="pulso-panel-host" aria-label="Pulso" hidden></section>
           <section id="history-view" class="history-view" aria-labelledby="history-title" hidden>
             <header class="history-head"><span id="history-provider" class="provider-badge" aria-hidden="true">$</span><h2 id="history-title" class="history-title">Historial</h2><span id="history-state" class="history-state"></span></header>

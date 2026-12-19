@@ -241,3 +241,19 @@ test('next-needs is available even with no alerts and uses only ⌘⇧J', () => 
   action.run();
   assert.deepEqual(log, ['nextNeeds']);
 });
+
+test('La Oficina funciona sin runner, respeta el borrador de Pulso y conserva ⌘⇧J', () => {
+  const log: string[] = [];
+  const open = command(context({ connected: false }, log), 'office');
+  assert.equal(open.unavailable(), null);
+  assert.equal(open.shortcut, undefined);
+  open.run();
+  assert.equal(command(context({ planning: true, pulsoDraft: 'Borrador' }), 'office').unavailable(), 'Borrador');
+  const inside = context({ office: true }, log);
+  assert.ok(command(inside, 'split').unavailable());
+  const next = command(inside, 'next-needs');
+  assert.equal(next.shortcut, 'next-needs');
+  assert.equal(next.unavailable(), null);
+  next.run();
+  assert.deepEqual(log, ['toggleOffice', 'nextNeeds']);
+});

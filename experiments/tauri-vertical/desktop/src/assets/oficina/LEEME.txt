@@ -1,0 +1,23 @@
+MASCOTAS | Pixel art para juego 2D de vista lateral
+
+Elige una sola carpeta según el tamaño de tu juego. Cada PNG contiene un personaje completo.
+32px   Hoja de 256 × 96 px    Celdas de 32 × 32 px    Origen (16, 31)
+64px   Hoja de 512 × 192 px   Celdas de 64 × 64 px    Origen (32, 62)
+
+Divide cada imagen en 8 columnas y 3 filas, sin margen ni separación.
+Las coordenadas del atlas.json se cuentan desde cero, a partir de la esquina superior izquierda.
+Cada par de coordenadas de pose indica [columna, fila]. El origen se mide dentro de cada celda.
+
+Fila 0   Cuadros 0–7    Caminar hacia la derecha
+Fila 1   Cuadros 8–15   Caminar hacia la izquierda
+Fila 2   Cuadro 16      Sentado
+         Cuadro 17      Saludo o juego
+         Cuadro 18      Salto
+         Cuadro 19      Dormido
+         Cuadros 20–23  Vacíos
+
+Reproduce cada caminata a 10 cuadros por segundo en bucle (0,8 s por ciclo). Usa la fila correspondiente a la dirección para mantener los rasgos asimétricos. Las cuatro poses de la última fila son estados individuales. Para saltar, mueve el personaje con la física del juego mientras muestras el cuadro 18.
+
+Para mantener los píxeles nítidos usa filtro de vecino más cercano (Nearest o Point), sin suavizado ni mipmaps. Dibuja en coordenadas enteras y usa escalas enteras. La caminata de 64 px amplía al doble el arte de 32 px. Las poses de 64 px conservan más detalle de los retratos originales.
+
+El archivo atlas.json describe la cuadrícula para tu código. También puedes importar las hojas directamente con los ajustes de arriba.

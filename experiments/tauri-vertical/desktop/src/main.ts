@@ -37,6 +37,7 @@ import { NEW_SESSION_OPTION, SessionPicker, sessionPickerOptions } from './sessi
 import { AlertsPopover, alertRows, decisionRows, createNeedsCycle, alertAnnouncement, unseenKeys, statusCounts, needsLabel, finishedLabel, workingLabel, quietLabel } from './alerts-popover';
 import { renderSessionTabs, sessionTabs } from './top-bar';
 import { attentionReveals, neighborTab, pruneHiddenTabs, readHiddenTabs, saveHiddenTabs, withHiddenTab, withoutHiddenTabs, type HiddenTabs } from './hidden-tabs';
+import type { mountOffice } from './oficina/panel';
 import { mountPulsoPanel } from './pulso-panel';
 import { programStateLabel, type ProgramState } from './program-status';
 import { seenPending, type ActivityKind } from './session-activity';
@@ -119,7 +120,8 @@ let probeSeq = 0;
 let probeInFlight: Promise<void> | null = null;
 /** The dialog was opened with a tool already chosen (Empezar de nuevo aquí): a late CLI check does not switch it. */
 let newDialogPreset = false;
-let stageView: 'terminal' | 'pulso' | 'history' = 'terminal';
+let officePanel: ReturnType<typeof mountOffice> | undefined;
+let stageView: 'office' | 'terminal' | 'pulso' | 'history' = 'terminal';
 /**
  * WebGL renderer (1.4.3) for the terminals on screen only: the focused pane,
  * the other pane when split, or the Historial view (at most 2 at once; cap 4).
@@ -1006,6 +1008,12 @@ function syncVersion() {
 function refresh() {
   for (const check of pendingHistoryRetries) check();
   const planning = stageView === 'pulso';
+  const office = stageView === 'office';
+  if (office === $('#office').hidden) {
+    $('#open-office').setAttribute('aria-pressed', String(office));
+    if (officePanel) officePanel.show(office);
+    else $('#office').hidden = !office;
+  }
   $('#pulso-panel-host').hidden = !planning;
   $('#open-pulso').setAttribute('aria-pressed', String(planning));
   $<HTMLButtonElement>('#open-pulso').disabled = !connected || runner?.pulsoBoardVersion !== 1 || !runner?.pulsoAvailable;
@@ -1223,18 +1231,19 @@ function refresh() {
   $('#panes').hidden = !hasVisibleSession || stageView !== 'terminal';
   $('#panes').dataset.split = String(split);
   $('#toggle-split').setAttribute('aria-pressed', String(split));
-  $('#toggle-split').hidden = planning;
-  $<HTMLButtonElement>('#toggle-split').disabled = sessions.length < 2 || planning;
+  $('#toggle-split').hidden = planning || office;
+  $<HTMLButtonElement>('#toggle-split').disabled = sessions.length < 2 || planning || office;
   const current = activeView()?.session;
   // Top bar: session tabs in terminal views, Pulso board tabs while planning.
   $('#session-tabs').hidden = planning; $('#tab-new-session').hidden = planning; $('#pulso-tabs-host').hidden = !planning; $('#pulso-back-terminal').hidden = !planning;
-  $('.workbench-header').dataset.view = planning ? 'pulso' : 'terminal';
+  $('.workbench-header').dataset.view = planning ? 'pulso' : office ? 'office' : 'terminal';
   const shownIds = panes.map((pane, index) => index === 0 || split ? pane.id : null);
   syncHiddenTabs(shownIds, id => activityById.get(id)?.kind);
   if (!planning) renderSessionTabs($('#session-tabs'), sessionTabs(sessions, shownIds, stageView === 'terminal' ? current?.id : null, id => activityById.get(id), hiddenTabs), selectSession, hideSessionTab);
   text('#workspace-title', reading ? `Historial · ${historyView()?.session.title ?? ''}` : current?.title ?? 'Tu espacio de trabajo');
   text('#workspace-breadcrumb', current?.cwd?.split('/').filter(Boolean).pop() ?? (current ? providerLabel(current.kind) : 'Sesiones locales'));
-  $('#workspace-breadcrumb').hidden = planning;
+  $('#workspace-breadcrumb').hidden = planning || office;
+  if (office) text('#workspace-title', 'La Oficina');
   if (planning) text('#workspace-title', 'Pulso');
   // Most recent first everywhere (the runner lists oldest first and gives no dates).
   const visibleSessions = orderRecent(sessions.filter(s => matches(s, filter, query)));
@@ -2989,16 +2998,16 @@ function commandContext(): AppCommandContext {
   const needsId = $('#status-needs').dataset.sessionId;
   return {
     connected, connecting, busy: busyAction, replaying, occupied: occupiedSessions(), limit: sessionLimit(), sessionCount: views.size, split,
-    planning: stageView === 'pulso', pulsoUnavailable: pulsoUnavailable(), pulsoDraft: pulsoPanel?.draftBlocked() ?? null,
+    office: stageView === 'office', planning: stageView === 'pulso', pulsoUnavailable: pulsoUnavailable(), pulsoDraft: pulsoPanel?.draftBlocked() ?? null,
     unseenAlerts: Number($('#session-alerts').dataset.unread ?? 0),
     needsTarget: needsId && views.has(needsId) ? { id: needsId, title: views.get(needsId)!.session.title } : null,
     sidebarLayout: { isDefault: sameLayout(layout, defaultSidebarLayout), projectsCollapsed: layout.projectsCollapsed, agentsCollapsed: layout.agentsCollapsed }, smoke,
     grouping, filter: filter === 'closed' ? 'closed' : filter === 'open' || filter === 'activity' ? 'open' : 'other', theme: theme.value as Theme,
     renameSupported: runner?.sessionRenameVersion === 1,
-    focused: view ? { id: view.session.id, title: view.session.title, live: isLive(view.session), stopping: stopping.has(view.session.id) || stopFlights.has(view.session.id), structured: view.session.transport === 'app-server' } : null,
+    focused: view && stageView !== 'office' ? { id: view.session.id, title: view.session.title, live: isLive(view.session), stopping: stopping.has(view.session.id) || stopFlights.has(view.session.id), structured: view.session.transport === 'app-server' } : null,
     actions: {
       togglePalette: () => palette?.toggle(), newSession: () => openNew(), searchSessions: focusSessionSearch, toggleSplit: () => setSplit(!split), focusOtherPane,
-      showPulso, leavePulso, newProject: function newProjectAction() { if (!pulsoNavigationAllowed(newProjectAction)) return; showPulso(); pulsoPanel?.newProject(); },
+      toggleOffice, showPulso, leavePulso, newProject: function newProjectAction() { if (!pulsoNavigationAllowed(newProjectAction)) return; showPulso(); pulsoPanel?.newProject(); },
       openSettings, openUsage: openTelemetry, markAlertsSeen, resetSidebar, toggleSection, createFixtures: smoke ? createFixtures : undefined,
       nextNeeds() {
         const navigate = () => {
@@ -3062,7 +3071,7 @@ function paletteReturnTarget(active: Element | null): HTMLElement | null {
 function paletteFallbackFocus() {
   const view = activeView();
   if (stageView === 'terminal' && view) { focusView(view); if (document.activeElement !== document.body) return; }
-  const candidates = stageView === 'pulso' ? ['#pulso-back-terminal', '#open-pulso'] : stageView === 'history' ? ['#history-back', '#open-command-palette'] : [`#session-${focusedPane}`, '#welcome-create', '#open-command-palette'];
+  const candidates = stageView === 'office' ? ['#open-office'] : stageView === 'pulso' ? ['#pulso-back-terminal', '#open-pulso'] : stageView === 'history' ? ['#history-back', '#open-command-palette'] : [`#session-${focusedPane}`, '#welcome-create', '#open-command-palette'];
   for (const selector of candidates) {
     const node = document.querySelector<HTMLElement>(selector);
     if (!node || (node as HTMLButtonElement).disabled || !node.getClientRects().length) continue;
@@ -3136,6 +3145,24 @@ pulsoPanel = mountPulsoPanel({
   resumeSession: sourceId => continueConversation(sourceId),
   restartSession: id => { const session = views.get(id)?.session; if (session) openNew(session.cwd, { kind: session.kind, title: session.title }); },
 });
+function toggleOffice() {
+  if (stageView === 'office') { returnToTerminal(); return; }
+  if (!pulsoNavigationAllowed(toggleOffice)) return;
+  stageView = 'office';
+  closeSidebar();
+  refresh();
+  if (officePanel) return;
+  void import('./oficina/panel').then(({ mountOffice }) => {
+    if (disposed || stageView !== 'office' || officePanel) return;
+    officePanel = mountOffice($('#office'));
+    officePanel.show(true);
+  }).catch(() => {
+    if (disposed || stageView !== 'office') return;
+    returnToTerminal();
+    notice('No se pudo cargar La Oficina.', true);
+  });
+}
+$('#open-office').addEventListener('click', toggleOffice);
 function showPulso() { stageView = 'pulso'; closeSidebar(); refresh(); }
 /*
  * Vista Historial (1.4.0, owner decision 1): a Terminada is read in the stage,
@@ -3364,6 +3391,9 @@ function leavePulso() {
   if (stageView !== 'pulso') return;
   if (pulsoPanel?.saveThen(leavePulso)) return;
   if (pulsoPanel && !pulsoPanel.prepareNavigation()) { notice('Guarda o descarta el borrador de Pulso antes de volver a la terminal.'); return; }
+  returnToTerminal();
+}
+function returnToTerminal() {
   stageView = 'terminal'; refresh();
   for (const pane of panes) if (pane.id) scheduleResize(views.get(pane.id)!);
   if (activeView()) focusView(activeView()); else if (!$<HTMLButtonElement>('#welcome-create').disabled) $('#welcome-create').focus(); else $('#open-pulso').focus();
@@ -3392,7 +3422,7 @@ function openPhaseFromNavigation(id: string) {
   showPulso();
   void pulsoPanel.openPhase(id).finally(() => { if (!disposed) refresh(); });
 }
-window.addEventListener('beforeunload', () => { disposed = true; loopVersion++; for (const view of views.values()) view.chat?.dispose(); pulsoPanel?.dispose(); });
+window.addEventListener('beforeunload', () => { disposed = true; loopVersion++; for (const view of views.values()) view.chat?.dispose(); pulsoPanel?.dispose(); officePanel?.dispose(); });
 refresh();
 // Connect is safe at launch: replay only. All start operations require visible controls.
 void connect();

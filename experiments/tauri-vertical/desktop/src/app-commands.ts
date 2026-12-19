@@ -25,6 +25,7 @@ export type AppCommandContext = {
   sessionCount: number;
   split: boolean;
   planning: boolean;
+  office: boolean;
   /** null when Pulso can be opened; otherwise why not. */
   pulsoUnavailable: string | null;
   /** Why Pulso cannot change board, open a phase or create a project now (a draft, a failed save or a save in flight), as its own controls show. */
@@ -46,6 +47,7 @@ export type AppCommandContext = {
     searchSessions(): void;
     toggleSplit(): void;
     focusOtherPane(): void;
+    toggleOffice(): void;
     showPulso(): void;
     leavePulso(): void;
     newProject(): void;
@@ -108,11 +110,13 @@ export function appCommands(c: AppCommandContext): AppCommand[] {
     { id: 'mark-seen', label: 'Marcar avisos como vistos', keywords: 'avisos campana leídos',
       unavailable: () => c.unseenAlerts > 0 ? null : 'No hay avisos sin ver', run: a.markAlertsSeen },
     { id: 'split', label: c.split ? 'Unificar en un panel' : 'Dividir el panel', keywords: 'dos paneles vista',
-      unavailable: () => c.planning ? 'Disponible en la vista de terminal' : c.sessionCount < 2 ? 'Necesitas al menos dos sesiones' : null, run: a.toggleSplit },
+      unavailable: () => c.planning || c.office ? 'Disponible en la vista de terminal' : c.sessionCount < 2 ? 'Necesitas al menos dos sesiones' : null, run: a.toggleSplit },
     { id: 'focus-other-pane', label: 'Enfocar el otro panel', keywords: 'cambiar panel',
-      unavailable: () => c.planning ? 'Disponible en la vista de terminal' : !c.split ? 'Solo con el panel dividido' : null, run: a.focusOtherPane },
+      unavailable: () => c.planning || c.office ? 'Disponible en la vista de terminal' : !c.split ? 'Solo con el panel dividido' : null, run: a.focusOtherPane },
     { id: 'pulso', label: c.planning ? 'Volver a la terminal' : 'Ir a Pulso', keywords: 'tablero planificación terminal',
       unavailable: () => c.planning ? c.pulsoDraft : c.pulsoUnavailable, run: () => c.planning ? a.leavePulso() : a.showPulso() },
+    { id: 'office', label: c.office ? 'Volver a la terminal desde La Oficina' : 'Ir a La Oficina',
+      keywords: 'mascotas bots demo Billie Magnus', unavailable: () => c.planning ? c.pulsoDraft : null, run: a.toggleOffice },
     { id: 'new-project', label: 'Nuevo proyecto de Pulso…', keywords: 'crear tablero', confirmation: 'dialog',
       unavailable: () => c.pulsoUnavailable ?? c.pulsoDraft, run: a.newProject },
     { id: 'search-sessions', label: 'Buscar en la lista de agentes', keywords: 'filtrar barra lateral', shortcut: 'search-sessions',

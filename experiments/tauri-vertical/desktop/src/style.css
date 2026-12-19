@@ -755,3 +755,6 @@ html[data-theme="dark"] .brand-dark { display: block; }
 .orchestration-detail li { margin-block: 12px; }
 .orchestration-detail pre { white-space: pre-wrap; user-select: text; background: var(--surface); }
 .orchestration-detail button { margin: 4px; }
+
+#open-office { flex: none; min-height: 29px; padding: 0 9px; font-size: 12px; }
+#open-office[aria-pressed="true"] { background: var(--raised); border-color: var(--border); color: var(--text); }
