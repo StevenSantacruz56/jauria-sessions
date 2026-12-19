@@ -75,7 +75,11 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
     const heldTrust = new Set<string>();
     const trustReleases = new Map<string, () => void>();
     let tools: any[] = [{ tool: 'claude', available: true, version: '2.1.325 (Claude Code)', path: '/synthetic/bin/claude' }, { tool: 'codex', available: false }];
-    w.workbench = { restoreHistory() { options.failHistory = undefined; }, reads: [], unexpected: [], out, resizes, inputs, calls, native, sessions, links, linkCalls, resumeMode(mode: typeof resumeMode) { resumeMode = mode; },
+    w.workbench = {
+      provider(sessionId: string, method: string, params: unknown) {
+        return events.push({ seq: events.length + 1, sessionId, kind: 'provider', data: JSON.stringify({ method, params }) });
+      },
+      restoreHistory() { options.failHistory = undefined; }, reads: [], unexpected: [], out, resizes, inputs, calls, native, sessions, links, linkCalls, resumeMode(mode: typeof resumeMode) { resumeMode = mode; },
       setTelemetry(value: any) { telemetry = value; }, setRetention(value: any) { retention = value; }, get retention() { return retention; },
       remove(id: string) { const index = sessions.findIndex(s => s.id === id); if (index >= 0) sessions.splice(index, 1); }, get settings() { return settings; },
       setStatus(id: string, value: string) { sessions.find(s => s.id === id).status = value; }, setTitle(id: string, value: string) { sessions.find(s => s.id === id).title = value; }, failStart(error = 'No se pudo abrir la carpeta sintética.', blockingSessionId?: string) { failNextStart = { error, blockingSessionId }; },

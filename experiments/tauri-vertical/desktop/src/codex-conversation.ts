@@ -40,10 +40,11 @@ function summary(v: unknown, id: string): Summary {
   if (s.sessionId !== id || !Number.isSafeInteger(s.generation) || Number(s.generation) < 1 || !statesAllowed.has(str(s.status)) || !Array.isArray(s.turns) || !s.turns.every(validTurn) || !Array.isArray(s.requests) || !s.requests.every(r => validTurn(r) && !!str(obj(r).id) && !!str(obj(r).method))) throw new Error('Estado Codex inválido.');
   return s as Summary;
 }
+type HistoryFailure = { auto: boolean; retry: () => Promise<void> };
 export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm: Rpc, recoveryChanged?: () => void): {
   recovery(generation?: number, thread?: string | null, status?: string): 'unknown' | 'none' | 'present' | 'unverified';
   recentRows(id: string): Iterable<string>;
-  select(session: CodexSession | null, seen?: readonly string[]): void; applyEvent(event: CodexEvent): void; saveDraft(id:string):unknown;restoreDraft(id:string,value:unknown):void; dispose(): void;
+  select(session: CodexSession | null, seen?: readonly string[], failure?: HistoryFailure): void; applyEvent(event: CodexEvent): void; saveDraft(id:string):unknown;restoreDraft(id:string,value:unknown):void; dispose(): void;
 } {
   const root = el('section', '', 'codex-conversation'); root.setAttribute('aria-label', 'Conversación Codex'); root.hidden = true;
   const header = el('header', '', 'codex-conversation-toolbar');
@@ -67,13 +68,34 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
   function button(text: string, action: () => void): HTMLButtonElement {
     const b = el('button', text); b.type = 'button'; b.addEventListener('click', action); return b;
   }
+  const historyError = el('div', '', 'codex-conversation-toolbar codex-history-error');
+  const historyMessage = el('span', 'No se pudo cargar el historial', 'codex-conversation-error');
+  historyMessage.setAttribute('role', 'status');
+  const retryHistory = button('Reintentar', () => { void retryRead(); });
+  historyError.append(historyMessage, retryHistory);
+  let failure: HistoryFailure | undefined;
+  let delay = 1000;
+  async function retryRead() {
+    if (!failure || disposed || retryHistory.disabled) return;
+    stopTimer();
+    const token = epoch;
+    retryHistory.disabled = true;
+    try { await failure.retry(); }
+    finally {
+      if (token === epoch && !disposed && failure) {
+        retryHistory.disabled = false;
+        delay = Math.min(30000, delay * 2);
+        schedule();
+      }
+    }
+  }
   const refreshButton = button('Actualizar estado', () => { void refresh(); });
   const stopButton = button('Cancelar turno', () => { if (current) void stop(current); });
   const resumeButton = button('Continuar conversación', () => { if (current) void resume(current); });
   const retryButton = button('Consultar el mismo envío', () => { if (current?.pending) void submit(current, current.pending); });
   const sendButton = el('button', 'Enviar', 'primary'); sendButton.type = 'submit';
   header.append(el('h3', 'Codex'), connection, refreshButton, stopButton, resumeButton);
-  actions.append(sendButton, retryButton); form.append(field, actions, hint);
+  actions.append(sendButton, retryButton); form.append(historyError, field, actions, hint);
   root.append(header, feedback, partial, permissions, turns, history, form); host.append(root);
   function state(id: string): State {
     let s = cache.get(id);
@@ -89,7 +111,12 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
   const onVisible = () => { if (!hiddenWindow() && pausedHidden) { pausedHidden = false; void refresh(); } };
   if (typeof doc.addEventListener === 'function') doc.addEventListener('visibilitychange', onVisible);
   function schedule(): void {
-    stopTimer(); if (disposed || !current || reading) return;
+    stopTimer(); if (disposed || !current) return;
+    if (failure) {
+      if (failure.auto && !retryHistory.disabled) timer = setTimeout(() => { void retryRead(); }, delay);
+      return;
+    }
+    if (reading) return;
     if (hiddenWindow()) { pausedHidden = true; return; }
     timer = setTimeout(() => { timer = undefined; void refresh(); }, 3000);
   }
@@ -103,6 +130,7 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
     }
   }
   async function refresh(): Promise<void> {
+    if (failure) return;
     stopTimer(); const s = current, token = epoch;
     if (!s || disposed || reading) return;
     reading = true; paint();
@@ -164,7 +192,9 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
     feedback.textContent = s.error || s.message; feedback.classList.toggle('codex-conversation-error', !!s.error); feedback.hidden = !feedback.textContent;
     partial.hidden = !s.purged && !s.partial && !v?.hasMoreTurns && !v?.hasMoreRequests;
     partial.textContent = s.purged ? 'Actividad eliminada. Se muestra únicamente la actividad posterior.' : 'Mostrando actividad reciente. Hay contenido anterior fuera de esta vista.';
-    refreshButton.disabled = reading;
+    historyError.hidden = !failure;
+    input.disabled = !!failure;
+    refreshButton.disabled = reading || !!failure;
     const live = v?.turns.find(t => t.generation === v.generation && ['running', 'cancel_requested'].includes(t.status));
     stopButton.hidden=!live;
     stopButton.disabled = !s.online || s.busy || !live || live.status === 'cancel_requested' || s.stopIntent === live.turnId;
@@ -193,7 +223,7 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
     // A closed conversation (read from Historial) cannot take a message: say what there is, not what to do.
     const closed = v?.status === 'closed';
     empty.textContent = closed ? 'Esta conversación no tiene mensajes guardados.' : 'Escribe un mensaje para iniciar un turno en esta conversación.';
-    empty.hidden = s.entries.size > 0 || (closed && s.purged); if (!empty.isConnected) history.append(empty);
+    empty.hidden = !!failure || s.entries.size > 0 || (closed && s.purged); if (!empty.isConnected) history.append(empty);
     if (nearBottom) history.scrollTop = history.scrollHeight;
   }
   function renderPermissions(s: State): void {
@@ -299,20 +329,28 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
     },
     saveDraft(id){const s=cache.get(id);return s?{draft:s.draft,pending:s.pending?{...s.pending}:null}:null;},
     restoreDraft(id,value){const v=obj(value);const s=state(id);if(typeof v.draft==='string')s.draft=v.draft.slice(0,120000);const p=obj(v.pending);if(p.id===id && ['commandId','turnId','attemptId','prompt'].every(k=>typeof p[k]==='string') && Number.isSafeInteger(p.generation) && Number(p.generation)>0)s.pending=p as unknown as Submission;},
-    select(session, seen = []) {
+    select(session, seen = [], failedHistory) {
       if (disposed) return;
       const changed = seen.length !== seenRequests.length || seen.some((key, i) => key !== seenRequests[i]);
       seenRequests = seen;
       selected = session;
-      if (session?.id === current?.id) {
+      const same = session?.id === current?.id;
+      const modeChanged = failure?.auto !== failedHistory?.auto;
+      failure = failedHistory;
+      if (same && !modeChanged) {
         if (current) resumeButton.disabled = !canResumeHere();
         if (current && changed) updateSeenLabels();
         return;
       }
       stopTimer(); epoch++; current = session ? state(session.id) : null; root.hidden = !current; composing = false;
+      delay = 1000; retryHistory.disabled = false;
       entryNodes.clear(); seenLabels.clear(); history.replaceChildren(); turns.replaceChildren(); permissions.replaceChildren(); turnSignature = ''; permissionSignature = '';
       if (!current) { input.value = ''; return; }
-      input.value = current.draft; current.online = false; paint(); if (!reading) void refresh();
+      input.value = current.draft;
+      current.online = false;
+      paint();
+      if (failure) schedule();
+      else if (!reading) void refresh();
     },
     applyEvent(event) {
       if (disposed || !Number.isSafeInteger(event.seq) || !event.sessionId) return;
@@ -338,7 +376,8 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
         } else if (method.startsWith('turn/') && turn.id) entry(s, { key: `turn:${local}:${str(turn.id)}`, title: 'Estado nativo del turno', body: label(turn.status), final: method === 'turn/completed' });
         else if (method === 'error') entry(s, { key: `error:${event.seq}`, title: 'Error del proveedor', body: str(obj(params.error).message) || str(params.message) || 'Error sin detalle de texto.', final: true });
       }
-      if (active(s)) paint();
+      // A successful retry paints the complete ordered transcript on selection.
+      if (active(s) && !failure) paint();
     },
     dispose() { if (disposed) return; disposed = true; epoch++; stopTimer(); if (typeof doc.removeEventListener === 'function') doc.removeEventListener('visibilitychange', onVisible); current = null; cache.clear(); entryNodes.clear(); root.remove(); }
   };

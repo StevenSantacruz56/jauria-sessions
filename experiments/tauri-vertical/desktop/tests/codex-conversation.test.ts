@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { setImmediate as nextImmediate } from 'node:timers/promises';
+import { type ArchiveCursor, globalEventApplies } from '../src/history-replay.ts';
 import { mountCodexConversation, type Rpc } from '../src/codex-conversation.ts';
 
 type Data = Record<string, any>;
@@ -61,18 +62,19 @@ const permission = (extra: Data = {}): Data => ({ ...turn(), id: 'permission', m
 function identity(args: Data): Data {
   return { sessionId: args.id, turnId: args.turnId, attemptId: args.attemptId, generation: args.generation };
 }
-function fixture(t: TestContext) {
+function fixture(t: TestContext, backoff = false) {
   const oldDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
   Object.defineProperty(globalThis, 'document', { configurable: true, value: mockDocument });
   t.after(() => { if (oldDocument) Object.defineProperty(globalThis, 'document', oldDocument); else Reflect.deleteProperty(globalThis, 'document'); });
   let timerId = 0, seq = 0;
+  const delays: number[] = [];
   const timers = new Map<number, () => void>();
-  t.mock.method(globalThis, 'setTimeout', (fn: () => void, delay: number) => { assert.equal(delay, 3000); timers.set(++timerId, fn); return timerId; });
+  t.mock.method(globalThis, 'setTimeout', (fn: () => void, delay: number) => { if (!backoff) assert.equal(delay, 3000); delays.push(delay); timers.set(++timerId, fn); return timerId; });
   t.mock.method(globalThis, 'clearTimeout', (id: number) => { timers.delete(id); });
   const host = new MockElement('host');
   const calls: { op: string; args: Data; transport: 'request' | 'confirm' }[] = [];
   const f = {
-    host, timers, calls, snapshot: ready(),
+    host, timers, delays, calls, snapshot: ready(),
     read: (args: Data): unknown => ({ ...f.snapshot, sessionId: args.id }),
     command: (_args: Data): unknown => { throw new Error('Unexpected read-only command query'); },
     mutate: (_op: string, _args: Data): unknown => { throw new Error('Unexpected mutation'); },
@@ -409,4 +411,63 @@ test('internal resume rechecks the selected thread, generation and outstanding r
     assert.equal(f.sent('codex_resume').length, 0);
   }
   assert.ok(f.calls.every(call => call.op === 'codex_state'));
+});
+
+test('failed history freezes the draft until retry replays missed provider output exactly once', async t => {
+  const f = fixture(t);
+  await f.selected();
+  f.draft('borrador');
+  const session = { id: 'a', status: 'running' };
+  const rows = [{ seq: 1, sessionId: 'a', kind: 'provider', data: JSON.stringify({ method: 'userPrompt', params: { text: 'anterior' } }) }];
+  const cursor: ArchiveCursor = { state: 'idle', seq: 0, missed: false };
+  let retries = 0;
+  f.view.select(session, [], { auto: false, retry: async () => {
+    retries++;
+    cursor.state = 'loading';
+    for (const row of rows.filter(row => row.seq > cursor.seq)) {
+      f.view.applyEvent(row);
+      cursor.seq = row.seq;
+    }
+    cursor.state = 'done';
+    f.view.select(session);
+  } });
+  assert.equal(f.input().disabled, true);
+  assert.equal(f.button('Enviar').disabled, true);
+  f.nodes('form')[0].dispatch('submit');
+  rows.push({ seq: 2, sessionId: 'a', kind: 'provider', data: JSON.stringify({ method: 'item/agentMessage/delta', params: { itemId: 'm', delta: 'respuesta' } }) });
+  assert.equal(globalEventApplies(cursor, rows[1]), false);
+  assert.equal(cursor.seq, 0);
+  assert.equal(cursor.pendingThrough, 2);
+  await f.click('Reintentar');
+  assert.equal(globalEventApplies(cursor, rows[1]), false);
+  assert.equal(retries, 1);
+  assert.deepEqual(f.nodes('pre').map(n => n.textContent), ['anterior', 'respuesta']);
+  assert.equal(f.input().disabled, false);
+  assert.equal(f.input().value, 'borrador');
+  assert.ok(f.calls.every(c => c.op === 'codex_state'));
+});
+
+test('history retries back off to 30 seconds and stop on deselection, close and disposal', async t => {
+  const f = fixture(t, true);
+  let reads = 0;
+  const session = { id: 'a', status: 'running' };
+  const failure = { auto: true, retry: async () => { reads++; } };
+  f.view.select(session, [], failure);
+  for (let i = 0; i < 7; i++) {
+    f.view.select(session, [], failure);
+    await f.poll();
+    assert.equal(f.input().disabled, true);
+  }
+  assert.deepEqual(f.delays, [1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
+  assert.equal(reads, 7);
+  f.view.select(null);
+  assert.equal(f.timers.size, 0);
+  f.view.select(session, [], failure);
+  assert.equal(f.delays.at(-1), 1000);
+  f.view.select({ ...session, status: 'closed' }, [], { ...failure, auto: false });
+  assert.equal(f.timers.size, 0);
+  f.view.select(session, [], failure);
+  f.view.dispose();
+  assert.equal(f.timers.size, 0);
+  assert.deepEqual(f.calls, []);
 });

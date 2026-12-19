@@ -188,7 +188,7 @@ try {
         }), [false, []]);
       });
 
-      await t.test('Codex keeps the composer after failed history and rereads the same pane without resuming twice', async () => {
+      for (const mode of ['manual', 'automatic']) await t.test(`Codex blocks input and restores missed output once on ${mode} retry`, async () => {
         const page = await open({ open: 1, closed: 0, nativeTurns: ['retry'], archive: 'pages', failHistory: 'retry', sessions: [{
           id: 'retry', title: 'Reintento', cwd: '/synthetic/app', kind: 'codex', transport: 'app-server', status: 'interrupted',
           codex: { generation: 4, nativeThreadId: 'thread', status: 'interrupted' },
@@ -203,14 +203,32 @@ try {
         await page.locator('#notice-text').filter({ hasText: 'Lectura rechazada' }).waitFor();
         await page.locator('.pane-recovery:visible').waitFor({ state: 'hidden' });
         const composer = page.locator('.codex-conversation:visible textarea');
-        await composer.fill('borrador local');
+        const retry = page.getByRole('button', { name: 'Reintentar', exact: true });
+        await retry.waitFor();
+        assert.ok(await page.getByText('No se pudo cargar el historial', { exact: true }).isVisible());
+        assert.ok(await composer.isVisible());
+        assert.ok(await composer.isDisabled());
+        assert.ok(await page.locator('.codex-conversation:visible button[type=submit]').isDisabled());
+        const seq = await page.evaluate(() => {
+          const w = (window as any).workbench;
+          w.provider('retry', 'userPrompt', { text: 'pregunta previa' });
+          return w.provider('retry', 'item/agentMessage/delta', { itemId: 'm', delta: 'respuesta durante el fallo' });
+        });
+        // Wait for the global cursor to pass both rows while session_events still fails.
+        await page.waitForFunction(seq => Number(document.querySelector<HTMLElement>('#workbench')?.dataset.renderedSeq) >= seq, seq);
+        const entries = page.locator('.codex-conversation:visible .codex-conversation-entry pre');
+        assert.equal(await entries.count(), 0);
+        assert.ok(await composer.isDisabled());
         const before = await reads();
-        assert.ok(before >= 1);
-        await page.evaluate(() => (window as any).workbench.restoreHistory());
-        await row.click();
-        await page.locator('.codex-conversation-entry pre').filter({ hasText: 'texto recuperado' }).waitFor();
-        assert.equal(await composer.inputValue(), 'borrador local');
-        assert.equal(await reads(), before + 1);
+        if (mode === 'manual') {
+          // Only the click restores the fixture, so a timer cannot win the race.
+          await retry.evaluate(button => button.addEventListener('click', () => (window as any).workbench.restoreHistory(), { capture: true, once: true }));
+          await retry.click();
+        } else await page.evaluate(() => (window as any).workbench.restoreHistory());
+        await retry.waitFor({ state: 'hidden' });
+        assert.ok(await composer.isEnabled());
+        assert.ok(await reads() > before);
+        assert.deepEqual(await entries.allTextContents(), ['texto recuperado', 'pregunta previa', 'respuesta durante el fallo']);
         assert.deepEqual(await page.evaluate(() => {
           const w = (window as any).workbench;
           return [w.calls.filter((op: string) => ['codex_resume', 'codex_turn', 'codex_permission', 'input', 'mark_seen'].includes(op)), w.unexpected];

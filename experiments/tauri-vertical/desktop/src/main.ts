@@ -1,7 +1,7 @@
 import { listen } from '@tauri-apps/api/event';
 import { appVersion } from './app-version';
 import { buildCommit, commitLabel, commitsDiffer } from './build-info';
-import { historyExcerpt, historyCoverPatienceMs, historyPageLimit, historyProgress, historyTailBytes, loadAllColumn, loadAllLabel, mebibytes, omittedLine, parseTailStart, tailOmits, transientHistoryError, validArchivePage } from './history-replay';
+import { type ArchiveCursor, globalEventApplies, historyExcerpt, historyCoverPatienceMs, historyPageLimit, historyProgress, historyTailBytes, loadAllColumn, loadAllLabel, mebibytes, omittedLine, parseTailStart, tailOmits, transientHistoryError, validArchivePage } from './history-replay';
 import { mountSettings, settingsArgs, type AppSettings } from './settings-panel';
 import { isPermissionGranted, onAction, requestPermission, sendNotification } from '@tauri-apps/plugin-notification';
 import { NativeAttention, clickedNotice, nativeNoticeContent } from './native-attention';
@@ -427,6 +427,7 @@ function learnBinding(session: Session) {
  * is already on screen (it ended there): then that pane takes focus.
  */
 function acknowledgeSession(id: string) {
+  if (views.get(id)?.chat && archives.get(id)?.failed) return;
   navigationVisits.delete(id);
   source.select(id, attentionSessions());
 }
@@ -494,7 +495,7 @@ for (let i = 0; i < 2; i++) {
     const focusPane = event.type === 'pointerdown' || event.type === 'focusin';
     let changed = focusPane && focusedPane !== i;
     if (focusPane) focusedPane = i;
-    if (event.target instanceof Element && event.target.closest('.pane-recovery')) {
+    if (event.target instanceof Element && event.target.closest('.pane-recovery, .codex-history-error')) {
       if (changed) queueMicrotask(() => { if (!disposed) refresh(); });
       return;
     }
@@ -777,8 +778,7 @@ function streamMetadata(session: Session) { return session.terminalStream ?? ses
 function historyPending(session: Session) {
   const archive = archives.get(session.id);
   if (!lazyHistory || !isLive(session) || !needsArchive(session) || !archive) return false;
-  // Codex can still read its current state independently of the saved transcript.
-  return archive.state !== 'done' && !(session.transport === 'app-server' && archive.failed);
+  return archive.state !== 'done';
 }
 function streamReplaying(view?: View) { return !!view && (!!view.streamReplay || !!view.rebuilding || !!view.catchup || historyPending(view.session) || (runner?.terminalStreamVersion === 1 && view.session.terminalStream?.generation === runner.generation && !view.liveReady)); }
 function historySuffix(view: View) {
@@ -1140,7 +1140,18 @@ function refresh() {
   }
   const focusedView = activeView();
   text('#terminal-size', focusedView?.session.transport === 'app-server' ? 'Conversación' : focusedView ? `${focusedView.term.cols} × ${focusedView.term.rows}` : '—');
-  for(const view of views.values())view.chat?.select(connected && !replaying && !historyPending(view.session) && ((stageView==='terminal' && panes.some((pane,index)=>pane.id===view.session.id && (index===0||split))) || (reading && historyId===view.session.id))?view.session:null, alertById.get(view.session.id)?.seenRequests);
+  for (const view of views.values()) {
+    if (!view.chat) continue;
+    const { session } = view;
+    const visible = connected && !replaying && ((stageView === 'terminal' &&
+      panes.some((pane, index) => pane.id === session.id && (index === 0 || split))) || (reading && historyId === session.id));
+    const failed = visible && archives.get(session.id)?.failed;
+    view.chat.select(visible && (failed || !historyPending(session)) ? session : null,
+      alertById.get(session.id)?.seenRequests, failed ? {
+        auto: isLive(session) && stageView === 'terminal' && focusedView === view,
+        retry: () => loadSessionHistory(session.id),
+      } : undefined);
+  }
   const hasVisibleSession = panes.some((pane, index) => !!pane.id && (index === 0 || split));
   $('#welcome').hidden = hasVisibleSession || stageView !== 'terminal';
   $('#panes').hidden = !hasVisibleSession || stageView !== 'terminal';
@@ -1492,7 +1503,7 @@ async function evidence(force = false) {
 // without a terminal ring, a catch-up, or a closed one being shown). A session without an entry
 // takes every new row from the global cursor.
 let lazyHistory = false;
-type SessionArchive = { failed?: boolean; state: 'idle' | 'loading' | 'done'; seq: number; missed: boolean; promise?: Promise<void> };
+type SessionArchive = ArchiveCursor & { failed?: boolean; promise?: Promise<void> };
 const archives = new Map<string, SessionArchive>();
 const deferredOpen = new Map<string, () => void>();
 let terminalsOpened = 0;
@@ -1511,16 +1522,6 @@ function openTerminal(view: View, read = true) {
   if (open) { deferredOpen.delete(view.session.id); open(); }
   if (read && lazyHistory && archives.get(view.session.id)?.state === 'idle' && needsArchive(view.session)) void loadSessionHistory(view.session.id);
 }
-/** Global cursor (sessionEventsVersion 1): whether a new row goes to its view now. */
-function globalEventApplies(event: Event) {
-  const archive = archives.get(event.sessionId);
-  if (!archive) return true;
-  if (archive.state === 'done') { if (event.seq <= archive.seq) return false; archive.seq = event.seq; return true; }
-  // A read in progress picks this row up on its next page; until then nothing newer reaches the view.
-  if (archive.state === 'loading') { if (event.seq > archive.seq) archive.missed = true; return false; }
-  // Not read yet: lifecycle and geometry only; output waits for its own history.
-  return event.kind === 'state' || event.kind === 'resize';
-}
 async function flushArchive(batch: ArchiveBatch) {
   try { await Promise.all(batch.writes); }
   finally { for (const view of batch.historical) view.streamReplay = false; batch.historical.clear(); batch.writes = []; }
@@ -1531,7 +1532,9 @@ async function flushArchive(batch: ArchiveBatch) {
  * Returns false when the connection changed meanwhile.
  */
 async function applyArchiveEvent(event: Event, batch: ArchiveBatch, historical: boolean, historicalOutput: boolean, version: number): Promise<boolean> {
-  if(event.kind==='provider'){
+  if(event.kind==='userPrompt'){
+    views.get(event.sessionId)?.chat?.applyEvent(event);
+  } else if(event.kind==='provider'){
     const payload = terminalFramesPayload(event.data, views.get(event.sessionId)?.session.transport);
     if (payload) {
       if (!batch.deferNative) await flushArchive(batch);
@@ -1671,7 +1674,6 @@ function loadSessionHistory(id: string): Promise<void> {
   const title = views.get(id)?.session.title ?? id;
   const progress = `Recuperando el historial de «${title}»…`;
   let shown = false;
-  archive.failed = false;
   archive.state = 'loading';
   const failure = `No se pudo recuperar el historial de «${title}»: `;
   const stale = () => version !== loopVersion || disposed || !views.has(id);
@@ -1685,7 +1687,7 @@ function loadSessionHistory(id: string): Promise<void> {
     for (let attempt = 0; ; attempt++) {
       try { return await request<unknown>('session_events', { id, after: archive.seq, limit: historyPageLimit }); }
       catch (e) {
-        if (attempt >= archiveRetryDelays.length || !transientHistoryError(message(e))) throw e;
+        if ((view?.chat && archive.failed) || attempt >= archiveRetryDelays.length || !transientHistoryError(message(e))) throw e;
         await new Promise(resolve => setTimeout(resolve, archiveRetryDelays[attempt]));
         if (stale()) return null;
       }
@@ -1712,7 +1714,7 @@ function loadSessionHistory(id: string): Promise<void> {
       for (;;) {
         archive.missed = false;
         const page = await readPage();
-        if (!page || stale()) return;
+        if (stale()) return;
         if (!validArchivePage(page)) throw new Error('Respuesta de historial inválida.');
         const events = page.events as Event[];
         // Serialized with terminal_live for the same view: one response at a time enters its parser.
@@ -1743,7 +1745,10 @@ function loadSessionHistory(id: string): Promise<void> {
         if (version !== loopVersion) return;
         for (const event of events) if (event.kind === 'output' || event.kind === 'provider') readBytes += event.data.length;
         if (closed && view) coverProgress(view, `Cargando historial… ${readTotal > 0 ? historyProgress(0, readBytes, readTotal) : historyProgress(startSeq, archive.seq, Math.max(renderedSeq, runner?.lastSeq ?? 0))} %`);
-        if (!page.hasMore && !archive.missed) { archive.state = 'done'; break; }
+        if (!page.hasMore && !archive.missed) {
+          if (view?.chat && archive.seq < (archive.pendingThrough ?? 0)) throw new Error('Historial incompleto.');
+          archive.state = 'done'; archive.failed = false; break;
+        }
       }
       finished = true;
       // A later read that succeeds takes back the error an earlier one left.
@@ -1751,11 +1756,12 @@ function loadSessionHistory(id: string): Promise<void> {
       refresh();
     } catch (e) {
       if (version !== loopVersion) return;
-      archive.state = 'idle'; archive.failed = true;
-      // Only this session: the others keep their own reads and their input. Reached
-      // once the retries are spent, at once for an answer of the runner, or for an invalid page (never retried).
-      const retry = view?.chat ? ' Vuelve a seleccionar la sesión para reintentar.' : '';
-      archiveUnavailable = true; notice(`${failure}${message(e)}${retry}`, true); refresh();
+      archive.state = 'idle';
+      // Keep repeated failures local to the conversation after the first notice.
+      if (!archive.failed || !view?.chat) notice(`${failure}${message(e)}`, true);
+      // Recovery is read-only. Wait for a later interaction before consuming alerts.
+      if (view?.chat) navigationVisits.add(id);
+      archive.failed = true; archiveUnavailable = true; refresh();
     } finally {
       archive.promise = undefined;
       // What was read stays visible after a failure; a finished read goes to its last line.
@@ -2094,7 +2100,7 @@ async function poll(version: number) {
         if (!lazyHistory && replaying && event.seq > replayThrough) { await flushArchive(batch); endReplay(); }
         validateSequence(pageSeq,event);
         // Rows after the connect cursor are new; each session's earlier rows are read on their own.
-        if (!lazyHistory || globalEventApplies(event)) {
+        if (!lazyHistory || globalEventApplies(archives.get(event.sessionId), event)) {
           if (!await applyArchiveEvent(event, batch, !lazyHistory && replaying, !lazyHistory && event.seq <= replayThrough, version)) return;
         }
         // Output is acknowledged only after xterm has parsed and painted its buffer.
@@ -3299,7 +3305,7 @@ function openPhaseFromNavigation(id: string) {
   showPulso();
   void pulsoPanel.openPhase(id).finally(() => { if (!disposed) refresh(); });
 }
-window.addEventListener('beforeunload', () => { disposed = true; loopVersion++; pulsoPanel?.dispose(); });
+window.addEventListener('beforeunload', () => { disposed = true; loopVersion++; for (const view of views.values()) view.chat?.dispose(); pulsoPanel?.dispose(); });
 refresh();
 // Connect is safe at launch: replay only. All start operations require visible controls.
 void connect();

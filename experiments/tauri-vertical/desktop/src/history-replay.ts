@@ -77,3 +77,21 @@ export function historyExcerpt(rows: Iterable<string>): string {
   }
   return tail.slice(-1200).replace(/^[\uDC00-\uDFFF]/, '');
 }
+
+export type ArchiveCursor = {
+  state: 'idle' | 'loading' | 'done';
+  seq: number;
+  missed: boolean;
+  pendingThrough?: number;
+};
+/** Global cursor (sessionEventsVersion 1): whether a new row goes to its view now. */
+export function globalEventApplies(archive: ArchiveCursor | undefined, event: { seq: number; kind: string }) {
+  if (!archive) return true;
+  if (archive.state === 'done') { if (event.seq <= archive.seq) return false; archive.seq = event.seq; return true; }
+  // Remember how far the transcript must reach, without consuming the row.
+  if (event.kind === 'provider' || event.kind === 'userPrompt') archive.pendingThrough = event.seq;
+  // A read in progress picks this row up on its next page; until then nothing newer reaches the view.
+  if (archive.state === 'loading') { if (event.seq > archive.seq) archive.missed = true; return false; }
+  // Not read yet: lifecycle and geometry only; output waits for its own history.
+  return event.kind === 'state' || event.kind === 'resize';
+}
