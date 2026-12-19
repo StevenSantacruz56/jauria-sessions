@@ -4,10 +4,18 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 ## [Unreleased]
 
+### Orquestación: lanzar sesiones hijas
+
+- Riesgo preexistente pendiente de aislamiento. Los procesos del mismo usuario pueden leer el archivo del token general del runner.
+
+- En Nueva sesión, elige Codex y «Abrir Codex para orquestar». Cuando esté listo, autoriza el lanzamiento desde el menú de la sesión. Tras revocar, reconecta Codex o abre otra sesión y vuelve a confirmar.
+- El orquestador puede lanzar hijas Codex en su carpeta o subcarpetas, listar sus estados y consultar cada recibo por clave. Las hijas no pueden lanzar otras sesiones ni reciben acceso automático a Pulso. Los permisos siguen requiriendo intervención humana.
+- Las entregas inciertas quedan registradas sin reenvío automático. El perfil se respalda antes de migrar a SQLite v7.
+
 ### Orquestación: identidad y autorización
 
 - El menú de sesión permite marcar una orquestadora con confirmación nativa del proveedor, la carpeta y la cuota, y revocar su autorización. La autorización vive solo en el runner y exige reconfirmación al reiniciar o cambiar de proceso.
-- El perfil guarda el parentesco al cerrar o borrar la salida. Una hija sigue sin poder ser orquestadora al reanudar su conversación con otro ID. Con un runner anterior se ocultan las acciones. Esta versión aún no lanza hijas.
+- El perfil guarda el parentesco al cerrar o borrar la salida. Una hija sigue sin poder ser orquestadora al reanudar su conversación con otro ID. Con un runner anterior se ocultan las acciones.
 
 ### Recuperación con contexto local
 

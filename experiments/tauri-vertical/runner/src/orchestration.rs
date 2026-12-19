@@ -6,23 +6,30 @@ use anyhow::{Context,Result,ensure};
 use rusqlite::Connection;
 use std::{collections::{HashMap,HashSet},ffi::CString,fs::File,os::unix::{ffi::OsStrExt,fs::MetadataExt,io::{AsRawFd,FromRawFd}},path::{Path,Component}};
 
-/// Keep the descriptor alive through admission. A future launcher must use
-/// fchdir on this descriptor in the child, never reopen the displayed path.
-pub struct Directory(File);
+pub type Identity = (i64,i64);
+
+/// Pinned through both Codex spawns and initial turn admission.
+pub struct Directory {
+    file:File,
+    root_path:std::path::PathBuf,
+    root_identity:Identity,
+}
+
 impl Directory {
     pub fn open(root:&Path, requested:&Path)->Result<Self>{
         ensure!(root.is_absolute() && root.canonicalize()? == root,"Carpeta original no canónica");
-        let root_dir=Self(File::open("/")?).descend(root.components().skip(1))?;
+        let mut root_dir=Self{file:File::open("/")?,root_path:root.into(),root_identity:(0,0)}.descend(root.components().skip(1),None)?;
+        root_dir.root_identity=root_dir.identity()?;
         root_dir.beneath(root,requested)
     }
 
     fn beneath(self,root:&Path,requested:&Path)->Result<Self>{
         let relative=if requested.is_absolute(){requested.strip_prefix(root).context("Fuera de la carpeta autorizada")?}else{requested};
-        self.descend(relative.components())
+        self.descend(relative.components(),None)
     }
 
-    fn descend<'a>(self,parts:impl Iterator<Item=Component<'a>>)->Result<Self>{
-        let mut dir=self.0;
+    fn descend<'a>(self,parts:impl Iterator<Item=Component<'a>>,mut watch:Option<&mut RenameWatch>)->Result<Self>{
+        let mut dir=self.file;
         for part in parts {
             let name=match part {
                 Component::CurDir=>continue,
@@ -34,12 +41,102 @@ impl Directory {
             let fd=unsafe{libc::openat(dir.as_raw_fd(),name.as_ptr(),libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC|libc::O_RDONLY)};
             if fd<0 {return Err(std::io::Error::last_os_error().into());}
             dir=unsafe{File::from_raw_fd(fd)};
+            if let Some(w)=watch.as_mut(){w.add(&dir)?;}
         }
-        Ok(Self(dir))
+        Ok(Self{file:dir,..self})
+    }
+    pub fn root(&self)->(&Path,Identity){(&self.root_path,self.root_identity)}
+
+    pub fn check(&self,cwd:&Path)->Result<()>{
+        let current=Self::open(&self.root_path,cwd)?;
+        ensure!(current.root_identity==self.root_identity,"Cambió la raíz autorizada");
+        ensure!(current.identity()?==self.identity()?,"Cambió la carpeta de la hija");
+        Ok(())
+    }
+
+    pub fn watch(&self,cwd:&Path)->Result<RenameWatch>{
+        let mut watch=RenameWatch::new()?;
+        let root=Self{file:File::open("/")?,root_path:self.root_path.clone(),root_identity:self.root_identity}
+            .descend(self.root_path.components().skip(1),Some(&mut watch))?;
+        ensure!(root.identity()?==self.root_identity,"Cambió la raíz autorizada");
+        let relative=cwd.strip_prefix(&self.root_path).context("Fuera de la raíz autorizada")?;
+        let target=root.descend(relative.components(),Some(&mut watch))?;
+        ensure!(target.identity()?==self.identity()?,"Cambió la carpeta de la hija");
+        Ok(watch)
+    }
+
+    pub fn check_provider(&self,pid:u32,cwd:&Path)->Result<()>{
+        self.check(cwd)?;
+        #[cfg(target_os="macos")]
+        {
+            // The kernel reports the vnode of the live process cwd, independently
+            // of any path or environment echoed by the provider.
+            let mut info:libc::proc_vnodepathinfo=unsafe{std::mem::zeroed()};
+            let size=std::mem::size_of_val(&info) as i32;
+            ensure!(pid>1 && unsafe{libc::proc_pidinfo(pid as i32,libc::PROC_PIDVNODEPATHINFO,0,
+                (&mut info as *mut libc::proc_vnodepathinfo).cast(),size)}==size,"No se pudo comprobar el cwd de Codex");
+            let stat=info.pvi_cdir.vip_vi.vi_stat;
+            ensure!((stat.vst_dev as i64,stat.vst_ino as i64)==self.identity()?,"Codex cambió de carpeta");
+            Ok(())
+        }
+        #[cfg(not(target_os="macos"))]
+        anyhow::bail!("No se puede comprobar el cwd del proveedor {pid}")
+    }
+
+    pub fn pin(&self,command:&mut std::process::Command)->Result<()>{
+        use std::os::unix::process::CommandExt;
+        let fd=self.file.try_clone()?;
+        // The closure owns the CLOEXEC fd. Only async-signal-safe work after fork.
+        unsafe {command.pre_exec(move||{
+            if libc::fchdir(fd.as_raw_fd())<0 {return Err(std::io::Error::last_os_error())}
+            Ok(())
+        });}
+        Ok(())
     }
     pub fn identity(&self)->Result<(i64,i64)>{
-        let m=self.0.metadata()?;
+        let m=self.file.metadata()?;
         Ok((m.dev() as i64,m.ino() as i64))
+    }
+}
+
+// Keep the watched fds open until the RPC finishes. A rename followed by
+// restoration is invisible to two stat calls but leaves a pending vnode event.
+pub struct RenameWatch {
+    #[cfg(target_os="macos")]
+    queue:File,
+    files:Vec<File>,
+}
+impl RenameWatch {
+    #[cfg(target_os="macos")]
+    fn new()->Result<Self>{
+        let fd=unsafe{libc::kqueue()};
+        if fd<0{return Err(std::io::Error::last_os_error().into())}
+        let queue=unsafe{File::from_raw_fd(fd)};
+        ensure!(unsafe{libc::fcntl(fd,libc::F_SETFD,libc::FD_CLOEXEC)}==0,"No se pudo aislar kqueue");
+        Ok(Self{queue,files:Vec::new()})
+    }
+    #[cfg(not(target_os="macos"))]
+    fn new()->Result<Self>{anyhow::bail!("Sin vigilancia de carpetas")}
+    fn add(&mut self,dir:&File)->Result<()>{
+        let file=dir.try_clone()?;
+        #[cfg(target_os="macos")]
+        {
+            let event=libc::kevent{ident:file.as_raw_fd() as _,filter:libc::EVFILT_VNODE,
+                flags:libc::EV_ADD,fflags:libc::NOTE_RENAME|libc::NOTE_DELETE|libc::NOTE_REVOKE,
+                data:0,udata:std::ptr::null_mut()};
+            ensure!(unsafe{libc::kevent(self.queue.as_raw_fd(),&event,1,std::ptr::null_mut(),0,std::ptr::null())}==0,"No se pudo vigilar la carpeta");
+        }
+        self.files.push(file);
+        Ok(())
+    }
+    pub fn check(&self)->Result<()>{
+        #[cfg(target_os="macos")]
+        {
+            let timeout=libc::timespec{tv_sec:0,tv_nsec:0};
+            let mut event=std::mem::MaybeUninit::uninit();
+            ensure!(unsafe{libc::kevent(self.queue.as_raw_fd(),std::ptr::null(),0,event.as_mut_ptr(),1,&timeout)}==0,"Cambió la ruta durante la apertura del hilo");
+        }
+        Ok(())
     }
 }
 
@@ -271,6 +368,10 @@ impl Authority {
         self.active.insert(id,ProcessGrant{decision,generation:generation.into(),epoch});
     }
 
+    pub fn active_limit(&self,parent:&str)->Option<usize>{
+        self.active.get(parent).map(|g|g.decision.max)
+    }
+
     pub fn current(&self,id:&str,generation:&str)->Result<&ProcessGrant>{
         self.active.get(id).filter(|g|g.generation==generation && g.epoch==self.epoch(id))
             .context("Autorización caducada")
@@ -283,11 +384,37 @@ impl ProcessGrant {
     }
 
     /// Borrow from Authority::current under admission and live custody.
-    #[allow(dead_code)] // No launch channel until v2.
     pub fn directory(&self,db:&Connection,profile:&Path,requested:&Path,limit:usize)->Result<Directory>{
         let d=&self.decision;
         let (current,root)=Decision::prepare(db,profile,&d.id,d.max,limit)?;
         ensure!(*d==current,"Cambió la carpeta autorizada");
+        check_quota(db,profile,&d.id,d.max,limit)?;
+        root.beneath(Path::new(&d.cwd),requested)
+    }
+
+    pub fn check_directory(&self,dir:&Directory,cwd:&Path)->Result<()>{
+        ensure!(dir.root()==(Path::new(&self.decision.cwd),self.decision.identity),"Cambió la raíz autorizada");
+        dir.check(cwd)
+    }
+}
+
+pub fn resume_directory(db:&Connection,profile:&Path,id:&str,cwd:&Path,limit:usize,active_limit:Option<usize>)->Result<Directory>{
+    let (parent,max,root,root_id,target):(String,u32,String,Identity,Identity)=db.query_row(
+        "SELECT l.parent_id,g.max_children,a.root_cwd,a.root_dev,a.root_ino,a.cwd_dev,a.cwd_ino
+         FROM orchestration_links l JOIN orchestration_grants g ON g.session_id=l.parent_id
+         JOIN orchestration_launches a ON a.child_id=l.child_id AND a.parent_id=l.parent_id
+         WHERE l.child_id=? AND l.canonical_cwd=? AND l.provider='codex'",
+        rusqlite::params![id,cwd.to_str()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,(r.get(3)?,r.get(4)?),(r.get(5)?,r.get(6)?))))
+        .context("Falta la identidad original de la hija")?;
+    // A persisted edit must never widen the live parent's confirmed quota.
+    let quota=active_limit.unwrap_or(max as usize).min(max as usize);
+    check_quota(db,profile,&parent,quota,limit)?;
+    let dir=Directory::open(Path::new(&root),cwd).context("No se pudo verificar la carpeta original de la hija")?;
+    ensure!(dir.root().1==root_id && dir.identity()?==target,"Cambió la raíz o la carpeta original de la hija");
+    Ok(dir)
+}
+
+fn check_quota(db:&Connection,profile:&Path,parent:&str,max:usize,limit:usize)->Result<()>{
         let live=db.prepare("SELECT id FROM sessions WHERE status NOT IN ('exited','stopped','failed','interrupted','released')")?
             .query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
         let mut occupied=live.len();
@@ -298,11 +425,10 @@ impl ProcessGrant {
                 if db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?)",[id],|r|r.get::<_,bool>(0))? {continue}
                 occupied+=1;
             }
-            if row["parentId"]==d.id {count+=1;}
+            if row["parentId"]==parent {count+=1;}
         }
-        ensure!(occupied<limit && count<d.max,"Cuota agotada");
-        root.beneath(Path::new(&d.cwd),requested)
-    }
+        ensure!(occupied<limit && count<max,"Cuota agotada");
+        Ok(())
 }
 
 #[cfg(all(not(test),not(target_os="macos")))]

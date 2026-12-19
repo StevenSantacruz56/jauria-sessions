@@ -15,7 +15,7 @@ import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 
 type Entry = { op: string; args: Record<string, unknown>; via?: string };
-const contract = JSON.parse(await readFile(new URL('./fixtures/rpc-contract.json', import.meta.url), 'utf8')) as { runner: Entry[]; pulso: Entry[] };
+const contract = JSON.parse(await readFile(new URL('./fixtures/rpc-contract.json', import.meta.url), 'utf8')) as { restricted: Entry[]; runner: Entry[]; pulso: Entry[] };
 const entries = [...contract.runner, ...contract.pulso];
 const keysByOp = new Map<string, Set<string>>();
 for (const e of entries) { const set = keysByOp.get(e.op) ?? new Set(); for (const k of Object.keys(e.args)) set.add(k); keysByOp.set(e.op, set); }
@@ -110,4 +110,13 @@ test('set_settings: the payload the app builds for each settingsVersion is a tab
   assert.ok(table.includes(JSON.stringify(settingsArgs(2, 3, true))));
   assert.ok(table.includes(JSON.stringify(settingsArgs(2, 8, false))));
   assert.ok(table.includes(JSON.stringify(settingsArgs(2, 3, undefined))), 'schema 1 settings on a v2 runner: only the limit');
+});
+
+test('el canal MCP no se puede invocar desde el bridge', () => {
+  assert.deepEqual(contract.restricted.map(e => e.op).sort(), ['orchestration_children', 'orchestration_launch', 'orchestration_receipt']);
+  for (const { op } of contract.restricted) {
+    assert.equal(keysByOp.has(op), false);
+    for (const source of sources.values()) assert.equal(source.includes(op), false);
+  }
+  assert.ok(keysByOp.has('start_codex'));
 });

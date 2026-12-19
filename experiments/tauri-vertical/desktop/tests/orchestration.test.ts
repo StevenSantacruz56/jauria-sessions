@@ -101,3 +101,34 @@ test('reconstruir el historial con la misma revisión permite revocar tras confi
   assert.ok(await model.load(snapshot, read));
   assert.equal(model.change(snapshot, session, 1)?.enabled, false);
 });
+
+test('lanzamiento restringido, respuesta perdida y revocación sin entrada ni aprobación', async () => {
+  const { canLaunchChildren } = await import('../src/new-session.ts');
+  const full = { ...status, codexVersion: 1, orchestrationLaunchVersion: 1 };
+  assert.ok(canLaunchChildren(full));
+  for (const partial of [status, { ...full, codexVersion: 0 }, { ...full, orchestrationRevision: undefined }, { ...full, orchestrationLaunchVersion: 2 }])
+    assert.equal(canLaunchChildren(partial), false);
+  const { installOrchestration } = await import('./browser/orchestration-fixture.ts');
+  const w: any = {};
+  await installOrchestration({ addInitScript(fn: Function, options: object) {
+    Function('window','options', `(${fn.toString()})(options)`)(w, options);
+  } } as any, { version: 1, launchVersion: 1, launchState: 'unknown', confirm: true });
+  const bridge = w.orchestrationFixture;
+  const mcp = w.orchestrationMcp;
+  const parent = bridge.rpc({ op: 'start_codex', args: session }).result;
+  const args = { provider: 'codex', cwd: '.', title: 'Tarea', prompt: 'Revisar', idempotencyKey: 'k' };
+  const launch = () => mcp.rpc('orchestration_launch', args, 's');
+  assert.throws(launch, /Unauthorized/);
+  const set = (enabled: boolean) => bridge.rpc({ op: 'orchestration_set', args: { id:'s', generation:'one:1', maxChildren:1, enabled } }, () => ({ ...full, sessions: [parent] }));
+  assert.ok(set(true).ok);
+  launch();
+  const receipt = mcp.rpc('orchestration_receipt', { idempotencyKey: 'k' }, 's');
+  assert.equal(receipt.state, 'unknown');
+  assert.deepEqual(launch(), receipt);
+  assert.throws(() => mcp.rpc('orchestration_launch', { ...args, prompt:'Otro' }, 's'), /Conflict/);
+  assert.throws(() => mcp.rpc('orchestration_launch', args, receipt.sessionId), /Unauthorized/);
+  assert.equal(mcp.rpc('orchestration_children', {}, 's').children.length, 1);
+  assert.ok(set(false).ok);
+  assert.throws(launch, /Unauthorized/);
+  assert.deepEqual(bridge.calls, ['start_codex','orchestration_set','orchestration_set']);
+});

@@ -157,6 +157,7 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
       }
       if (cmd === 'runner_request') {
         const orchestrationReply = (window as any).orchestrationFixture.rpc(a, status);
+        if (orchestrationReply?.ok && a.op === 'start_codex') sessions.push(structuredClone(orchestrationReply.result));
         if (orchestrationReply) return orchestrationReply;
         calls.push(a.op);
         if (options.archive && (a.op === 'session_events' || (a.op === 'session_tail_start' && options.archive === 'tail'))) {

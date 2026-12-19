@@ -866,7 +866,13 @@ mod rpc_contract_tests {
             args[field]=value;
             assert!(validate("orchestration_set",&args).is_err());
         }
-        for op in ["orchestration_launch","orchestration_children","orchestration_receipt"] {
+        let table=contract();
+        let restricted=table["restricted"].as_array().unwrap();
+        assert_eq!(restricted.len(),3);
+        for entry in restricted {
+            let op=entry["op"].as_str().unwrap();
+            rpc_contract::restricted_args(op,&entry["args"]).unwrap();
+            assert!(validate(op,&entry["args"]).is_err());
             assert!(bridge_fields(op).is_none() && rpc_contract::allowed_args(op).is_none());
         }
     }

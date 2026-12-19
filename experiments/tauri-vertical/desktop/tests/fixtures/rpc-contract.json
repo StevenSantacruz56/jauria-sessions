@@ -1,6 +1,12 @@
 {
   "about": "Every operation and argument shape the desktop app sends to the runner (runner_request and the native commands that forward to it) and to Pulso (pulso_request). tests/rpc-contract.test.ts checks that the client sources send nothing outside this table; the bridge (src-tauri, rpc_contract tests) and the runner (rpc_contract.rs, pulso.rs tests) check that each entry is accepted. $CWD is replaced by an existing canonical directory. Synthetic values only.",
+  "restricted": [
+    {"op":"orchestration_launch","args":{"provider":"codex","cwd":".","title":"Tarea","prompt":"Revisa","idempotencyKey":"one"}},
+    {"op":"orchestration_children","args":{}},
+    {"op":"orchestration_receipt","args":{"idempotencyKey":"one"}}
+  ],
   "runner": [
+    {"op":"start_codex","args":{"id":"codex-1","title":"Codex","kind":"codex","cwd":"$CWD","rows":24,"cols":80},"from":"main.ts"},
     {"op":"orchestration_tree","args":{},"from":"orchestration.ts"},
     {"op":"orchestration_set","args":{"id":"session-1","generation":"runner-1","enabled":true,"maxChildren":2},"from":"orchestration.ts"},
     {"op": "status", "args": {}, "from": "main.ts poll/connect"},

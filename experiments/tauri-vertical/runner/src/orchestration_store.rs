@@ -66,3 +66,58 @@ pub fn grant(db:&Connection,id:&str,cwd:&str,max:usize,identity:(i64,i64))->Resu
         params![id,cwd,max as i64,identity.0,identity.1])?;
     Ok(())
 }
+
+pub const LAUNCH_SCHEMA:&str="
+CREATE TABLE orchestration_launches(
+ operation_id TEXT PRIMARY KEY NOT NULL,
+ parent_id TEXT NOT NULL REFERENCES orchestration_grants(session_id),
+ idempotency_key TEXT NOT NULL CHECK(length(CAST(idempotency_key AS BLOB)) BETWEEN 1 AND 128),
+ payload_digest TEXT NOT NULL CHECK(length(payload_digest)=64),
+ child_id TEXT NOT NULL UNIQUE REFERENCES orchestration_links(child_id),
+ generation INTEGER NOT NULL CHECK(generation=1),
+ command_id TEXT NOT NULL UNIQUE, turn_id TEXT NOT NULL UNIQUE, attempt_id TEXT NOT NULL UNIQUE,
+ state TEXT NOT NULL CHECK(state IN ('reserved','starting','submitted','failed','unknown')),
+ created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+ root_cwd TEXT NOT NULL, root_dev INTEGER NOT NULL, root_ino INTEGER NOT NULL,
+ cwd_dev INTEGER NOT NULL, cwd_ino INTEGER NOT NULL,
+ UNIQUE(parent_id,idempotency_key));";
+
+pub fn validate_launches(db:&Connection)->Result<()> {
+    let reference=Connection::open_in_memory()?;
+    reference.execute_batch(LAUNCH_SCHEMA)?;
+    fn definitions(db:&Connection)->Result<Vec<String>>{
+        Ok(db.prepare("SELECT sql FROM sqlite_master WHERE tbl_name='orchestration_launches' AND sql IS NOT NULL ORDER BY name")?.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+    ensure!(definitions(db)?==definitions(&reference)?,"Unsupported launch schema");
+    ensure!(!db.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_launches a LEFT JOIN orchestration_links l ON l.child_id=a.child_id AND l.parent_id=a.parent_id AND l.provider='codex' LEFT JOIN sessions s ON s.id=a.child_id AND s.kind='codex' WHERE l.child_id IS NULL OR s.id IS NULL)",[],|r|r.get::<_,bool>(0))?,"Invalid launch ancestry");
+    Ok(())
+}
+
+// A claim alone cannot distinguish a crash before write from a lost reply.
+// Only native evidence can upgrade an uncertain delivery. Never replay.
+pub fn reconcile(db:&Connection,child:Option<&str>,ended:bool)->Result<()> {
+    db.execute("UPDATE orchestration_launches AS a SET updated_at=unixepoch(), state=CASE
+        WHEN EXISTS(SELECT 1 FROM model_turns t JOIN model_attempts m ON m.turn_id=t.id
+         WHERE t.id=a.turn_id AND t.session_id=a.child_id AND m.id=a.attempt_id AND m.generation=a.generation AND t.native_turn_id IS NOT NULL) THEN 'submitted'
+        WHEN EXISTS(SELECT 1 FROM provider_commands WHERE id=a.command_id AND state='completed' AND
+          (json_extract(result,'$.delivery')='not_sent' OR json_extract(result,'$.error')='native_start_rejected')) THEN 'failed'
+        WHEN EXISTS(SELECT 1 FROM provider_commands WHERE id=a.command_id) THEN 'unknown'
+        WHEN ?2 THEN 'failed' ELSE state END
+        WHERE (?1 IS NULL OR child_id=?1) AND state IN ('reserved','starting','unknown')",params![child,ended])?;
+    Ok(())
+}
+
+pub fn receipt(db:&Connection,parent:&str,key:&str,digest:Option<&str>)->Result<Option<Value>>{
+    use rusqlite::OptionalExtension;
+    let row=db.query_row("SELECT operation_id,child_id,state,turn_id,payload_digest FROM orchestration_launches WHERE parent_id=? AND idempotency_key=?",[parent,key],|r|Ok((json!({
+        "operationId":r.get::<_,String>(0)?,"sessionId":r.get::<_,String>(1)?,"state":r.get::<_,String>(2)?,"turnId":r.get::<_,String>(3)?
+    }),r.get::<_,String>(4)?))).optional()?;
+    let Some((mut value,stored))=row else{return Ok(None)};
+    ensure!(digest.is_none_or(|d|d==stored),"Clave reutilizada con otro contenido");
+    if value["state"]=="starting" || value["state"]=="unknown" {
+        let id=value["sessionId"].as_str().unwrap();
+        reconcile(db,Some(id),false)?;
+        value["state"]=json!(db.query_row("SELECT state FROM orchestration_launches WHERE child_id=?",[id],|r|r.get::<_,String>(0))?);
+    }
+    Ok(Some(value))
+}

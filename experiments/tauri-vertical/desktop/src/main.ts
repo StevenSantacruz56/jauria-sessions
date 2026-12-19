@@ -46,7 +46,7 @@ import { SidebarProjects, orchestrationLabel, projectProgressLabel } from './sid
 import { statusLabel, providerLabel, matchesSession, type SessionFilter } from './workspace';
 import { CommandPalette, type PaletteItem } from './command-palette';
 import { appCommands, newSessionUnavailable, paletteEntries, type AppCommandContext, type Theme } from './app-commands';
-import { defaultChildQuota, capacityText, claudeFolderConflict, folderConflict, folderConflictText, folderLabel, isMissingFolderError, providerNames, readRecentFolders, rememberRecentFolder, startBlockedReason, type Provider, type ToolState } from './new-session';
+import { canLaunchChildren, defaultChildQuota, capacityText, claudeFolderConflict, folderConflict, folderConflictText, folderLabel, isMissingFolderError, providerNames, readRecentFolders, rememberRecentFolder, startBlockedReason, type Provider, type ToolState } from './new-session';
 import { createClaudeTrustLookup, trustNotice } from './claude-trust';
 import { isPaneInputKey, createShortcutHandler, installShortcutListeners, isMacPlatform, shortcutAria, shortcutHint } from './shortcuts';
 import { claimFloating, release as releaseFloating } from './floating';
@@ -56,7 +56,7 @@ import { linkRequestId } from './pulso-link-id';
 import { category, categoryLabel, continuation, resumeClaude, claudeIdentity, type Identity, endCause, processClosed, isClosed, isLiveStatus, orderRecent, readDismissed, saveDismissed, withDismissed, readSeenIncidents, saveSeenIncidents, type DismissedSessions } from './session-lifecycle';
 
 type Session = { agent?: unknown; programState?:ProgramState|null; programFinishedUnseen?:boolean; terminalStream?: TerminalStream; detail?: {terminalStream?: TerminalStream; [key:string]:unknown}; transport?:string; codex?:{generation:number;status:string;nativeThreadId:string|null}; id: string; title: string; kind: string; cwd: string | null; workspace?: string | null; status: string; pid?: number; rows: number; cols: number };
-type RunnerStatus = { codexVersion?: number; orchestrationVersion?: number; orchestrationRevision?: number; /** 1.4.3: `session_tail_start` (runner). */ sessionTailVersion?: number; /** 1.4.3: short commit of the runner build; absent before. */ runnerCommit?: string; agentAttentionVersion?: number; agentAttention?: object; settings?: AppSettings; settingsVersion?: number; pulsoVersion?:number; pulsoBoardVersion?:number; pulsoAvailable?:boolean; pulsoRevision?: number; pulsoRevisionVersion?: number; pulsoSummaryVersion?: number; pulsoBoardCardsVersion?: number; nativeResumeVersion?:number; sessionRenameVersion?: number; terminalStreamVersion?: number; sessionEventsVersion?: number; historyUsageVersion?: number; historyAutoPurgeVersion?: number; nativePermissionsVersion?: number; runnerVersion?: string; claudeNativeConfigVersion?: number; normalTerminalVersion?: number; pid: number; generation: string; statusVersion?:number; sessions: Session[]; lastSeq: number; retention?: HistoryRetention };
+type RunnerStatus = { codexVersion?: number; orchestrationLaunchVersion?: number; orchestrationVersion?: number; orchestrationRevision?: number; /** 1.4.3: `session_tail_start` (runner). */ sessionTailVersion?: number; /** 1.4.3: short commit of the runner build; absent before. */ runnerCommit?: string; agentAttentionVersion?: number; agentAttention?: object; settings?: AppSettings; settingsVersion?: number; pulsoVersion?:number; pulsoBoardVersion?:number; pulsoAvailable?:boolean; pulsoRevision?: number; pulsoRevisionVersion?: number; pulsoSummaryVersion?: number; pulsoBoardCardsVersion?: number; nativeResumeVersion?:number; sessionRenameVersion?: number; terminalStreamVersion?: number; sessionEventsVersion?: number; historyUsageVersion?: number; historyAutoPurgeVersion?: number; nativePermissionsVersion?: number; runnerVersion?: string; claudeNativeConfigVersion?: number; normalTerminalVersion?: number; pid: number; generation: string; statusVersion?:number; sessions: Session[]; lastSeq: number; retention?: HistoryRetention };
 type Event = { seq: number; sessionId: string; kind: string; data: string };
 type View = { /** Closed session whose ring was read through this frame by a final terminal_live page; no more polling. */ drainedThrough?: number; /** 1.4.3: the opaque cover while its saved history is read («Cargando historial… N %»). */ cover?: HistoryCover; /** The next frame starts the saved tail (session_tail_start). */ tailPending?: boolean; /** Bytes the tail replay left out («Cargar todo» brings them). */ tailOmitted?: number; tailLink?: { dispose(): void }; outputSeen?: boolean; purgedSeen?: boolean; /** A rolling-trim marker arrived before this view had a cursor: the retained start it expects (0: unknown). */ trimPending?: number; /** Last purge marker printed with no output since. */ purgedText?: string; rebuilding?: boolean; gapDismissed?: number; catchup?: boolean; catchupThrough?: number; archivedOnly?: boolean; stream?: TerminalStreamCursor; streamReplay?: boolean; liveReplayThrough?: number; liveReady?: boolean; session: Session; term: Terminal; fit: FitAddon; host: HTMLDivElement; sentSize: string; lastAttemptSize: string; resizeBusy: boolean; resizeAgain: boolean; input: OrderedInput; disposal: () => void; chat?:ReturnType<typeof mountCodexConversation> };
 type Pane = { root: HTMLElement; host: HTMLElement; trigger: HTMLButtonElement; picker: SessionPicker; id: string | null };
@@ -278,6 +278,7 @@ function openNew(cwd: string | null = null, preset?: { kind: string; title: stri
   $<HTMLInputElement>('#session-title').value = preset?.title ?? '';
   const provider = preset && ['codex', 'claude', 'terminal'].includes(preset.kind) ? document.querySelector<HTMLInputElement>(`input[name=provider][value=${preset.kind}]`) : null;
   if (provider) provider.checked = true; newDialogPreset = !!provider;
+  $<HTMLInputElement>('#structured-codex').checked = false;
   for (const id of ['#new-session-error', '#folder-error', '#session-link-retry', '#session-project-error']) $(id).hidden = true;
   renderFolderOptions(); renderProjectField();
   dialogReturn = document.activeElement as HTMLElement;
@@ -358,6 +359,10 @@ function syncNewSessionDialog(occupied: number, sessions: Session[]) {
   text('#provider-help-text', missing.length ? `${missing.map(kind => providerNames[kind]).join(' y ')} no ${missing.length > 1 ? 'están instalados' : 'está instalado'} en este Mac.` : '');
   $<HTMLButtonElement>('#recheck-tools').disabled = probeInFlight !== null;
   const provider = checkedProvider(), limit = sessionLimit();
+  const structured = $<HTMLInputElement>('#structured-codex');
+  $('#structured-option').hidden = provider !== 'codex' || !canLaunchChildren(runner);
+  structured.disabled = working || $('#structured-option').hidden;
+  if (provider !== 'codex') structured.checked = false;
   const reason = pendingLink || openingSession ? null : startBlockedReason({ connected, connecting, replaying, busy: busyAction, occupied, limit, folder: selectedDirectory, folderMissing, provider,
     tool: provider && provider !== 'terminal' ? toolState[provider] : 'available', terminalSupported });
   text('#session-capacity', capacityText(occupied, limit));
@@ -1172,14 +1177,17 @@ function refresh() {
   for (const view of views.values()) {
     if (!view.chat) continue;
     const { session } = view;
+    const id = session.id;
     const visible = connected && !replaying && ((stageView === 'terminal' &&
-      panes.some((pane, index) => pane.id === session.id && (index === 0 || split))) || (reading && historyId === session.id));
-    const failed = visible && archives.get(session.id)?.failed;
+      panes.some((pane, index) => pane.id === id && (index === 0 || split))) || (reading && historyId === id));
+    const failed = visible && archives.get(id)?.failed;
+    const tree = canLaunchChildren(runner) ? orchestration.tree : null;
+    const role = tree?.children.some(c => c.id === id) ? 'child' : tree?.roots.some(r => r.id === id && r.enabled) ? 'root' : undefined;
     view.chat.select(visible && (failed || !historyPending(session)) ? session : null,
-      alertById.get(session.id)?.seenRequests, failed ? {
+      alertById.get(id)?.seenRequests, failed ? {
         auto: isLive(session) && stageView === 'terminal' && focusedView === view,
-        retry: () => loadSessionHistory(session.id, 'selection'),
-      } : undefined);
+        retry: () => loadSessionHistory(id, 'selection'),
+      } : undefined, role);
   }
   const hasVisibleSession = panes.some((pane, index) => !!pane.id && (index === 0 || split));
   $('#welcome').hidden = hasVisibleSession || stageView !== 'terminal';
@@ -1500,9 +1508,12 @@ function sessionLimit() { return runner?.settingsVersion === 1 || runner?.settin
 function requireSessionCapacity() {
   if (occupiedSessions() >= sessionLimit()) throw new Error(`Se alcanzó el límite de ${sessionLimit()} sesiones simultáneas. Ajústalo en Configuración o termina una sesión.`);
 }
-async function start(id: string, kind: string, title: string, pane: Pane, cwd?: string) {
+async function start(id: string, kind: string, title: string, pane: Pane, cwd?: string, structured = false) {
   requireSessionCapacity();
-  const session = await request<Session>('start', { id, kind, title, rows: 24, cols: 80, ...(cwd ? { cwd } : {}) });
+  if (structured && (kind !== 'codex' || !cwd || !canLaunchChildren(runner))) throw new Error('El runner no admite el lanzamiento de hijas. Vuelve a abrir el formulario.');
+  const session = structured
+    ? await request<Session>('start_codex', { id, kind, title, rows: 24, cols: 80, cwd })
+    : await request<Session>('start', { id, kind, title, rows: 24, cols: 80, ...(cwd ? { cwd } : {}) });
   presentSession(session, pane);
   // The pane heading already says «Abriendo» until the runner reports it running: no floating notice.
   announce(`Abriendo ${title}…`);
@@ -2291,6 +2302,7 @@ $('#new-session-form').addEventListener('submit', event => {
   event.preventDefault();
   if (pendingLink || openingSession || busyAction || $<HTMLButtonElement>('#start-session').disabled) return; // Enter only sends a valid form, once.
   const kind = checkedProvider(), folder = selectedDirectory;
+  const structured = kind === 'codex' && $<HTMLInputElement>('#structured-codex').checked;
   if (!kind || !folder) return;
   // Captured at the click: the fields are locked until the open ends.
   const projectId = lockedProject ? '' : $<HTMLSelectElement>('#session-project').value;
@@ -2312,7 +2324,7 @@ $('#new-session-form').addEventListener('submit', event => {
         project = { id: current.id, title: current.title };
       }
       let started: string;
-      try { started = await start(`${kind}-${crypto.randomUUID()}`, kind, title, panes[focusedPane], folder); }
+      try { started = await start(`${kind}-${crypto.randomUUID()}`, kind, title, panes[focusedPane], folder, structured); }
       catch (e) {
         const conflict = folderConflict(e);
         if (conflict) { await showFolderConflict(conflict.id); return; }

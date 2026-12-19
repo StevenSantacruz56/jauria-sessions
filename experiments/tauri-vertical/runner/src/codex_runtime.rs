@@ -14,7 +14,9 @@ pub enum Intent {
     Permission { request: Value, decision: String },
 }
 #[derive(Clone)]
-pub struct Control { pub stop: Arc<AtomicBool>, pub ready:Arc<AtomicBool>, pub tx: SyncSender<Intent>, pub generation: i64,
+pub struct Control {
+    pub orchestrated_child:bool,
+    pub channel_epoch:Option<u64>, pub stop: Arc<AtomicBool>, pub ready:Arc<AtomicBool>, pub tx: SyncSender<Intent>, pub generation: i64,
     pub thread: Arc<std::sync::OnceLock<String>>,
     /// Runner attention ledger; told only about newly inserted permission requests.
     pub attention: Option<Arc<crate::agent_attention::Attention>>,
@@ -61,7 +63,7 @@ impl Control {
 }
 pub fn channel(generation: i64) -> (Control, Receiver<Intent>) {
     let (tx, rx) = mpsc::sync_channel(32);
-    (Control { thread:Default::default(), stop: Arc::new(AtomicBool::new(false)), ready:Arc::new(AtomicBool::new(false)), tx, generation, attention: None, pid: Arc::new(AtomicU32::new(0)), retention: None, stop_cause: Arc::new(AtomicU8::new(STOP_NONE)) }, rx)
+    (Control { orchestrated_child:false,channel_epoch:None,thread:Default::default(), stop: Arc::new(AtomicBool::new(false)), ready:Arc::new(AtomicBool::new(false)), tx, generation, attention: None, pid: Arc::new(AtomicU32::new(0)), retention: None, stop_cause: Arc::new(AtomicU8::new(STOP_NONE)) }, rx)
 }
 fn lock<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
     m.lock().map_err(|_| anyhow::anyhow!("Actor mutex poisoned"))
@@ -92,14 +94,16 @@ fn uuid() -> Result<String> {
 }
 // Raw config/account responses live only on the stack. Missing configuration is
 // unsafe: an explicit effective MCP table is required even when empty.
-fn servers(v: &Value, disabled: bool, pulso: Option<&crate::pulso_mcp_config::PulsoMcp>) -> Result<Vec<String>> {
+fn servers(v: &Value, disabled: bool, pulso: Option<&crate::pulso_mcp_config::PulsoMcp>,channel:Option<&crate::orchestration_mcp_config::Channel>) -> Result<Vec<String>> {
     let table = v.pointer("/config/mcp_servers").and_then(Value::as_object)
         .context("Effective MCP table unavailable")?;
     ensure!(table.len() <= 64, "MCP server quota");
     for (name, entry) in table {
         ensure!(!name.is_empty() && name.len() <= 256 && !name.contains('\0'), "Invalid MCP name");
         if disabled {
-            if name=="jauria-pulso" && pulso.is_some() {
+            if name=="jauria-sesiones" && channel.is_some(){
+                channel.unwrap().verify(entry)?;
+            }else if name=="jauria-pulso" && pulso.is_some() {
                 let pulso=pulso.unwrap();
                 ensure!(entry["enabled"]==true
                     && entry["command"].as_str()==pulso.runner.to_str()
@@ -110,14 +114,18 @@ fn servers(v: &Value, disabled: bool, pulso: Option<&crate::pulso_mcp_config::Pu
             } else { ensure!(entry["enabled"] == false, "MCP server not explicitly disabled"); }
         }
     }
+    if disabled && channel.is_some(){ensure!(table.contains_key("jauria-sesiones"),"Canal MCP ausente");}
     if disabled && pulso.is_some() {ensure!(table.contains_key("jauria-pulso"),"Jauria Pulso MCP unavailable");}
     Ok(table.keys().cloned().collect())
 }
 fn spawn(admission: &Mutex<()>, control: &Control, cwd: &std::path::Path,
-    names: Option<&[String]>, pulso: Option<&crate::pulso_mcp_config::PulsoMcp>) -> Result<Process> {
+    names: Option<&[String]>, pulso: Option<&crate::pulso_mcp_config::PulsoMcp>,
+    channel:Option<&crate::orchestration_mcp_config::Channel>,initial:Option<&crate::runner::runner_launch::Initial>,dir:Option<&crate::orchestration::Directory>) -> Result<Process> {
     let _guard = lock(admission)?;
     ensure!(!control.stop.load(Ordering::Acquire), "Actor stopped before fork");
-    let process = match names { Some(names) => Process::codex_with_pulso(cwd, names, pulso), None => Process::codex(cwd) }?;
+    if let Some(i)=initial {i.check()?;}
+    if let Some(d)=dir {d.check(cwd)?;}
+    let process=Process::codex(cwd,names.unwrap_or_default(),pulso,channel,dir)?;
     control.pid.store(process.pid(), Ordering::Release);
     Ok(process)
 }
@@ -218,7 +226,9 @@ impl Actor<'_> {
         let t = self.turn.as_mut().context("Unclaimed native turn")?;
         if let Some(old) = &t.native { ensure!(old == native, "Native turn conflict"); return Ok(()); }
         let mut binding = t.identity.clone(); binding["nativeTurnId"] = json!(native);
-        ledger::bind_turn(&lock(self.db)?.0, &binding)?;
+        let db=lock(self.db)?;
+        ledger::bind_turn(&db.0, &binding)?;
+        if self.control.orchestrated_child {crate::orchestration_store::reconcile(&db.0,Some(self.sid),false)?;}
         t.native = Some(native.to_owned()); Ok(())
     }
     fn interrupt(&mut self, p: &mut Process) -> Result<()> {
@@ -259,7 +269,7 @@ impl Actor<'_> {
                 let db = lock(self.db)?;
                 let command = ledger::get_command(&db.0,&command_id)?;
                 let stored = ledger::get_turn(&db.0,text(&id,"turnId")?)?;
-                ensure!(command["state"] == "claimed" && command["result"] == id && stored["prompt"] == prompt,
+                ensure!(command["state"] == "claimed" && command["result"] == id && (stored["prompt"] == prompt || (self.control.orchestrated_child && stored["prompt"]==ledger::prompt_digest(&prompt))),
                     "Start is not the durable claim");
                 ensure!(identity(&stored)? == id && matches!(stored["status"].as_str(),Some("running"|"cancel_requested")), "Start claim no longer live");
                 self.turn = Some(Turn { identity:id, command:command_id, native:None, terminal:false,
@@ -272,8 +282,10 @@ impl Actor<'_> {
                 let current=ledger::get_turn(&db.0,text(&self.turn.as_ref().unwrap().identity,"turnId")?)?;
                 if current["status"]=="cancel_requested"{drop(db);self.turn.as_mut().unwrap().cancelled=true;self.settle_unsent_cancelled()?;return Ok(());}
                 if self.control.stop.load(Ordering::Acquire){drop(db);self.settle_unsent_cancelled()?;return Ok(());}
+                let sandbox=if self.control.orchestrated_child {codec::child_policy()}
+                    else {json!({"type":"workspaceWrite","networkAccess":false})};
                 self.send(p,"turn/start",json!({"threadId":self.thread,"input":[{"type":"text","text":prompt}],
-                    "approvalPolicy":"on-request","approvalsReviewer":"user","sandboxPolicy":{"type":"workspaceWrite","networkAccess":false}}))?;
+                    "approvalPolicy":"on-request","approvalsReviewer":"user","sandboxPolicy":sandbox}))?;
                 drop(db);
             }
             Intent::Interrupt { identity: id } => {
@@ -441,12 +453,16 @@ impl Actor<'_> {
 }
 
 pub fn run(db: Arc<Mutex<Store>>, admission: Arc<Mutex<()>>, control: Control,
-    rx: Receiver<Intent>, session_id: String, cwd: PathBuf, pulso: Option<crate::pulso_mcp_config::PulsoMcp>) -> Result<()> {
+    rx: Receiver<Intent>, session_id: String, cwd: PathBuf, pulso: Option<crate::pulso_mcp_config::PulsoMcp>,
+    channel:Option<crate::orchestration_mcp_config::Channel>,initial:Option<crate::runner::runner_launch::Initial>,
+    resumed:Option<crate::orchestration::Directory>) -> Result<()> {
     let deadline = Instant::now()+Duration::from_secs(20);
     let mut process: Option<Process> = None;
     let mut wait_confirmed = true;
     let mut thread_requested=false;
     let result = (|| -> Result<()> {
+        let dir=initial.as_ref().map(|i|&i.directory).or(resumed.as_ref());
+        ensure!(control.orchestrated_child==dir.is_some(),"Falta el descriptor de la hija");
         ensure!(control.generation > 0, "Invalid generation");
         let version = match Process::installed_version_with_control(&admission,&control.stop) {
             Ok(version) => version,
@@ -455,41 +471,68 @@ pub fn run(db: Arc<Mutex<Store>>, admission: Arc<Mutex<()>>, control: Control,
             Err(error) => { wait_confirmed = false; return Err(error); }
         };
         ensure!(version == codec::PROTOCOL_VERSION, "Codex version must be 0.167.1");
-        process = Some(spawn(&admission,&control,&cwd,None,None)?);
+        process = Some(spawn(&admission,&control,&cwd,None,None,None,initial.as_ref(),dir)?);
         let p = process.as_mut().unwrap();
         initialize(p,&control,deadline)?;
         let config_params = json!({"cwd":cwd.to_str().context("Non UTF-8 cwd")?,"includeLayers":false});
-        let names = servers(&boot_rpc(p,&control,deadline,2,"config/read",config_params.clone())?,false,None)?;
+        let names = servers(&boot_rpc(p,&control,deadline,2,"config/read",config_params.clone())?,false,None,None)?;
+        ensure!(channel.is_none() || !names.iter().any(|n|n=="jauria-sesiones"),"Nombre MCP reservado");
         let closed = p.close(); wait_confirmed = closed["waitConfirmed"] == true;
         ensure!(wait_confirmed, "Bootstrap cleanup uncertain");
         process = None;
         ensure!(Instant::now() < deadline, "Boot deadline expired");
-        process = Some(spawn(&admission,&control,&cwd,Some(&names),pulso.as_ref())?);
+        process = Some(spawn(&admission,&control,&cwd,Some(&names),pulso.as_ref(),channel.as_ref(),initial.as_ref(),dir)?);
         let p = process.as_mut().unwrap(); initialize(p,&control,deadline)?;
         let account = boot_rpc(p,&control,deadline,2,"account/read",json!({}))?;
         ensure!(account.pointer("/account/type").and_then(Value::as_str) == Some("chatgpt"), "Native ChatGPT authentication required");
         drop(account);
-        servers(&boot_rpc(p,&control,deadline,3,"config/read",config_params)?,true,pulso.as_ref())?;
+        servers(&boot_rpc(p,&control,deadline,3,"config/read",config_params)?,true,pulso.as_ref(),channel.as_ref())?;
         let session = ledger::get_session(&lock(&db)?.0,&session_id)?;
         ensure!(session["generation"] == control.generation, "Stale connection generation");
         let mut params = json!({"cwd":cwd.to_str().context("Non UTF-8 cwd")?,"approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":"workspace-write"});
         let resume = session["nativeThreadId"].as_str().filter(|s| !s.is_empty());
         ensure!(resume==control.thread.get().map(String::as_str),"Codex thread changed before boot");
         if let Some(thread) = resume { params["threadId"] = json!(thread); params["excludeTurns"] = json!(true); }
+        let watch=if let Some(d)=dir {
+            let _gate=lock(&admission)?;
+            if let Some(i)=&initial {i.check()?;}
+            let watch=d.watch(&cwd)?;
+            d.check_provider(p.pid(),&cwd)?;
+            watch.check()?;
+            // Resolve relative to the verified fchdir, never reopen the supplied absolute path.
+            params["cwd"]=json!(".");
+            Some(watch)
+        }else{None};
         thread_requested=true;
         let reply = boot_rpc(p,&control,deadline,4,if resume.is_some(){"thread/resume"}else{"thread/start"},params)?;
+        if let Some(d)=dir {d.check_provider(p.pid(),&cwd)?;}
+        if let Some(w)=&watch {w.check()?;}
         ensure!(reply["modelProvider"]=="openai" && reply["approvalsReviewer"]=="user" && reply["approvalPolicy"]=="on-request" && reply["sandbox"]["type"]=="workspaceWrite" && reply["sandbox"]["networkAccess"]==false,"Native provider or permission policy differs from approved configuration");
         verify_local_environment(&reply,&cwd)?;
+        if control.orchestrated_child{
+            ensure!(reply["sandbox"]["writableRoots"].as_array().is_some_and(|roots|
+                roots.iter().all(|r|r.as_str()==cwd.to_str())),"Codex no confirmó las raíces de escritura de la hija");
+        }
         let thread = text(&reply["thread"],"id")?.to_owned();
         ensure!(resume.is_none_or(|old| old == thread), "Resume returned another thread");
         ensure!(Instant::now() < deadline && !control.stop.load(Ordering::Acquire), "Boot stopped or expired");
         ensure!(control.thread.get_or_init(||thread.clone())==&thread,"Codex thread changed");
         { let mut store = lock(&db)?; ledger::bind_thread(&store.0,&session_id,control.generation,&thread)?;
             store.activate(&session_id,p.pid())?; }
-        control.ready.store(true,Ordering::Release);
         let rows=archived_rows(&*lock(&db)?,&session_id)?;
-        let pumped=Actor { db:&db, control:&control, sid:&session_id, thread, next:4, pending:HashMap::new(),retired_interrupts:HashSet::new(),
-            approvals:HashMap::new(), turn:None, rows, deltas_dropped:false }.pump(p,&rx);
+        let mut actor=Actor { db:&db, control:&control, sid:&session_id, thread, next:4, pending:HashMap::new(),retired_interrupts:HashSet::new(),
+            approvals:HashMap::new(), turn:None, rows, deltas_dropped:false };
+        if let Some(d)=dir {d.check_provider(p.pid(),&cwd)?;}
+        if let Some(w)=&watch {w.check()?;}
+        if let Some(initial)=initial{
+            initial.submit(&control,|intent|{
+                if let Some(w)=&watch {w.check()?;}
+                actor.intent(p,intent)
+            })?;
+        }else{control.ready.store(true,Ordering::Release);}
+        drop(watch);
+        drop(resumed);
+        let pumped=actor.pump(p,&rx);
         control.ready.store(false,Ordering::Release);pumped
     })();
     // The work ended (on its own, by a stop or by a fault): a stop from now on
@@ -578,11 +621,28 @@ mod tests {
         let approval=codec::parse_approval(&request).unwrap();assert!(a.approval_cancelled(&approval,&lock(&db).unwrap().0).unwrap());assert!(a.turn.as_ref().unwrap().cancelled);
         assert_eq!(lock(&db).unwrap().0.query_row("SELECT count(*) FROM provider_requests",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     }
+    #[test] fn launch_channel_is_exact_and_absent_on_children()->Result<()>{
+        let tmp=tempfile::tempdir()?;
+        let own=crate::orchestration_mcp_config::Channel{runner:tmp.path().join("runner"),handle:tmp.path().join("handle"),socket:tmp.path().join("socket")};
+        let config=json!({"config":{"mcp_servers":{"jauria-sesiones":{
+            "enabled":true,"command":own.runner,"args":["--orchestration-mcp"],"env_vars":[],"env":{"JAURIA_SESIONES_HANDLE":own.handle}
+        }}}});
+        assert!(servers(&config,true,None,Some(&own)).is_ok());
+        assert!(servers(&config,true,None,None).is_err());
+        assert!(servers(&json!({"config":{"mcp_servers":{}}}),true,None,Some(&own)).is_err());
+        assert!(own.overrides()?.iter().all(|s|!s.contains("credential") && !s.contains("token")));
+        for field in ["enabled","command","args","env","env_vars","cwd","url"]{
+            let mut bad=config.clone();
+            bad["config"]["mcp_servers"]["jauria-sesiones"][field]=json!("changed");
+            assert!(servers(&bad,true,None,Some(&own)).is_err());
+        }
+        Ok(())
+    }
     #[test] fn effective_mcp_must_be_explicitly_disabled() {
-        assert!(servers(&json!({}),true,None).is_err());
-        assert!(servers(&json!({"config":{"mcp_servers":{"a":{}}}}),true,None).is_err());
-        assert!(servers(&json!({"config":{"mcp_servers":{"a":{"enabled":true}}}}),true,None).is_err());
-        assert_eq!(servers(&json!({"config":{"mcp_servers":{"a":{"enabled":false}}}}),true,None).unwrap(),vec!["a"]);
+        assert!(servers(&json!({}),true,None,None).is_err());
+        assert!(servers(&json!({"config":{"mcp_servers":{"a":{}}}}),true,None,None).is_err());
+        assert!(servers(&json!({"config":{"mcp_servers":{"a":{"enabled":true}}}}),true,None,None).is_err());
+        assert_eq!(servers(&json!({"config":{"mcp_servers":{"a":{"enabled":false}}}}),true,None,None).unwrap(),vec!["a"]);
     }
     #[test] fn effective_mcp_allows_only_the_owned_pulso_server() {
         let own=crate::pulso_mcp_config::PulsoMcp::new(PathBuf::from("/app/aw-runner"),PathBuf::from("/private/grant.json")).unwrap();
@@ -590,18 +650,18 @@ mod tests {
             "other":{"enabled":false},
             "jauria-pulso":{"enabled":true,"command":"/app/aw-runner","args":["--pulso-mcp"],"env":{"JAURIA_PULSO_HANDLE":"/private/grant.json"}}
         }}});
-        assert_eq!(servers(&config,true,Some(&own)).unwrap().len(),2);
+        assert_eq!(servers(&config,true,Some(&own),None).unwrap().len(),2);
         config["config"]["mcp_servers"]["other"]["enabled"]=json!(true);
-        assert!(servers(&config,true,Some(&own)).is_err());
+        assert!(servers(&config,true,Some(&own),None).is_err());
         config["config"]["mcp_servers"]["other"]["enabled"]=json!(false);
         config["config"]["mcp_servers"]["jauria-pulso"]["command"]=json!("/bin/sh");
-        assert!(servers(&config,true,Some(&own)).is_err());
+        assert!(servers(&config,true,Some(&own),None).is_err());
         config["config"]["mcp_servers"]["jauria-pulso"]["command"]=json!("/app/aw-runner");
         config["config"]["mcp_servers"]["jauria-pulso"]["env"]["JAURIA_PULSO_HANDLE"]=json!("/private/other.json");
-        assert!(servers(&config,true,Some(&own)).is_err());
+        assert!(servers(&config,true,Some(&own),None).is_err());
         config["config"]["mcp_servers"]["jauria-pulso"]["env"]["JAURIA_PULSO_HANDLE"]=json!("/private/grant.json");
         config["config"]["mcp_servers"]["jauria-pulso"]["env"]["EXTRA"]=json!("unexpected");
-        assert!(servers(&config,true,Some(&own)).is_err());
+        assert!(servers(&config,true,Some(&own),None).is_err());
     }
     #[test] fn claim_projection_and_typed_ids() {
         let v=json!({"sessionId":"s","turnId":"t","attemptId":"a","generation":2});
@@ -686,7 +746,7 @@ mod tests {
         assert_eq!(ledger::get_turn(&lock(&db).unwrap().0,"t").unwrap()["status"],"cancel_requested");
         assert!(a.turn.as_ref().unwrap().cancelled && !a.turn.as_ref().unwrap().interrupt_sent);
         c.stop.store(true,Ordering::Release);
-        assert!(spawn(&Mutex::new(()),&c,std::path::Path::new("/"),None,None).is_err());
+        assert!(spawn(&Mutex::new(()),&c,std::path::Path::new("/"),None,None,None,None,None).is_err());
     }
     #[test] fn row_limit_drops_only_streaming_deltas_with_one_notice() {
         let (db,c,id)=fixture(); let mut a=actor(&db,&c,id); a.bind("native").unwrap();

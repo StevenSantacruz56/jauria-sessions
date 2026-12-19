@@ -10,6 +10,16 @@ use std::{io::{self, Read, Write}, os::{fd::AsRawFd, unix::process::CommandExt},
 use crate::process_custody::{Owned, identity, tool_path, survivors};
 use crate::codex_protocol::{Incoming,parse_line};
 
+#[cfg(test)]
+thread_local! {
+    pub static TEST_PROVIDER: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+fn provider_command()->Command{
+    #[cfg(test)]
+    if let Some(path)=TEST_PROVIDER.with_borrow(Clone::clone){return Command::new(path)}
+    Command::new("/opt/homebrew/bin/codex")
+}
+
 const LINE_LIMIT:usize=1024*1024;
 const WRITE_LIMIT:usize=256*1024;
 
@@ -29,14 +39,11 @@ pub struct Process {
 impl Process {
     /// No shell initialization, inherited API keys or shared daemon. Native HOME
     /// remains available to the provider's own login implementation.
-    pub fn codex(cwd:&Path)->Result<Self>{Self::codex_with_disabled_mcp(cwd,&[])}
-    pub fn codex_with_disabled_mcp(cwd:&Path,servers:&[String])->Result<Self>{
-        Self::codex_with_pulso(cwd,servers,None)
-    }
-    pub fn codex_with_pulso(cwd:&Path,servers:&[String],pulso:Option<&crate::pulso_mcp_config::PulsoMcp>)->Result<Self>{
+    pub fn codex(cwd:&Path,servers:&[String],pulso:Option<&crate::pulso_mcp_config::PulsoMcp>,
+        channel:Option<&crate::orchestration_mcp_config::Channel>,dir:Option<&crate::orchestration::Directory>)->Result<Self>{
         ensure!(servers.len()<=64,"Too many configured MCP servers for this adapter");
         let (home,user)=identity()?;
-        let mut command=Command::new("/opt/homebrew/bin/codex");
+        let mut command=provider_command();
         command.args(["--disable","daemon_auto_start","--disable","apps","--disable","plugins","--disable","hooks","--disable","skill_mcp_dependency_install","app-server","--stdio"])
             .env_clear().env("HOME",&home).env("USER",&user).env("LOGNAME",&user)
             .env("PATH",tool_path(&home)?).env("LANG","C").env("TERM","dumb");
@@ -44,16 +51,18 @@ impl Process {
             // This CLI's dotted override parser rejects quoted TOML key segments.
             // Never silently leave an inherited server enabled for odd names.
             ensure!(!name.is_empty() && name.len()<=256 && name.bytes().all(|b|b.is_ascii_alphanumeric() || b"_-".contains(&b)),"Unsupported MCP name for CLI override syntax");
-            if name!="jauria-pulso" || pulso.is_none() {
+            if (name!="jauria-pulso" || pulso.is_none()) && (name!="jauria-sesiones" || channel.is_none()) {
                 command.arg("-c").arg(format!("mcp_servers.{name}.enabled=false"));
             }
         }
         if let Some(pulso)=pulso {for override_value in pulso.codex_overrides()? {command.arg("-c").arg(override_value);}}
+        if let Some(c)=channel{for option in c.overrides()?{command.arg("-c").arg(option);}}
+        if let Some(dir)=dir{dir.pin(&mut command)?;}else{command.current_dir(cwd);}
         Self::spawn(command,cwd)
     }
     fn spawn(mut command:Command,cwd:&Path)->Result<Self>{
         ensure!(cwd.is_absolute() && cwd.is_dir(),"Provider directory unavailable");
-        command.current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         unsafe{command.pre_exec(||{if libc::setsid()<0 {return Err(io::Error::last_os_error());}Ok(())});}
         let mut owner=Owned::new_session(command.spawn().context("Cannot start provider; no automatic retry")?);
         let input=owner.child.stdin.take().context("Provider stdin unavailable")?;
@@ -64,12 +73,12 @@ impl Process {
     pub fn installed_version()->Result<String>{Self::version_controlled(None)}
     pub fn installed_version_with_control(gate:&std::sync::Mutex<()>,stop:&std::sync::atomic::AtomicBool)->Result<String>{Self::version_controlled(Some((gate,stop)))}
     fn version_controlled(control:Option<(&std::sync::Mutex<()>,&std::sync::atomic::AtomicBool)>)->Result<String>{
-        let (home,user)=identity()?;let mut command=Command::new("/opt/homebrew/bin/codex");
+        let (home,user)=identity()?;let mut command=provider_command();
         command.arg("--version").env_clear().env("HOME",&home).env("USER",&user).env("PATH",tool_path(&home)?).env("LANG","C");
         let mut process={
             let _guard=control.map(|(gate,_)|gate.lock().map_err(|_|anyhow::anyhow!("Version launch gate unavailable"))).transpose()?;
             ensure!(!control.is_some_and(|(_,stop)|stop.load(std::sync::atomic::Ordering::Acquire)),"Version probe cancelled before launch");
-            Self::spawn(command,Path::new("/private/tmp"))?
+            Self::spawn({command.current_dir("/private/tmp");command},Path::new("/private/tmp"))?
         };
         let end=Instant::now()+Duration::from_secs(3);let mut bytes=Vec::new();let mut buf=[0u8;256];
         let collected=(||->Result<()> {loop{
