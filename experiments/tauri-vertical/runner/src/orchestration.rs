@@ -248,6 +248,16 @@ impl Authority {
 
     pub fn epoch(&self,id:&str)->u64 { self.epochs.get(id).copied().unwrap_or_default() }
 
+    pub fn is_active(&self,id:&str)->bool { self.active.contains_key(id) }
+
+    /// Drops an active grant that no longer matches the session as observed now
+    /// (gone, or another generation). Touches nothing without an active grant,
+    /// so a pending confirmation is not cancelled by a mere observation.
+    pub fn drop_stale(&mut self,id:&str,observed:Option<&str>)->bool {
+        let stale=self.active.get(id).is_some_and(|g|observed!=Some(g.generation.as_str()));
+        stale && self.revoke(id)
+    }
+
     pub fn revoke(&mut self,id:&str)->bool {
         *self.epochs.entry(id.into()).or_default()+=1;
         self.active.remove(id).is_some()

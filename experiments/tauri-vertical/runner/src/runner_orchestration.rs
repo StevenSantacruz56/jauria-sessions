@@ -80,7 +80,7 @@ impl Runner {
             };
             if let Some(enabled)=keep {
                 *row=enabled;
-            } else if authority.revoke(id) {
+            } else if authority.is_active(id) && authority.revoke(id) {
                 // Restoring evidence later cannot revive a grant lost with custody.
                 let mut admitted=self.admissions.lock().unwrap();
                 admitted.revision+=1;
@@ -101,6 +101,10 @@ impl Runner {
         };
         if !enabled {
             let _gate=self.mutations.lock().unwrap();
+            // A stale request must not keep alive a grant the session no longer
+            // matches, nor revoke a grant of a later generation.
+            let observed=self.db.lock().unwrap().session(id)?.map(|s|self.process_generation(&s));
+            if self.authority.lock().unwrap().drop_stale(id,observed.as_deref()) {self.admissions.lock().unwrap().revision+=1;}
             session()?;
             let mut authority=self.authority.lock().unwrap();
             let quota=authority.current(id,generation).ok().map(|g|g.scope().2);
@@ -223,6 +227,36 @@ mod tests {
         assert!(denied["revision"].as_u64().unwrap()>enabled["revision"].as_u64().unwrap());
         external.execute("UPDATE codex_sessions SET generation=?1 WHERE session_id='a'",[generation])?;
         assert_eq!(rpc(&r,"orchestration_tree",json!({}))?["roots"][0]["enabled"],false,"a restored generation needs a new confirmation");
+        Ok(())
+    }
+
+    #[test]
+    fn reading_the_tree_does_not_cancel_a_pending_confirmation()->Result<()> {
+        let (_tmp,r)=fixture()?;
+        let _worker=codex(&r,"a")?;
+        *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+        rpc(&r,"orchestration_set",args(&r,"a",true))?;
+        let mut off=args(&r,"a",true); off["enabled"]=json!(false);
+        rpc(&r,"orchestration_set",off)?;
+        let fence=r.authority.lock().unwrap().epoch("a");
+        rpc(&r,"orchestration_tree",json!({}))?;
+        assert_eq!(r.authority.lock().unwrap().epoch("a"),fence,"an observation must not move the fence of a dialog");
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_disable_still_drops_a_grant_the_session_no_longer_matches()->Result<()> {
+        let (_tmp,r)=fixture()?;
+        let _worker=codex(&r,"a")?;
+        *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+        let mut off=args(&r,"a",true); off["enabled"]=json!(false);
+        rpc(&r,"orchestration_set",args(&r,"a",true))?;
+        let external=rusqlite::Connection::open(r.data_dir.join("runner.sqlite"))?;
+        let generation:i64=external.query_row("SELECT generation FROM codex_sessions WHERE session_id='a'",[],|row|row.get(0))?;
+        external.execute("UPDATE codex_sessions SET generation=?1 WHERE session_id='a'",[generation+1])?;
+        assert!(rpc(&r,"orchestration_set",off).is_err(),"a request for another generation is refused");
+        external.execute("UPDATE codex_sessions SET generation=?1 WHERE session_id='a'",[generation])?;
+        assert_eq!(rpc(&r,"orchestration_tree",json!({}))?["roots"][0]["enabled"],false,"the stale disable saw another generation and dropped the grant");
         Ok(())
     }
 
