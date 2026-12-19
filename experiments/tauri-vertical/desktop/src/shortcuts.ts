@@ -117,7 +117,7 @@ export function installShortcutListeners(target: Window, handle: (event: Keyboar
   };
   const bubble = (event: KeyboardEvent) => {
     if (event.key === ',' && handle(event)) return;
-    if ((event.target as HTMLElement | null)?.closest?.('.terminal-view, input, textarea, select, [contenteditable]')) return;
+    if ((event.target as HTMLElement | null)?.closest?.('.terminal-view, input, textarea, select:not([data-office-scenario]), [contenteditable]')) return;
     handle(event);
   };
   target.addEventListener('keydown', capture, true);

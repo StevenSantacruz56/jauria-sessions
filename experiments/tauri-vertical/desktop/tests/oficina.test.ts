@@ -84,6 +84,21 @@ test('Oficina · el salto es un hallazgo, el error persiste y los desconocidos n
   }
 });
 
+test('Oficina · con movimiento reducido, resultado y caricia mantienen la pose de reposo', () => {
+  const success = sample('success');
+  const idle = sample('mixed');
+  for (const station of stations) {
+    const resting = motion(idle[station.bot], station, 0, true);
+    assert.equal(resting.pose, 'sit');
+    assert.equal(resting.moving, false);
+    assert.deepEqual(motion(success[station.bot], station, 0, true), resting);
+    assert.deepEqual(motion(idle[station.bot], station, 0, true, true), resting);
+    const greeting = motion(idle[station.bot], station, 20, false, true);
+    assert.equal(greeting.pose, 'greet');
+    assert.equal(greeting.moving, true);
+  }
+});
+
 test('Oficina · sin ticks en reposo ni oculta, un solo temporizador a 10 fps', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const ticks: number[] = [];

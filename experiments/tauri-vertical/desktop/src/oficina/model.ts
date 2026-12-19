@@ -119,17 +119,22 @@ export function sprite(pose: Pose, tick: number, x: number, y: number) {
 }
 
 // One trip to the desk and back per activity change. A heartbeat cannot start a walk.
-export function motion(s: Status, station: Station, tick: number, reduced: boolean) {
+export function motion(s: Status, station: Station, tick: number, reduced: boolean, petted = false) {
+  const frame = activityFrame(s, station, tick, reduced);
+  return petted && !reduced ? { ...frame, pose: 'greet' as const, y: 222, moving: true } : frame;
+}
+
+function activityFrame(s: Status, station: Station, tick: number, reduced: boolean) {
   const { bed, direction } = station;
   const home = bed + direction * 72;
   const still = (pose: Pose, x = home, y = 222, moving = false) => ({ pose, x, y, moving });
   const asleep = s.availability === 'off' && s.health !== 'stale';
   if (s.health === 'stale') return still('sit');
   if (asleep) return still('sleep', bed);
-  if (s.availability === 'paused' || s.health === 'error') return still('sit');
-  if (s.event === 'finding' && tick < 7 && !reduced) return still('jump', home, 222 - 2 * tick * (7 - tick), true);
-  if ((s.event === 'approved' || s.event === 'published') && tick < 8) return still('greet', home, 222, !reduced);
-  if (s.activity === 'idle' || s.activity === 'checking' || reduced || tick >= 32) return still('sit');
+  if (reduced || s.availability === 'paused' || s.health === 'error') return still('sit');
+  if (s.event === 'finding' && tick < 7) return still('jump', home, 222 - 2 * tick * (7 - tick), true);
+  if ((s.event === 'approved' || s.event === 'published') && tick < 8) return still('greet', home, 222, true);
+  if (s.activity === 'idle' || s.activity === 'checking' || tick >= 32) return still('sit');
   const right = (tick < 16) === (direction === 1);
   return still(right ? 'walk_right' : 'walk_left', home + direction * 4 * Math.min(tick, 32 - tick), 222, true);
 }

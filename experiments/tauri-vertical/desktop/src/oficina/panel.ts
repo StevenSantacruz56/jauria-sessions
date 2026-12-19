@@ -11,7 +11,7 @@ const sheets = {
 export function mountOffice(host: HTMLElement, provider: Provider = new Demo()) {
   host.innerHTML = `
     <div class="office-content">
-      <header><h2>La Oficina</h2><label hidden>Modo demo <select aria-label="Escenario de demostración"></select></label></header>
+      <header><h2>La Oficina</h2><label hidden>Modo demo <select data-office-scenario aria-label="Escenario de demostración"></select></label></header>
       <div class="office-scene"><canvas width="480" height="270" aria-hidden="true"></canvas></div>
       <div class="office-state" aria-live="polite"></div>
       <section class="office-details" aria-live="polite" hidden></section>
@@ -96,18 +96,17 @@ export function mountOffice(host: HTMLElement, provider: Provider = new Demo()) 
       greetUntil = 0;
     }
     function animate(s: Status, tick: number) {
-      const waving = tick < greetUntil;
-      const frame = motion(s, station, tick - started, reducedMotion);
+      const frame = motion(s, station, tick - started, reducedMotion, tick < greetUntil);
       if (frame.pose !== 'sleep' && s.availability !== 'off') {
         ctx.fillStyle = '#924c46';
         ctx.fillRect(frame.x-21, 220, 42, 4);
         ctx.fillRect(frame.x-16, 224, 32, 2);
       }
-      const source = sprite(waving ? 'greet' : frame.pose, tick - started, frame.x, waving ? 222 : frame.y);
+      const source = sprite(frame.pose, tick - started, frame.x, frame.y);
       ctx.drawImage(image, ...source);
       pet.style.left = source[4]/480*100 + '%';
       pet.style.top = source[5]/270*100 + '%';
-      return frame.moving || (waving && !reducedMotion);
+      return frame.moving;
     }
     return { station, image, pet, card, reset, animate };
   });
@@ -174,7 +173,7 @@ export function mountOffice(host: HTMLElement, provider: Provider = new Demo()) 
       host.hidden = !visible;
       scale();
       visibility();
-      if (visible) (select.parentElement!.hidden ? pets[0].pet : select).focus();
+      if (visible) (pets[0].pet.isConnected ? pets[0].pet : pets[0].card).focus();
     },
     dispose() {
       host.hidden = true;
