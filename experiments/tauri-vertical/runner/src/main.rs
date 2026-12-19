@@ -10,6 +10,8 @@ mod agent_attention;
 mod app_settings;
 mod auto_purge;
 mod rpc_contract;
+mod orchestration;
+mod orchestration_store;
 mod legacy_tasks;
 mod pulso;
 mod pulso_client;

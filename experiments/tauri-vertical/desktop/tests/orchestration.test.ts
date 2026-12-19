@@ -1,0 +1,103 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { Orchestration } from '../src/orchestration.ts';
+import { defaultChildQuota } from '../src/new-session.ts';
+import { orchestrationLabel } from '../src/sidebar-projects.ts';
+
+const status = { generation: 'one', orchestrationVersion: 1, orchestrationRevision: 0 };
+const session = { id: 's', cwd: '/a', kind: 'codex', status: 'running' };
+const empty = { revision: 0, roots: [], children: [] };
+
+test('runner antiguo o parcial no recibe RPC y descarta una lectura tardía', async () => {
+  const model = new Orchestration();
+  const pending = model.load(status, async <T>() => empty as T);
+  for (const partial of [{ generation: 'old' }, { generation: 'old', orchestrationVersion: 1 },
+    { ...status, orchestrationVersion: 2 }, { ...status, orchestrationRevision: -1 }]) {
+    assert.equal(await model.load(partial, async () => assert.fail()), false);
+    assert.equal(model.change(partial, session, 2), null);
+  }
+  assert.equal(await pending, false);
+  assert.equal(model.tree, null);
+});
+
+test('una lectura por revisión, generación de proceso, cuota y ninguna entrada ni permiso', async () => {
+  const calls: unknown[] = [];
+  const request = async <T>(op: string, args: object) => {
+    calls.push([op, args]);
+    return (op === 'orchestration_tree' ? empty : { ...args, revision: 1 }) as T;
+  };
+  const model = new Orchestration();
+  await Promise.all([model.load(status, request), model.load(status, request)]);
+  await model.load(status, request);
+  assert.deepEqual([1,2,3,8,9].map(defaultChildQuota), [0,1,2,2,0]);
+  assert.equal(model.change(status, session, 0), null);
+  assert.equal(model.change(status, { ...session, kind: 'terminal' }, 2), null);
+  await model.set(request, model.change(status, { ...session, codex: { generation: 3 } }, 2)!);
+  assert.deepEqual(calls, [['orchestration_tree', {}], ['orchestration_set', { id: 's', enabled: true, maxChildren: 2, generation: 'one:3' }]]);
+});
+
+test('parentesco recuperado bloquea nietas y permite revocar aun sin plazas', async () => {
+  const model = new Orchestration();
+  const tree = { revision: 2, roots: [{ id: 'p', enabled: true, rootCwd: '/a', maxChildren: 2 }],
+    children: [{ id: 's', parentId: 'p', rootId: 'p', provider: 'codex', canonicalCwd: '/a/sub' }] };
+  await model.load(status, async <T>() => tree as T);
+  assert.equal(model.change(status, session, 2), null);
+  assert.equal(orchestrationLabel(model.tree, 's'), 'Hija de p');
+  assert.equal(model.change(status, { ...session, id: 'p', status: 'exited' }, 0)?.enabled, false);
+});
+
+test('el simulador separa el canal restringido, registra llamadas y exige confirmación', async () => {
+  const { installOrchestration } = await import('./browser/orchestration-fixture.ts');
+  const boundary: any = {};
+  const page = { addInitScript(fn: Function, options: object) {
+    Function('window', 'options', `(${fn.toString()})(options)`)(boundary, options);
+  } };
+  await installOrchestration(page as any, { version: 1 });
+  const fixture = boundary.orchestrationFixture;
+  const snapshot = () => ({ ...status, sessions: [session], ...fixture.status() });
+  const request = async <T>(op: string, args: object) => {
+    const reply = fixture.rpc({ op, args }, snapshot);
+    if (!reply.ok) throw new Error(reply.error);
+    return reply.result as T;
+  };
+  const model = new Orchestration();
+  await model.load(snapshot(), request);
+  const change = model.change(snapshot(), session, 2)!;
+  await assert.rejects(model.set(request, change), /cancelada/);
+  assert.equal(fixture.tree.roots.length, 0);
+  fixture.confirm = true;
+  await model.set(request, change);
+  await model.load(snapshot(), request);
+  assert.equal(model.change(snapshot(), session, 2)?.enabled, false);
+  assert.deepEqual(fixture.calls, ['orchestration_tree','orchestration_set','orchestration_set','orchestration_tree']);
+  assert.throws(() => fixture.rpc({ op: 'orchestration_launch' }), /Unknown/);
+  assert.throws(() => boundary.orchestrationMcp.rpc('orchestration_set'), /Unknown/);
+});
+
+test('el historial exige reconfirmación y un nuevo proceso invalida el árbol en caché', async () => {
+  const model = new Orchestration();
+  const root = { id: 's', enabled: true, rootCwd: '/a', maxChildren: 2 };
+  const snapshot = (generation: number) => ({ ...status, sessions: [{ ...session, codex: { generation } }] });
+  await model.load(snapshot(1), async <T>() => ({ ...empty, roots: [root] }) as T);
+  const history = { ...root, enabled: false, requiresConfirmation: true };
+  assert.ok(await model.load(snapshot(2), async <T>() => ({ ...empty, roots: [history] }) as T));
+  assert.match(orchestrationLabel(model.tree, 's'), /reconfirmación/);
+  assert.deepEqual(model.change(snapshot(2), snapshot(2).sessions[0], 1),
+    { id: 's', enabled: true, maxChildren: 1, generation: 'one:2' });
+  assert.equal(model.change(snapshot(2), { ...session, status: 'exited' }, 1), null);
+});
+
+test('reconstruir el historial con la misma revisión permite revocar tras confirmar', async () => {
+  const model = new Orchestration();
+  const snapshot = { ...status, orchestrationRevision: 1, sessions: [session] };
+  const root = { id: 's', enabled: false, requiresConfirmation: true, rootCwd: '/a', maxChildren: 1 };
+  const read = async <T>() => ({ ...empty, revision: 1, roots: [{ ...root }] }) as T;
+  await model.load(snapshot, read);
+  const change = model.change(snapshot, session, 1)!;
+  assert.equal(change.enabled, true);
+  await model.set(async <T>() => ({ ...change, revision: 1 }) as T, change);
+  root.enabled = true;
+  root.requiresConfirmation = false;
+  assert.ok(await model.load(snapshot, read));
+  assert.equal(model.change(snapshot, session, 1)?.enabled, false);
+});

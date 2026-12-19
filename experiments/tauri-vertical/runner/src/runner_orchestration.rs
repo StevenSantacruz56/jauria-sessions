@@ -1,0 +1,537 @@
+use super::*;
+use crate::{orchestration::Decision,orchestration_store as store};
+
+impl Runner {
+    pub(super) fn expire_orchestration(&self,id:&str) {
+        if self.authority.lock().unwrap().revoke(id) {
+            self.admissions.lock().unwrap().revision+=1;
+        }
+    }
+
+    fn process_generation(&self,session:&Value)->String {
+        match session["codex"]["generation"].as_i64() {
+            Some(n)=>format!("{}:{n}",self.generation),
+            None=>self.generation.clone(),
+        }
+    }
+
+    // Caller holds admission. Keep lifecycle pinned through publication. Match
+    // telemetry's lifecycle -> jobs order, and Codex's jobs -> DB order.
+    fn with_custody<T>(&self,session:&Value,action:impl FnOnce(&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
+        let id=session["id"].as_str().context("Sesión desconocida")?;
+        ensure!(session["status"]=="running","Se necesita una sesión activa");
+        if let Some(n)=session["codex"]["generation"].as_i64(){
+            let jobs=self.codex_jobs.lock().unwrap();
+            let job=jobs.get(id).context("Codex sin custodia")?;
+            let check=||{
+                ensure!(session["kind"]=="codex" && job.control.generation==n && job.live()
+                    && job.control.thread.get().is_some_and(|thread|session["codex"]["nativeThreadId"]==*thread)
+                    && job.root.to_str()==session["cwd"].as_str()
+                    && !job.control.stop.load(Ordering::Acquire),"Codex cambió de generación o terminó");
+                Ok(())
+            };
+            check()?;
+            return action(&check)
+        }
+        let owned=self.owned.lock().unwrap().get(id).cloned().context("PTY sin custodia")?;
+        let life=owned.lifecycle.lock().unwrap();
+        let check=||{
+            let live=self.terminal_streams.session(id).context("PTY sin estado vivo")?;
+            ensure!(!life.reaped && !life.uncertain && life.stop_cause.is_none()
+                && !owned.exited.load(Ordering::Acquire) && live["status"]=="running"
+                && live["kind"]==session["kind"] && live["cwd"]==session["cwd"]
+                && live["pid"]==owned.pid && session["pid"]==owned.pid
+                && !leader_exited(owned.pid) && !leader_exiting(owned.pid),"La PTY cambió o terminó");
+            Ok(())
+        };
+        check()?;
+        action(&check)
+    }
+
+    pub(super) fn orchestration_tree(&self)->Result<Value>{
+        let _gate=self.mutations.lock().unwrap();
+        let (mut roots,children,mut revision,sessions)={
+            let db=self.db.lock().unwrap();
+            let (roots,children,revision)=self.admissions.lock().unwrap().tree(&db.0,&self.data_dir)?;
+            (roots,children,revision,db.sessions()?)
+        };
+        let mut authority=self.authority.lock().unwrap();
+        // An external deletion of history must not hide the revoke action.
+        for id in authority.sessions() {
+            if !roots.iter().any(|row|row["id"]==id) {
+                roots.push(json!({"id":id,"enabled":false}));
+            }
+        }
+        for row in &mut roots {
+            let id=row["id"].as_str().unwrap();
+            if children.iter().any(|c|c["id"]==id){continue}
+            let session=sessions.iter().find(|s|s["id"]==id);
+            // A grant whose session or generation no longer matches is gone for
+            // good: restoring the row or the generation later must not revive it.
+            let grant=session.and_then(|s|authority.current(id,&self.process_generation(s)).ok());
+            let keep=match (session,grant) {
+                (Some(session),Some(grant))=>{
+                    let (kind,cwd,max)=grant.scope();
+                    let verified=self.admissions.lock().unwrap().verify(&self.data_dir,id,kind=="claude").is_ok();
+                    (verified && session["kind"]==kind && session["cwd"]==cwd && self.with_custody(session,|_|Ok(())).is_ok())
+                        .then(||json!({"id":id,"enabled":true,"requiresConfirmation":false,"rootCwd":cwd,"maxChildren":max}))
+                }
+                _=>None,
+            };
+            if let Some(enabled)=keep {
+                *row=enabled;
+            } else if authority.is_active(id) && authority.revoke(id) {
+                // Restoring evidence later cannot revive a grant lost with custody.
+                let mut admitted=self.admissions.lock().unwrap();
+                admitted.revision+=1;
+                revision=admitted.revision;
+            }
+        }
+        roots.retain(|row|row["maxChildren"].is_number());
+        Ok(json!({"revision":revision,"roots":roots,"children":children}))
+    }
+
+    pub(super) fn set_orchestration(&self,args:&Value)->Result<Value>{
+        let (id,generation,enabled,max)=crate::rpc_contract::orchestration_args(args).map_err(anyhow::Error::msg)?;
+        // One read per check: the grant is reconciled with what this read
+        // observed before the request may be refused for another generation,
+        // so neither a stale request nor an external writer between two reads
+        // can leave a mismatched grant alive.
+        let session=||->Result<Value>{
+            ensure!(!self.quitting.load(Ordering::Acquire),"runner is shutting down");
+            let s=self.db.lock().unwrap().session(id)?;
+            let observed=s.as_ref().map(|s|self.process_generation(s));
+            if self.authority.lock().unwrap().drop_stale(id,observed.as_deref()) {self.admissions.lock().unwrap().revision+=1;}
+            let s=s.context("Sesión desconocida")?;
+            ensure!(Some(generation)==observed.as_deref(),"La sesión cambió de generación");
+            Ok(s)
+        };
+        if !enabled {
+            let _gate=self.mutations.lock().unwrap();
+            session()?;
+            let mut authority=self.authority.lock().unwrap();
+            let quota=authority.current(id,generation).ok().map(|g|g.scope().2);
+            if authority.revoke(id){self.admissions.lock().unwrap().revision+=1;}
+            drop(authority);
+            let mut db=self.db.lock().unwrap();
+            let tx=db.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            store::revoke(&tx,id)?;
+            let stored=tx.query_row("SELECT coalesce((SELECT max_children FROM orchestration_grants WHERE session_id=?1),?2)",
+                rusqlite::params![id,max as i64],|r|r.get::<_,i64>(0))?;
+            let max=quota.map(|n|n as i64).unwrap_or(stored);
+            tx.commit()?;
+            self.refresh_status_cache(&db);
+            let revision=self.admissions.lock().unwrap().revision;
+            return Ok(json!({"id":id,"enabled":false,"maxChildren":max,"revision":revision}))
+        }
+        let _dialog=self.confirmation.try_lock().map_err(|_|anyhow::anyhow!("Ya hay una confirmación pendiente"))?;
+        let (decision,_dir,fence,original)={
+            let _gate=self.mutations.lock().unwrap();
+            let s=session()?;
+            let (decision,dir)=Decision::prepare(&self.db.lock().unwrap().0,&self.data_dir,id,max,self.settings.limit())?;
+            self.admissions.lock().unwrap().verify(&self.data_dir,id,s["kind"]=="claude")?;
+            self.with_custody(&s,|_|Ok(()))?;
+            let epoch=self.authority.lock().unwrap().epoch(id);
+            (decision,dir,epoch,s)
+        };
+        // No admission, storage or authority lock across a human decision.
+        let confirmed=decision.confirm(#[cfg(test)] &*self.test_dialog.lock().unwrap())?;
+        let _gate=self.mutations.lock().unwrap();
+        // Fail closed: once the human answered, any refusal below drops the
+        // active grant of this session, so no later restore of old values can
+        // revive it. Only one confirmation runs at a time (_dialog).
+        let outcome=(||->Result<Value>{
+        let s=session()?;
+        ensure!(s["pid"]==original["pid"] && s["cwd"]==original["cwd"] && s["kind"]==original["kind"],"La sesión cambió");
+        self.with_custody(&s,|check|{
+            let mut authority=self.authority.lock().unwrap();
+            ensure!(authority.epoch(id)==fence,"Autorización cancelada");
+            let mut db=self.db.lock().unwrap();
+            let tx=db.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let process=tx.query_row("SELECT c.generation,s.pid,c.native_thread_id FROM sessions s LEFT JOIN codex_sessions c ON c.session_id=s.id WHERE s.id=?",[id],
+                |row|Ok((row.get::<_,Option<i64>>(0)?,row.get::<_,Option<u32>>(1)?,row.get::<_,Option<String>>(2)?)))?;
+            if !(s["codex"]["generation"]==json!(process.0) && s["pid"]==json!(process.1) && s["codex"]["nativeThreadId"]==json!(process.2)) {
+                // Fail closed: a grant of a session whose process changed under
+                // this check cannot survive a later restore of the old values.
+                if authority.revoke(id) {self.admissions.lock().unwrap().revision+=1;}
+                anyhow::bail!("La sesión cambió de proceso");
+            }
+            confirmed.record(&tx,&self.data_dir,self.settings.limit())?;
+            let verify=||self.admissions.lock().unwrap().verify(&self.data_dir,id,s["kind"]=="claude");
+            check()?;
+            verify()?;
+            tx.commit()?;
+            check()?;
+            verify()?;
+            if let Some(thread)=process.2 {
+                let current=crate::codex_store::get_session(&db.0,id)?;
+                ensure!(current["nativeThreadId"]==thread && current["generation"]==json!(process.0),"Cambió el hilo nativo de Codex");
+            }
+            authority.publish(confirmed,generation);
+            self.admissions.lock().unwrap().revision+=1;
+            self.refresh_status_cache(&db);
+            let revision=self.admissions.lock().unwrap().revision;
+            Ok(json!({"id":id,"enabled":true,"maxChildren":max,"revision":revision}))
+        })
+        })();
+        if outcome.is_err() && self.authority.lock().unwrap().revoke(id) {self.admissions.lock().unwrap().revision+=1;}
+        outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    fn open(root:&Path)->Result<Arc<Runner>>{
+        let mut r=Runner::open(root.join("data"),root.join("sock"),root.join("token"))?;
+        r.fixture_claude=true;
+        Ok(Arc::new(r))
+    }
+    fn fixture()->Result<(tempfile::TempDir,Arc<Runner>)>{
+        let tmp=tempfile::tempdir_in("/tmp")?;
+        fs::set_permissions(tmp.path(),fs::Permissions::from_mode(0o700))?;
+        let r=open(&tmp.path().canonicalize()?)?;
+        Ok((tmp,r))
+    }
+    fn rpc(r:&Arc<Runner>,op:&str,args:Value)->Result<Value>{
+        r.request(json!({"version":1,"token":r.token,"op":op,"args":args}))
+    }
+    fn args(r:&Runner,id:&str,enabled:bool)->Value {
+        json!({"id":id,"generation":format!("{}:1",r.generation),"enabled":enabled,"maxChildren":1})
+    }
+    fn codex(r:&Runner,id:&str)->Result<std::sync::mpsc::Sender<()>>{
+        r.db.lock().unwrap().insert_codex(&json!({"id":id,"title":id,"kind":"codex","cwd":r.data_dir,"status":"running","rows":24,"cols":80}))?;
+        let (control,_rx)=crate::codex_runtime::channel(1);
+        crate::codex_store::bind_thread(&r.db.lock().unwrap().0,id,1,id)?;
+        control.thread.set(id.into()).unwrap();
+        let (tx,end)=channel();
+        let worker=thread::spawn(move||{let _=end.recv();});
+        r.codex_jobs.lock().unwrap().insert(id.into(),CodexJob{root:r.data_dir.clone(),control,worker,done:Default::default()});
+        Ok(tx)
+    }
+    #[test]
+    fn restoring_codex_thread_does_not_restore_authority()->Result<()> {
+        let (_tmp,r)=fixture()?;
+        let _worker=codex(&r,"a")?;
+        *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+        let enabled=rpc(&r,"orchestration_set",args(&r,"a",true))?;
+        let external=rusqlite::Connection::open(r.data_dir.join("runner.sqlite"))?;
+        external.execute_batch("UPDATE codex_sessions SET native_thread_id='different'")?;
+        let denied=rpc(&r,"orchestration_tree",json!({}))?;
+        assert_eq!(denied["roots"][0]["enabled"],false);
+        assert!(denied["revision"].as_u64().unwrap()>enabled["revision"].as_u64().unwrap());
+        assert!(rpc(&r,"orchestration_set",args(&r,"a",true)).is_err());
+        external.execute_batch("UPDATE codex_sessions SET native_thread_id='a'")?;
+        assert_eq!(rpc(&r,"orchestration_tree",json!({}))?["roots"][0]["enabled"],false);
+        Ok(())
+    }
+
+    #[test]
+    fn restoring_codex_generation_does_not_restore_authority()->Result<()> {
+        let (_tmp,r)=fixture()?;
+        let _worker=codex(&r,"a")?;
+        *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+        let enabled=rpc(&r,"orchestration_set",args(&r,"a",true))?;
+        let external=rusqlite::Connection::open(r.data_dir.join("runner.sqlite"))?;
+        let generation:i64=external.query_row("SELECT generation FROM codex_sessions WHERE session_id='a'",[],|row|row.get(0))?;
+        external.execute("UPDATE codex_sessions SET generation=?1 WHERE session_id='a'",[generation+1])?;
+        let denied=rpc(&r,"orchestration_tree",json!({}))?;
+        assert_eq!(denied["roots"][0]["enabled"],false);
+        assert!(denied["revision"].as_u64().unwrap()>enabled["revision"].as_u64().unwrap());
+        external.execute("UPDATE codex_sessions SET generation=?1 WHERE session_id='a'",[generation])?;
+        assert_eq!(rpc(&r,"orchestration_tree",json!({}))?["roots"][0]["enabled"],false,"a restored generation needs a new confirmation");
+        Ok(())
+    }
+
+    #[test]
+    fn reading_the_tree_does_not_cancel_a_pending_confirmation()->Result<()> {
+        let (_tmp,r)=fixture()?;
+        let _worker=codex(&r,"a")?;
+        *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+        rpc(&r,"orchestration_set",args(&r,"a",true))?;
+        let mut off=args(&r,"a",true); off["enabled"]=json!(false);
+        rpc(&r,"orchestration_set",off)?;
+        let fence=r.authority.lock().unwrap().epoch("a");
+        rpc(&r,"orchestration_tree",json!({}))?;
+        assert_eq!(r.authority.lock().unwrap().epoch("a"),fence,"an observation must not move the fence of a dialog");
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_disable_still_drops_a_grant_the_session_no_longer_matches()->Result<()> {
+        let (_tmp,r)=fixture()?;
+        let _worker=codex(&r,"a")?;
+        *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+        let mut off=args(&r,"a",true); off["enabled"]=json!(false);
+        rpc(&r,"orchestration_set",args(&r,"a",true))?;
+        let external=rusqlite::Connection::open(r.data_dir.join("runner.sqlite"))?;
+        let generation:i64=external.query_row("SELECT generation FROM codex_sessions WHERE session_id='a'",[],|row|row.get(0))?;
+        external.execute("UPDATE codex_sessions SET generation=?1 WHERE session_id='a'",[generation+1])?;
+        assert!(rpc(&r,"orchestration_set",off).is_err(),"a request for another generation is refused");
+        external.execute("UPDATE codex_sessions SET generation=?1 WHERE session_id='a'",[generation])?;
+        assert_eq!(rpc(&r,"orchestration_tree",json!({}))?["roots"][0]["enabled"],false,"the stale disable saw another generation and dropped the grant");
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_enable_still_drops_a_grant_the_session_no_longer_matches()->Result<()> {
+        let (_tmp,r)=fixture()?;
+        let _worker=codex(&r,"a")?;
+        *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+        rpc(&r,"orchestration_set",args(&r,"a",true))?;
+        let external=rusqlite::Connection::open(r.data_dir.join("runner.sqlite"))?;
+        let generation:i64=external.query_row("SELECT generation FROM codex_sessions WHERE session_id='a'",[],|row|row.get(0))?;
+        external.execute("UPDATE codex_sessions SET generation=?1 WHERE session_id='a'",[generation+1])?;
+        assert!(rpc(&r,"orchestration_set",args(&r,"a",true)).is_err(),"a request for another generation is refused");
+        external.execute("UPDATE codex_sessions SET generation=?1 WHERE session_id='a'",[generation])?;
+        assert_eq!(rpc(&r,"orchestration_tree",json!({}))?["roots"][0]["enabled"],false,"the stale enable saw another generation and dropped the grant");
+        Ok(())
+    }
+
+    #[test]
+    fn a_change_during_the_dialog_drops_the_previous_grant()->Result<()> {
+        let (_tmp,r)=fixture()?;
+        let _worker=codex(&r,"a")?;
+        *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+        rpc(&r,"orchestration_set",args(&r,"a",true))?;
+        let db=r.data_dir.join("runner.sqlite");
+        let generation:i64=rusqlite::Connection::open(&db)?.query_row("SELECT generation FROM codex_sessions WHERE session_id='a'",[],|row|row.get(0))?;
+        let during=db.clone();
+        *r.test_dialog.lock().unwrap()=Box::new(move|_|{
+            rusqlite::Connection::open(&during)?.execute("UPDATE codex_sessions SET generation=?1 WHERE session_id='a'",[generation+1])?;
+            Ok((true,Duration::ZERO))
+        });
+        assert!(rpc(&r,"orchestration_set",args(&r,"a",true)).is_err(),"the session changed while the human decided");
+        rusqlite::Connection::open(&db)?.execute("UPDATE codex_sessions SET generation=?1 WHERE session_id='a'",[generation])?;
+        assert_eq!(rpc(&r,"orchestration_tree",json!({}))?["roots"][0]["enabled"],false,"a restored generation needs a new confirmation");
+        Ok(())
+    }
+
+    #[test]
+    fn revision_advances_when_history_is_rebuilt()->Result<()> {
+        let (_tmp,r)=fixture()?;
+        let _worker=codex(&r,"a")?;
+        let external=rusqlite::Connection::open(r.data_dir.join("runner.sqlite"))?;
+        store::grant(&external,"a",r.data_dir.to_str().unwrap(),1,(1,1))?;
+        let before=rpc(&r,"orchestration_tree",json!({}))?;
+        assert_eq!(before["roots"][0]["requiresConfirmation"],true);
+        external.execute_batch("DELETE FROM orchestration_grants")?;
+        *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+        let result=rpc(&r,"orchestration_set",args(&r,"a",true))?;
+        assert_eq!(external.query_row("SELECT epoch FROM orchestration_grants",[],|row|row.get::<_,i64>(0))?,1);
+        assert!(result["revision"].as_u64().unwrap()>before["revision"].as_u64().unwrap());
+        assert_eq!(rpc(&r,"status",json!({}))?["orchestrationRevision"],result["revision"]);
+        let tree=rpc(&r,"orchestration_tree",json!({}))?;
+        assert_eq!(tree["revision"],result["revision"]);
+        assert_eq!(tree["roots"][0]["enabled"],true);
+        Ok(())
+    }
+
+    #[test]
+    fn rpc_requires_dialog_and_never_trusts_external_history()->Result<()>{
+        let (tmp,r)=fixture()?;
+        let tx=codex(&r,"a")?;
+        let set=||rpc(&r,"orchestration_set",args(&r,"a",true));
+        let external=rusqlite::Connection::open(r.data_dir.join("runner.sqlite"))?;
+        let identity=crate::orchestration::Directory::open(&r.data_dir,Path::new("."))?.identity()?;
+        store::grant(&external,"a",r.data_dir.to_str().unwrap(),1,identity)?;
+        let root=||Ok::<_,anyhow::Error>(rpc(&r,"orchestration_tree",json!({}))?["roots"][0].clone());
+        assert_eq!(root()?["enabled"],false);
+        let calls=Arc::new(AtomicUsize::new(0));
+        let count=calls.clone();
+        *r.test_dialog.lock().unwrap()=Box::new(move|message|{
+            assert!(message.contains("Sesión a\nProveedor codex"));
+            match count.fetch_add(1,Ordering::Relaxed){
+                0=>Ok((false,Duration::ZERO)),
+                1=>bail!("error de diálogo"),
+                2=>Ok((true,Duration::from_secs(45))),
+                _=>Ok((true,Duration::ZERO)),
+            }
+        });
+        let mut forged=args(&r,"a",true);
+        forged["nativeConfirmed"]=json!(true);
+        assert_eq!(rpc(&r,"orchestration_set",forged).unwrap_err().to_string(),"unexpected argument");
+        for reason in ["cancelada","error de diálogo","cancelada"] {
+            assert!(set().unwrap_err().to_string().contains(reason));
+            assert_eq!(root()?["enabled"],false);
+        }
+        assert_eq!(set()?["enabled"],true);
+        assert_eq!(calls.load(Ordering::Relaxed),4);
+        external.execute_batch("UPDATE orchestration_grants SET max_children=7")?;
+        assert_eq!(root()?["enabled"],true);
+        assert_eq!(root()?["maxChildren"],1);
+        assert_eq!(rpc(&r,"orchestration_set",args(&r,"a",false))?["maxChildren"],1);
+        external.execute_batch("UPDATE orchestration_grants SET enabled=1")?;
+        assert_eq!(root()?["enabled"],false);
+        assert_eq!(root()?["requiresConfirmation"],true);
+        assert!(r.authority.lock().unwrap().current("a",&format!("{}:1",r.generation)).is_err());
+        drop(external);
+        drop(tx);
+        drop(r);
+        let r=open(&tmp.path().canonicalize()?)?;
+        let tree=rpc(&r,"orchestration_tree",json!({}))?;
+        assert_eq!(tree["roots"][0]["enabled"],false);
+        assert_eq!(tree["roots"][0]["requiresConfirmation"],true);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_rpc_checks_own_epoch_and_live_worker()->Result<()>{
+        for event in ["a","b","done","generation","stop","finished","root","thread"] {
+            let (_tmp,r)=fixture()?;
+            let end=codex(&r,"a")?;
+            let _b=codex(&r,"b")?;
+            let (entered,wait)=channel();
+            let (resume,paused)=channel();
+            *r.test_dialog.lock().unwrap()=Box::new(move|_|{
+                entered.send(())?;
+                paused.recv_timeout(Duration::from_secs(5))?;
+                Ok((true,Duration::ZERO))
+            });
+            let owner=r.clone();
+            let pending=thread::spawn(move||rpc(&owner,"orchestration_set",args(&owner,"a",true)));
+            wait.recv_timeout(Duration::from_secs(5))?;
+            match event {
+                "a"|"b"=>{rpc(&r,"orchestration_set",args(&r,event,false))?;},
+                "thread"=>{r.db.lock().unwrap().0.execute("UPDATE codex_sessions SET native_thread_id=NULL WHERE session_id='a'",[])?;},
+                "root"=>r.codex_jobs.lock().unwrap().get_mut("a").unwrap().root.push("changed"),
+                "done"=>r.codex_jobs.lock().unwrap()["a"].done.store(true,Ordering::Release),
+                "generation"=>r.codex_jobs.lock().unwrap().get_mut("a").unwrap().control.generation=2,
+                "stop"=>r.codex_jobs.lock().unwrap()["a"].control.stop.store(true,Ordering::Release),
+                _=>{
+                    end.send(()).unwrap();
+                    let until=Instant::now()+Duration::from_secs(3);
+                    while !r.codex_jobs.lock().unwrap()["a"].worker.is_finished(){assert!(Instant::now()<until);thread::yield_now();}
+                }
+            }
+            resume.send(())?;
+            assert_eq!(pending.join().unwrap().is_ok(),event=="b","{event}");
+            assert_eq!(rpc(&r,"orchestration_tree",json!({}))?["roots"][0]["enabled"]==true,event=="b");
+        }
+        Ok(())
+    }
+
+    fn start(r:&Arc<Runner>)->Result<Value>{
+        let cwd=r.data_dir.join("worktree");
+        ensure!(std::process::Command::new("/usr/bin/git").args(["init","-q"]).arg(&cwd).env("HOME",&r.data_dir).status()?.success(),"fixture git");
+        rpc(r,"start",json!({"id":"original","kind":"claude","title":"fixture","cwd":cwd,"rows":24,"cols":80}))
+    }
+    fn enable(r:&Arc<Runner>,id:&str)->Result<Value>{
+        rpc(r,"orchestration_set",json!({"id":id,"generation":r.generation,"enabled":true,"maxChildren":1}))
+    }
+
+    #[test]
+    fn pty_ended_during_confirmation_before_final_checkpoint()->Result<()>{
+        let (_tmp,r)=fixture()?;
+        start(&r)?;
+        r.db.lock().unwrap().0.execute_batch("CREATE TRIGGER delayed BEFORE UPDATE OF status ON sessions BEGIN SELECT RAISE(ABORT,'delayed'); END;")?;
+        let child=r.owned.lock().unwrap()["original"].clone();
+        let called=Arc::new(AtomicBool::new(false));
+        let flag=called.clone();
+        *r.test_dialog.lock().unwrap()=Box::new(move|_|{
+            child.input(b"exit\n")?;
+            assert!(child.wait_done(Duration::from_secs(5)));
+            flag.store(true,Ordering::Release);
+            Ok((true,Duration::ZERO))
+        });
+        assert!(enable(&r,"original").is_err());
+        assert!(called.load(Ordering::Acquire));
+        assert_eq!(r.db.lock().unwrap().session("original")?.unwrap()["status"],"running");
+        assert!(rpc(&r,"orchestration_tree",json!({}))?["roots"].as_array().unwrap().is_empty());
+        r.db.lock().unwrap().0.execute_batch("DROP TRIGGER delayed")?;
+        r.cleanup_owned();
+        Ok(())
+    }
+    #[test]
+    fn changed_native_reservation_cancels_pending_and_future_grants()->Result<()> {
+        let (_tmp,r)=fixture()?;
+        start(&r)?;
+        let profile=r.data_dir.clone();
+        *r.test_dialog.lock().unwrap()=Box::new(move|_|{
+            fs::remove_file(profile.join("native-sessions/original.json"))?;
+            crate::native_sessions::reserve(&profile,"original","claude",&crate::native_sessions::new_uuid()?,None)?;
+            Ok((true,Duration::ZERO))
+        });
+        assert!(enable(&r,"original").is_err());
+        *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+        assert!(enable(&r,"original").is_err());
+        fs::remove_file(r.data_dir.join("native-sessions/original.json"))?;
+        assert!(enable(&r,"original").is_err());
+        assert!(rpc(&r,"orchestration_tree",json!({}))?["roots"].as_array().unwrap().is_empty());
+        rpc(&r,"stop",json!({"id":"original"}))?;
+        r.cleanup_owned();
+        Ok(())
+    }
+
+    #[test]
+    fn resumed_native_root_needs_fresh_dialog()->Result<()>{
+        let (tmp,r)=fixture()?;
+        start(&r)?;
+        *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+        assert_eq!(enable(&r,"original")?["enabled"],true);
+        rpc(&r,"stop",json!({"id":"original"}))?;
+        r.cleanup_owned();
+        drop(r);
+        let r=open(&tmp.path().canonicalize()?)?;
+        rpc(&r,"resume_native",json!({"sourceId":"original","id":"continued","rows":24,"cols":80}))?;
+        let tree=rpc(&r,"orchestration_tree",json!({}))?;
+        assert!(tree["roots"].as_array().unwrap().iter().any(|row|
+            row["id"]=="continued" && row["enabled"]==false && row["requiresConfirmation"]==true));
+        *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+        assert_eq!(enable(&r,"continued")?["enabled"],true);
+        rpc(&r,"stop",json!({"id":"continued"}))?;
+        r.cleanup_owned();
+        Ok(())
+    }
+
+    #[test]
+    fn native_child_survives_resume_chain_restart_and_matching_uuid()->Result<()> {
+        let (tmp,r)=fixture()?;
+        let original=start(&r)?;
+        let cwd=original["cwd"].as_str().unwrap();
+        let conversation=crate::native_sessions::load(&r.data_dir,"original")?.unwrap().conversation_id;
+        {
+            let mut db=r.db.lock().unwrap();
+            db.insert(&json!({"id":"parent","kind":"codex","title":"parent","cwd":cwd,"status":"exited","rows":24,"cols":80}))?;
+            store::grant(&db.0,"parent",cwd,1,(1,1))?;
+            db.0.execute("INSERT INTO orchestration_links VALUES('original','parent','parent','claude',?,1)",[cwd])?;
+            store::revoke(&db.0,"parent")?;
+        }
+        let resume=|r:&Arc<Runner>,source:&str,id:&str|->Result<()>{
+            let before=rpc(r,"status",json!({}))?["orchestrationRevision"].as_u64().unwrap();
+            rpc(r,"resume_native",json!({"sourceId":source,"id":id,"rows":24,"cols":80}))?;
+            let binding=crate::native_sessions::load(&r.data_dir,id)?.unwrap();
+            assert_eq!(binding.conversation_id,conversation);
+            assert_eq!(binding.resumed_from.as_deref(),Some(source));
+            let tree=rpc(r,"orchestration_tree",json!({}))?;
+            assert!(tree["revision"].as_u64().unwrap()>before);
+            assert_eq!(rpc(r,"status",json!({}))?["orchestrationRevision"],tree["revision"]);
+            assert!(tree["children"].as_array().unwrap().iter().any(|c|c["id"]==id && c["parentId"]=="parent"));
+            assert!(enable(r,id).unwrap_err().to_string().contains("hija"));
+            if id=="again" {
+                *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+                fs::remove_file(r.data_dir.join("native-sessions/again.json"))?;
+                r.with_custody(&r.db.lock().unwrap().session(id)?.unwrap(),|_|Ok(()))?;
+                let after=rpc(r,"orchestration_tree",json!({}))?;
+                let result=enable(r,id);
+                assert_eq!(after["children"],tree["children"]);
+                assert!(result.unwrap_err().to_string().contains("hija"));
+            }
+            rpc(r,"stop",json!({"id":id}))?;
+            Ok(())
+        };
+        rpc(&r,"stop",json!({"id":"original"}))?;
+        resume(&r,"original","next")?;
+        r.cleanup_owned();
+        drop(r);
+        let r=open(&tmp.path().canonicalize()?)?;
+        resume(&r,"next","again")?;
+        crate::native_sessions::reserve(&r.data_dir,"alias","claude",&conversation.to_ascii_uppercase(),None)?;
+        r.db.lock().unwrap().insert(&json!({"id":"alias","title":"alias","kind":"claude","cwd":cwd,"status":"running","rows":24,"cols":80}))?;
+        assert!(enable(&r,"alias").unwrap_err().to_string().contains("hija"));
+        r.cleanup_owned();
+        Ok(())
+    }
+}

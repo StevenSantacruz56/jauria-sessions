@@ -1,3 +1,4 @@
+import { installOrchestration } from './orchestration-fixture.ts';
 /** Real main.ts and xterm with a synthetic native boundary. No user sessions. */
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -10,6 +11,7 @@ await server.listen();
 const url = server.resolvedUrls!.local[0];
 
 async function install(page:Page) {
+  await installOrchestration(page);
   await page.addInitScript(() => {
     const w=window as any;
     const generation='priority-fixture';
@@ -30,6 +32,8 @@ async function install(page:Page) {
       if(command==='claude_folder_trust')return'trusted';
       if(command==='plugin:window|set_badge_count'||command==='plugin:event|listen'||command==='plugin:event|unlisten')return;
       if(command==='runner_request'){
+        const orchestrationReply = (window as any).orchestrationFixture.rpc(request, status);
+        if (orchestrationReply) return orchestrationReply;
         const {op,args}=request;
         if(op==='status')return{ok:true,result:status()};
         if(op==='events')return{ok:true,result:{events:[],lastSeq:0,hasMore:false}};

@@ -1,3 +1,4 @@
+import { installOrchestration } from './orchestration-fixture.ts';
 /** 1.4 workbench chrome: pane menu, session picker keys, Pulso ⇄ Terminal and
  * the read-only history label. Real shell/CSS/xterm; synthetic Tauri boundary
  * only (no runner, providers or profiles). Run from desktop:
@@ -14,6 +15,7 @@ const url = server.resolvedUrls!.local[0];
 
 type Fixture = { sessions?: 'none' | 'two' };
 async function install(page: Page, options: Fixture = {}) {
+  await installOrchestration(page);
   await page.addInitScript(options => {
     const w = window as any;
     const sessions = options.sessions === 'none' ? [] : [
@@ -40,6 +42,8 @@ async function install(page: Page, options: Fixture = {}) {
         return { ok: false, error: 'unexpected' };
       }
       if (cmd === 'runner_request') {
+        const orchestrationReply = (window as any).orchestrationFixture.rpc(a, status);
+        if (orchestrationReply) return orchestrationReply;
         calls.push(a.op);
         if (a.op === 'status') return { ok: true, result: status() };
         if (a.op === 'telemetry') return { ok: true, result: {} };

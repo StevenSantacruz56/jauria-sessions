@@ -1,3 +1,4 @@
+import { installOrchestration, type OrchestrationOptions } from './orchestration-fixture.ts';
 /** Shared synthetic Tauri boundary for the 1.4.0 sidebar, settings and floating
  * control suites. Real shell, CSS and xterm; no runner, provider or profile.
  * Counts every `resize` RPC, records `set_settings` and the native commands
@@ -5,6 +6,7 @@
 import type { Page } from 'playwright';
 
 export type WorkbenchOptions = {
+  orchestration?: OrchestrationOptions;
   claudeTrust?: Record<string, 'trusted' | 'untrusted' | 'unknown'>;
   open?: number;
   closed?: number;
@@ -43,6 +45,7 @@ export type WorkbenchOptions = {
 };
 
 export async function installWorkbench(page: Page, options: WorkbenchOptions = {}) {
+  await installOrchestration(page, options.orchestration);
   await page.addInitScript(options => {
     const w = window as any;
     const kinds = options.kinds ?? ['claude', 'codex', 'terminal'];
@@ -59,7 +62,7 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
     else if (options.historyAutoPurge) settings.historyAutoPurge = true;
     const out = (sessionId: string, data: string) => events.push({ seq: events.length + 1, sessionId, kind: 'output', data: btoa(unescape(encodeURIComponent(data))) });
     for (const event of options.history ?? []) events.push({ seq: events.length + 1, ...event });
-    const status = () => structuredClone({ pid: 77, generation: 'workbench', ...(options.runnerVersion === null ? {} : { runnerVersion: options.runnerVersion ?? '1.4.0' }),
+    const status = () => structuredClone({ ...w.orchestrationFixture.status(), pid: 77, generation: 'workbench', ...(options.runnerVersion === null ? {} : { runnerVersion: options.runnerVersion ?? '1.4.0' }),
       pulsoVersion: 1, pulsoBoardVersion: 1, pulsoAvailable: true, pulsoSummaryVersion: 1, pulsoRevisionVersion: 1, pulsoRevision: 1,
       normalTerminalVersion: 1, sessionRenameVersion: 1, ...(options.nativeResume ? { nativeResumeVersion: 1, pulsoBoardCardsVersion: 1 } : {}), telemetryVersion: 1, codexVersion: 1, terminalSessionVersion: 1, claudeNativeConfigVersion: 1, terminalStreamVersion: undefined, nativePermissionsVersion: 1,
       ...(options.settingsVersion === null ? {} : { settingsVersion: options.settingsVersion ?? 2, settings }), ...(retention ? { retention } : {}), ...(options.historyUsage ? { historyUsageVersion: 1 } : {}), ...(options.historyAutoPurge ? { historyAutoPurgeVersion: 1 } : {}), sessions, lastSeq: events.length });
@@ -79,6 +82,7 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
       setClaudeTrust(cwd: string, value: 'trusted' | 'untrusted' | 'unknown') { claudeTrust[cwd] = value; },
       holdClaudeTrust(cwd: string) { heldTrust.add(cwd); }, releaseClaudeTrust(cwd: string) { heldTrust.delete(cwd); trustReleases.get(cwd)?.(); trustReleases.delete(cwd); } };
     w.__TAURI_INTERNALS__ = { metadata: { currentWindow: { label: 'main' } }, async invoke(cmd: string, a: any) {
+      if (cmd === 'confirm_codex_permission') { w.orchestrationFixture.calls.push(cmd); throw new Error('Unexpected approval'); }
       if (cmd === 'connect_runner') { native.push(cmd); return { dataDir: '/synthetic-profile', socket: '/synthetic.sock', status: status(), smoke: false }; }
       if (cmd === 'probe_tools') {
         w.workbench.probes = (w.workbench.probes ?? 0) + 1; const result = structuredClone(tools);
@@ -130,6 +134,8 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
         return { ok: false, error: 'unexpected' };
       }
       if (cmd === 'runner_request') {
+        const orchestrationReply = (window as any).orchestrationFixture.rpc(a, status);
+        if (orchestrationReply) return orchestrationReply;
         calls.push(a.op);
         if (a.op === 'status') return { ok: true, result: status() };
         if (a.op === 'telemetry') return { ok: true, result: structuredClone(typeof telemetry === 'function' ? telemetry() : telemetry) };

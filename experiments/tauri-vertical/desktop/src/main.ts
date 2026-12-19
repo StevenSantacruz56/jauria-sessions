@@ -41,11 +41,12 @@ import { mountPulsoPanel } from './pulso-panel';
 import { programStateLabel, type ProgramState } from './program-status';
 import { seenPending, type ActivityKind } from './session-activity';
 import { paintAgentIndicator, providerBadge, compactDuration, groupAgents, projectSessionIndex, readAgentGrouping, saveAgentGrouping, type AgentGrouping } from './agent-list';
-import { SidebarProjects, projectProgressLabel } from './sidebar-projects';
+import { Orchestration } from './orchestration';
+import { SidebarProjects, orchestrationLabel, projectProgressLabel } from './sidebar-projects';
 import { statusLabel, providerLabel, matchesSession, type SessionFilter } from './workspace';
 import { CommandPalette, type PaletteItem } from './command-palette';
 import { appCommands, newSessionUnavailable, paletteEntries, type AppCommandContext, type Theme } from './app-commands';
-import { capacityText, claudeFolderConflict, folderConflict, folderConflictText, folderLabel, isMissingFolderError, providerNames, readRecentFolders, rememberRecentFolder, startBlockedReason, type Provider, type ToolState } from './new-session';
+import { defaultChildQuota, capacityText, claudeFolderConflict, folderConflict, folderConflictText, folderLabel, isMissingFolderError, providerNames, readRecentFolders, rememberRecentFolder, startBlockedReason, type Provider, type ToolState } from './new-session';
 import { createClaudeTrustLookup, trustNotice } from './claude-trust';
 import { isPaneInputKey, createShortcutHandler, installShortcutListeners, isMacPlatform, shortcutAria, shortcutHint } from './shortcuts';
 import { claimFloating, release as releaseFloating } from './floating';
@@ -55,7 +56,7 @@ import { linkRequestId } from './pulso-link-id';
 import { category, categoryLabel, continuation, endCause, interruptionDetail, isClosed, isLiveStatus, orderRecent, readDismissed, saveDismissed, withDismissed, readSeenIncidents, saveSeenIncidents, type DismissedSessions } from './session-lifecycle';
 
 type Session = { agent?: unknown; programState?:ProgramState|null; programFinishedUnseen?:boolean; terminalStream?: TerminalStream; detail?: {terminalStream?: TerminalStream; [key:string]:unknown}; transport?:string; codex?:{generation:number;status:string;nativeThreadId:string|null}; id: string; title: string; kind: string; cwd: string | null; workspace?: string | null; status: string; pid?: number; rows: number; cols: number };
-type RunnerStatus = { /** 1.4.3: `session_tail_start` (runner). */ sessionTailVersion?: number; /** 1.4.3: short commit of the runner build; absent before. */ runnerCommit?: string; agentAttentionVersion?: number; agentAttention?: object; settings?: AppSettings; settingsVersion?: number; pulsoVersion?:number; pulsoBoardVersion?:number; pulsoAvailable?:boolean; pulsoRevision?: number; pulsoRevisionVersion?: number; pulsoSummaryVersion?: number; pulsoBoardCardsVersion?: number; nativeResumeVersion?:number; sessionRenameVersion?: number; terminalStreamVersion?: number; sessionEventsVersion?: number; historyUsageVersion?: number; historyAutoPurgeVersion?: number; nativePermissionsVersion?: number; runnerVersion?: string; claudeNativeConfigVersion?: number; normalTerminalVersion?: number; pid: number; generation: string; statusVersion?:number; sessions: Session[]; lastSeq: number; retention?: HistoryRetention };
+type RunnerStatus = { orchestrationVersion?: number; orchestrationRevision?: number; /** 1.4.3: `session_tail_start` (runner). */ sessionTailVersion?: number; /** 1.4.3: short commit of the runner build; absent before. */ runnerCommit?: string; agentAttentionVersion?: number; agentAttention?: object; settings?: AppSettings; settingsVersion?: number; pulsoVersion?:number; pulsoBoardVersion?:number; pulsoAvailable?:boolean; pulsoRevision?: number; pulsoRevisionVersion?: number; pulsoSummaryVersion?: number; pulsoBoardCardsVersion?: number; nativeResumeVersion?:number; sessionRenameVersion?: number; terminalStreamVersion?: number; sessionEventsVersion?: number; historyUsageVersion?: number; historyAutoPurgeVersion?: number; nativePermissionsVersion?: number; runnerVersion?: string; claudeNativeConfigVersion?: number; normalTerminalVersion?: number; pid: number; generation: string; statusVersion?:number; sessions: Session[]; lastSeq: number; retention?: HistoryRetention };
 type Event = { seq: number; sessionId: string; kind: string; data: string };
 type View = { /** Closed session whose ring was read through this frame by a final terminal_live page; no more polling. */ drainedThrough?: number; /** 1.4.3: the opaque cover while its saved history is read («Cargando historial… N %»). */ cover?: HistoryCover; /** The next frame starts the saved tail (session_tail_start). */ tailPending?: boolean; /** Bytes the tail replay left out («Cargar todo» brings them). */ tailOmitted?: number; tailLink?: { dispose(): void }; outputSeen?: boolean; purgedSeen?: boolean; /** A rolling-trim marker arrived before this view had a cursor: the retained start it expects (0: unknown). */ trimPending?: number; /** Last purge marker printed with no output since. */ purgedText?: string; rebuilding?: boolean; gapDismissed?: number; catchup?: boolean; catchupThrough?: number; archivedOnly?: boolean; stream?: TerminalStreamCursor; streamReplay?: boolean; liveReplayThrough?: number; liveReady?: boolean; session: Session; term: Terminal; fit: FitAddon; host: HTMLDivElement; sentSize: string; lastAttemptSize: string; resizeBusy: boolean; resizeAgain: boolean; input: OrderedInput; disposal: () => void; chat?:ReturnType<typeof mountCodexConversation> };
 type Pane = { root: HTMLElement; host: HTMLElement; trigger: HTMLButtonElement; picker: SessionPicker; id: string | null };
@@ -172,6 +173,7 @@ let sessionSetKey = '';
 // Last heading word per listed session (turnEnded prunes absent ids; cleared on every connection).
 const programSeen = new Map<string, string>();
 // Pulso summary for the sidebar. Never a timer: see sidebar-projects.ts.
+const orchestration = new Orchestration();
 const sidebarProjects = new SidebarProjects((op, args) => requestPulso(op, args), () => runner?.pulsoSummaryVersion === 1);
 function pulsoReadable() { return connected && !connecting && runner?.pulsoVersion === 1 && !!runner.pulsoAvailable; }
 /** Runner 1.4 (pulsoRevisionVersion): the confirmed Pulso revision from status; null with older runners. */
@@ -540,6 +542,21 @@ for (let i = 0; i < 2; i++) {
           return;
         }
         historyAction(local === 'purge' ? 'purge_history' : 'compact_history', view.session.id);
+      });
+      return;
+    }
+    if (local === 'orchestration') {
+      button.addEventListener('click', event => {
+        if (!event.isTrusted || button.disabled || button.hidden || !connected) return;
+        closeMenu();
+        const session = pane.id && views.get(pane.id)?.session;
+        const change = session && orchestration.change(runner, session, defaultChildQuota(sessionLimit()));
+        if (!change) return;
+        void action(async () => {
+          const result = await orchestration.set(request, change);
+          updateStatus(await request<RunnerStatus>('status', {}));
+          notice(result.enabled ? 'Sesión autorizada como orquestadora.' : 'Autorización revocada. Las hijas permanecen abiertas.');
+        });
       });
       return;
     }
@@ -1071,13 +1088,14 @@ function refresh() {
     pane.root.classList.toggle('is-focused', index === focusedPane);
     pane.trigger.dataset.sessionId = pane.id ?? '';
     const activity = view ? activityById.get(view.session.id) : undefined;
+    const roleLabel = view && orchestrationLabel(orchestration.tree, view.session.id);
     paintPaneHeader(pane.root, {
       paneIndex: index, kind: view?.session.kind ?? null, title: view?.session.title ?? null, cwd: view?.session.cwd ?? null,
       state: view ? (stopUncertain.has(view.session.id) && !finalStatus(view.session.status) ? 'No se pudo confirmar el cierre' : stopping.has(view.session.id) && isLive(view.session) ? 'Terminando…' : activity?.facts.length ? activity.facts.map(fact => fact.label).join(' · ') : isLive(view.session) && programLabel(view.session.id) ? programLabel(view.session.id) : statusLabel(view.session.status)) + (historySuffix(view) ? ` · ${historySuffix(view)}` : '') : 'Sin sesión',
       stateKey: view && isLive(view.session) ? source.display(view.session.id) ?? 'unreported' : view?.session.status ?? '',
       activity: activity?.kind ?? null, activityLabel: activity?.label ?? '',
       history: !view || isLive(view.session) ? '' : category(view.session.status) === 'ended' ? 'Terminada · solo lectura' : 'Entrada deshabilitada',
-      meta: view ? `${providerLabel(view.session.kind)} · ${statusLabel(view.session.status)}${view.session.transport === 'app-server' ? '' : ` · ${view.term.cols} × ${view.term.rows}`} · ${view.session.id}` : '',
+      meta: view ? `${roleLabel ? roleLabel + ' · ' : ''}${providerLabel(view.session.kind)} · ${statusLabel(view.session.status)}${view.session.transport === 'app-server' ? '' : ` · ${view.term.cols} × ${view.term.rows}`} · ${view.session.id}` : '',
       note: view && isLocalHistoryLimit(streamMetadata(view.session)?.history)
         ? `Historial local parcial. ${isLive(view.session) ? 'La sesión continúa normalmente. Se alcanzó el límite de guardado local; la salida nueva no se añade al historial de Jauría.' : 'Este límite solo afecta a la salida guardada por Jauría.'} No limita el uso ni afecta la cuota del proveedor.` : '',
     });
@@ -1093,6 +1111,16 @@ function refresh() {
       const kind = button.dataset.action!;
       if(view?.session.transport==='app-server' && kind==='interrupt'){button.hidden=true;return;}
       if(kind==='interrupt')button.hidden=false;
+      if (kind === 'orchestration') {
+        const change = view && orchestration.change(runner, view.session, defaultChildQuota(sessionLimit()));
+        button.hidden = !change;
+        button.disabled = !change || !connected || connecting || busyAction || replaying;
+        const reconfirm = change && orchestration.tree?.roots.some(r => r.id === change.id && r.requiresConfirmation);
+        const label = !change?.enabled ? 'Revocar autorización de orquestadora'
+          : reconfirm ? 'Reconfirmar como orquestadora…' : 'Marcar como orquestadora…';
+        if (button.textContent !== label) button.textContent = label;
+        return;
+      }
       if (kind === 'rename') {
         button.hidden = runner?.sessionRenameVersion !== 1;
         button.disabled = !view || !connected || connecting || busyAction || replaying; return;
@@ -1208,10 +1236,13 @@ function refresh() {
     const stateText = [activity.label, ...factLabels].filter((value, index, values) => values.indexOf(value) === index).join(' · ');
     if (state.textContent !== stateText) state.textContent = stateText;
     const alertPrefix = alert ? alert.unseen ? 'Sin ver · ' : activity.label === seenPending ? '' : 'Visto · ' : '';
-    const meta = `${providerLabel(s.kind)} · ${alertPrefix}${factLabels.length ? `${factLabels.join(' · ')}${alert?.reason ? ` · ${alert.reason}` : ''}` : alert ? alert.reason : activity.detail}`;
+    const role = orchestrationLabel(orchestration.tree, s.id);
+    const relation = role ? (orchestration.tree?.children.some(c => c.id === s.id) ? 'child' : 'root') : '';
+    if ((button.dataset.orchestration ?? '') !== relation) button.dataset.orchestration = relation;
+    const meta = `${role ? role + ' · ' : ''}${providerLabel(s.kind)} · ${alertPrefix}${factLabels.length ? `${factLabels.join(' · ')}${alert?.reason ? ` · ${alert.reason}` : ''}` : alert ? alert.reason : activity.detail}`;
     const description = button.querySelector('.session-item-meta')!;
     if (description.textContent !== meta) description.textContent = meta;
-    const tooltip = `${s.title} · ${activity.label} · ${s.cwd ?? providerLabel(s.kind)} · ${factLabels.length ? factLabels.join(' · ') : activity.detail}`;
+    const tooltip = `${s.title} · ${role ? role + ' · ' : ''}${activity.label} · ${s.cwd ?? providerLabel(s.kind)} · ${factLabels.length ? factLabels.join(' · ') : activity.detail}`;
     if (button.title !== tooltip) button.title = tooltip;
   }
   if (planning) pulsoPanel?.syncLive();
@@ -1373,6 +1404,8 @@ function ensure(session: Session): View {
 function updateStatus(status: RunnerStatus) {
   if (runner && runner.generation !== status.generation) throw new Error('El runner cambió de generación. Pulsa Conectar / Reintentar para reconstruir desde cero.');
   runner = status;
+  void orchestration.load(status, request).then(changed => { if (changed && !disposed) refresh(); })
+    .catch(() => { if (!disposed) notice('No se pudo leer el parentesco de las sesiones.', true); });
   confirmContinuations(status);
   if ((source = status.agentAttentionVersion === 1 ? runnerAttention : windowAttention) === runnerAttention) runnerAttention.ingestStatus(status);
   for (const session of status.sessions) { const metadata = streamMetadata(session); const existing = views.get(session.id); if (existing?.stream && metadata && existing.stream.generation !== metadata.generation) throw new Error('Terminal generation changed'); const previous = views.get(session.id)?.session.status; if (!replaying && !streamReplaying(existing) && previous && session.transport !== 'app-server') source.observeEnd(session.id, previous, session.status); ensure(session);if(!isLive(session)){stopping.delete(session.id);windowAttention.forget(session.id);}if(finalStatus(session.status))stopUncertain.delete(session.id);}
@@ -2108,7 +2141,7 @@ async function connect() {
     for (const pane of panes) assign(pane, null);
     renderers.releaseAll();
     for (const view of views.values()) { if(view.chat)codexDrafts.set(view.session.id,view.chat.saveDraft(view.session.id)); view.chat?.dispose(); view.disposal(); view.term.dispose(); view.host.remove(); }
-    views.clear();windowAttention.reset();runnerAttention.reset();source=windowAttention;programSeen.clear();if(programRefresh!==undefined){clearTimeout(programRefresh);programRefresh=undefined;} stopping.clear(); stopFlights.clear(); stopUncertain.clear(); bindingKnown.clear(); bindingReads.clear(); archiveUnavailable = false; archivePollAt = 0; archiveHasMore = false; announcedAlerts = new Set(); sidebarKey = ''; renderedSeq = 0; runner = null; statusAt = 0; archives.clear(); deferredOpen.clear();
+    views.clear();windowAttention.reset();runnerAttention.reset();source=windowAttention;programSeen.clear();if(programRefresh!==undefined){clearTimeout(programRefresh);programRefresh=undefined;} stopping.clear(); stopFlights.clear(); stopUncertain.clear(); bindingKnown.clear(); bindingReads.clear(); archiveUnavailable = false; archivePollAt = 0; archiveHasMore = false; announcedAlerts = new Set(); sidebarKey = ''; renderedSeq = 0; runner = null; orchestration.reset(); statusAt = 0; archives.clear(); deferredOpen.clear();
     const config = await invoke<{ dataDir: string; socket: string; status: RunnerStatus; app?: { version?: unknown; commit?: unknown }; smoke: boolean }>('connect_runner');
     appCommit = buildCommit(config.app?.commit);
     smoke = config.smoke; connected = true;

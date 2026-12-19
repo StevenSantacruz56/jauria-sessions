@@ -21,6 +21,7 @@ export function paneMarkup(index: number) {
     + `<div class="pane-menu-info"><span class="pane-menu-folder">Sin carpeta</span><span class="pane-menu-meta"></span></div>`
     + `<button data-action="copy-cwd">Copiar carpeta</button><button data-action="copy-id">Copiar identificador</button>`
     + `<button data-action="new-in-folder">Nueva sesión en esta carpeta…</button>`
+    + `<button type="button" data-action="orchestration" hidden>Marcar como orquestadora…</button>`
     + `<button data-action="rename" hidden>Cambiar nombre…</button>`
     + `<button data-action="rebuild" hidden title="Vuelve a pintar la salida que se conserva de esta sesión, sin enviarle nada">Reconstruir vista</button>`
     + `<button data-action="load-all" hidden title="Vuelve a pintar toda la salida guardada de esta sesión, también la anterior que se omitió al abrirla">Cargar todo el historial</button>`

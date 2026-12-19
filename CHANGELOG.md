@@ -4,6 +4,11 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 ## [Unreleased]
 
+### Orquestación: identidad y autorización
+
+- El menú de sesión permite marcar una orquestadora con confirmación nativa del proveedor, la carpeta y la cuota, y revocar su autorización. La autorización vive solo en el runner y exige reconfirmación al reiniciar o cambiar de proceso.
+- El perfil guarda el parentesco al cerrar o borrar la salida. Una hija sigue sin poder ser orquestadora al reanudar su conversación con otro ID. Con un runner anterior se ocultan las acciones. Esta versión aún no lanza hijas.
+
 ### Navegación por decisiones
 
 - ⌘⇧J y la paleta recorren las sesiones con decisiones pendientes en el orden de la bandeja, una vez por vuelta. Al elegir una sesión visible en Dividir, enfocan su panel; navegar no ejecuta «Marcar visto» ni envía entrada al agente.

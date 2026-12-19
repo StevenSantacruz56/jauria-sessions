@@ -1,3 +1,4 @@
+import { installOrchestration } from './orchestration-fixture.ts';
 /** Real application + real xterm, synthetic Tauri boundary only; no native app,
  * profiles, providers, or live runner. Since 1.4 there is no message rail: the
  * priority alert lives in the pane heading label, the top-bar bell (popover)
@@ -29,6 +30,7 @@ await server.listen();
 const url = server.resolvedUrls!.local[0];
 
 async function installMock(page: Page) {
+  await installOrchestration(page);
   await page.addInitScript(() => {
     const w = window as any;
     const session = { id: 'foreground', title: 'Codex PTY geometry fixture', kind: 'codex',
@@ -72,6 +74,8 @@ async function installMock(page: Page) {
         if (cmd === 'record_ui_evidence') { evidence = args.payload; return; }
         if (cmd === 'plugin:window|set_badge_count') { badges.push(args); return; }
         if (cmd === 'runner_request') {
+          const orchestrationReply = (window as any).orchestrationFixture.rpc(args, status);
+          if (orchestrationReply) return orchestrationReply;
           if (args.op === 'telemetry') return { ok: true, result: {} };
           if (args.op === 'status') return { ok: true, result: status() };
           if (args.op === 'events') return { ok: true, result: {

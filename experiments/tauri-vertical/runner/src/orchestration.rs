@@ -1,0 +1,341 @@
+//! Only the runner may commit a native decision. Neither the socket token nor
+//! any field supplied by a webview is evidence of human confirmation.
+use crate::{native_sessions::{self,Binding},orchestration_store as store};
+use serde_json::Value;
+use anyhow::{Context,Result,ensure};
+use rusqlite::Connection;
+use std::{collections::{HashMap,HashSet},ffi::CString,fs::File,os::unix::{ffi::OsStrExt,fs::MetadataExt,io::{AsRawFd,FromRawFd}},path::{Path,Component}};
+
+/// Keep the descriptor alive through admission. A future launcher must use
+/// fchdir on this descriptor in the child, never reopen the displayed path.
+pub struct Directory(File);
+impl Directory {
+    pub fn open(root:&Path, requested:&Path)->Result<Self>{
+        ensure!(root.is_absolute() && root.canonicalize()? == root,"Carpeta original no canónica");
+        let root_dir=Self(File::open("/")?).descend(root.components().skip(1))?;
+        root_dir.beneath(root,requested)
+    }
+
+    fn beneath(self,root:&Path,requested:&Path)->Result<Self>{
+        let relative=if requested.is_absolute(){requested.strip_prefix(root).context("Fuera de la carpeta autorizada")?}else{requested};
+        self.descend(relative.components())
+    }
+
+    fn descend<'a>(self,parts:impl Iterator<Item=Component<'a>>)->Result<Self>{
+        let mut dir=self.0;
+        for part in parts {
+            let name=match part {
+                Component::CurDir=>continue,
+                Component::Normal(n)=>CString::new(n.as_bytes())?,
+                _=>anyhow::bail!("Ruta no permitida")
+            };
+            // SAFETY: both arguments live across openat. A successful call
+            // returns a fresh owned fd, even if the path is replaced later.
+            let fd=unsafe{libc::openat(dir.as_raw_fd(),name.as_ptr(),libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC|libc::O_RDONLY)};
+            if fd<0 {return Err(std::io::Error::last_os_error().into());}
+            dir=unsafe{File::from_raw_fd(fd)};
+        }
+        Ok(Self(dir))
+    }
+    pub fn identity(&self)->Result<(i64,i64)>{
+        let m=self.0.metadata()?;
+        Ok((m.dev() as i64,m.ino() as i64))
+    }
+}
+
+// Scoped to a runner generation. Never acquire DB, authority or lifecycle
+// locks while holding this state. Status can read it even on a cache hit.
+#[derive(Default)]
+pub struct Admissions {
+    bindings: HashMap<String,Binding>,
+    children: HashMap<String,Value>,
+    history: Vec<Value>,
+    links: Vec<Value>,
+    pub revision: u64,
+}
+
+impl Admissions {
+    // Observe external edits without trusting persisted epochs as a clock.
+    pub fn observe(&mut self,db:&Connection)->Result<()>{
+        let history=store::history(db)?;
+        let links=store::links(db)?;
+        if history!=self.history || links!=self.links {
+            self.revision+=1;
+            self.history=history;
+            self.links=links;
+        }
+        Ok(())
+    }
+
+    fn binding(&self,profile:&Path,id:&str)->Result<Option<Binding>>{
+        match self.bindings.get(id) {
+            Some(binding)=>Ok(Some(binding.clone())),
+            None=>native_sessions::load(profile,id),
+        }
+    }
+
+    pub fn tree(&mut self,db:&Connection,profile:&Path)->Result<(Vec<Value>,Vec<Value>,u64)>{
+        self.observe(db)?;
+        let mut roots=self.history.clone();
+        let mut children=self.links.clone();
+        inherit_native(db,profile,&mut roots,false,self)?;
+        inherit_native(db,profile,&mut children,true,self)?;
+        for pinned in self.children.values() {
+            if let Some(row)=children.iter_mut().find(|row|row["id"]==pinned["id"]) {
+                *row=pinned.clone();
+            } else {
+                children.push(pinned.clone());
+            }
+        }
+        Ok((roots,children,self.revision))
+    }
+
+    // Called before spawn. Pin the exact reservation passed to the CLI and
+    // its entire chain, including sources from an earlier runner generation.
+    pub fn admit(&mut self,db:&Connection,profile:&Path,id:&str,binding:Option<&Binding>)->Result<()>{
+        if let Some(first)=binding {
+            let mut key=id.to_owned();
+            let mut seen=HashSet::new();
+            let mut chain=Vec::new();
+            loop {
+                ensure!(seen.insert(key.clone()),"Ciclo de reanudación");
+                let current=native_sessions::load(profile,&key)?.context("Falta la reserva nativa")?;
+                ensure!(current.provider==first.provider && current.conversation_id.eq_ignore_ascii_case(&first.conversation_id)
+                    && (key!=id || &current==first) && self.bindings.get(&key).is_none_or(|old|old==&current),
+                    "Cambió la identidad nativa");
+                let next=current.resumed_from.clone();
+                chain.push((key,current));
+                let Some(source)=next else {break};
+                key=source;
+            }
+            self.bindings.extend(chain);
+        }
+        let mut rows=store::links(db)?;
+        if binding.is_some(){inherit_native(db,profile,&mut rows,true,self)?;}
+        if let Some(child)=rows.into_iter().find(|row|row["id"]==id) {
+            if let Some(previous)=self.children.get(id) {
+                ensure!(previous==&child,"Cambió el parentesco de la sesión");
+            } else {
+                self.children.insert(id.to_owned(),child);
+                self.revision+=1;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn verify(&self,profile:&Path,id:&str,claude:bool)->Result<()>{
+        ensure!(!self.children.contains_key(id),"Una hija no puede orquestar");
+        if claude {
+            let mut key=id;
+            loop {
+                let expected=self.bindings.get(key).context("Falta la identidad admitida")?;
+                ensure!(native_sessions::load(profile,key)?.as_ref()==Some(expected),"Cambió la identidad nativa");
+                let Some(source)=expected.resumed_from.as_deref() else {break};
+                key=source;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn children(db:&Connection,profile:&Path)->Result<Vec<Value>> {
+    let mut rows=store::links(db)?;
+    inherit_native(db,profile,&mut rows,true,&Admissions::default())?;
+    Ok(rows)
+}
+
+// A resumed root inherits only a hint. An explicit decision for its local ID
+// takes precedence. Children always inherit the restriction, even after revoke.
+fn inherit_native(db:&Connection,profile:&Path,rows:&mut Vec<serde_json::Value>,child:bool,admitted:&Admissions)->Result<()> {
+    if rows.is_empty(){return Ok(())}
+    let mut direct=HashMap::new();
+    let mut conversations=HashMap::new();
+    for row in rows.iter() {
+        let id=row["id"].as_str().unwrap();
+        direct.insert(id.to_owned(),row.clone());
+        if let Some(binding)=admitted.binding(profile,id)? {
+            conversations.insert(binding.conversation_id.to_ascii_lowercase(),row.clone());
+        }
+    }
+    let mut unrelated=HashSet::new();
+    let mut stmt=db.prepare("SELECT id,cwd FROM sessions WHERE kind='claude' ORDER BY rowid")?;
+    for pair in stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?)))? {
+        let (id,cwd)=pair?;
+        if direct.contains_key(&id){continue}
+        let mut cursor=id.clone();
+        let mut seen=HashSet::new();
+        loop {
+            if unrelated.contains(&cursor) {break}
+            ensure!(seen.insert(cursor.clone()),"Ciclo de reanudación");
+            let Some(binding)=admitted.binding(profile,&cursor)? else {break};
+            let source=binding.resumed_from;
+            if let Some(parent)=source.as_ref().and_then(|s|direct.get(s))
+                .or_else(||conversations.get(&binding.conversation_id.to_ascii_lowercase())) {
+                if !child && parent["requiresConfirmation"]!=true {break}
+                let mut alias=parent.clone();
+                alias["id"]=serde_json::json!(id);
+                alias[if child {"canonicalCwd"} else {"rootCwd"}]=serde_json::json!(cwd);
+                direct.insert(id.clone(),alias.clone());
+                rows.push(alias);
+                break
+            }
+            let Some(next)=source else {break};
+            cursor=next;
+        }
+        if !direct.contains_key(&id) {unrelated.extend(seen);}
+    }
+    Ok(())
+}
+
+#[derive(PartialEq,Eq)]
+pub struct Decision {
+    id:String, provider:String, cwd:String, max:usize, identity:(i64,i64)
+}
+impl Decision {
+    pub fn prepare(db:&Connection,profile:&Path,id:&str,max:usize,limit:usize)->Result<(Self,Directory)>{
+        // A persisted link is sufficient to deny, before any native profile I/O.
+        let mut links=store::links(db)?;
+        let direct=links.len();
+        ensure!(!links.iter().any(|c|c["id"]==id),"Una hija no puede orquestar");
+        inherit_native(db,profile,&mut links,true,&Admissions::default())?;
+        ensure!(!links[direct..].iter().any(|c|c["id"]==id),"Una hija no puede orquestar");
+        ensure!(max>0 && max<limit && limit<=8,"La cuota debe dejar una plaza para el padre");
+        let (provider,cwd):(String,String)=db.query_row("SELECT kind,cwd FROM sessions WHERE id=? AND status='running' AND kind IN ('claude','codex')",[id],|r|Ok((r.get(0)?,r.get(1)?))).context("Se necesita una sesión de agente activa")?;
+        ensure!(!cwd.chars().any(|c|c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{2028}'|'\u{2029}')),"Carpeta no representable");
+        let dir=Directory::open(Path::new(&cwd),Path::new("."))?;
+        Ok((Self{id:id.into(),provider,cwd,max,identity:dir.identity()?},dir))
+    }
+
+    pub fn confirm(self, #[cfg(test)] dialog:&dyn Fn(&str)->Result<(bool,std::time::Duration)>)->Result<Confirmed>{
+        let message=format!("Sesión {}\nProveedor {}\nMáximo de hijas {}\nCarpeta y subcarpetas\n{}",self.id,self.provider,self.max,self.cwd);
+        #[cfg(not(test))]
+        let start=std::time::Instant::now();
+        #[cfg(test)]
+        let (accepted,elapsed)=dialog(&message)?;
+        #[cfg(not(test))]
+        let (accepted,elapsed)=(native_confirmation(&message),start.elapsed());
+        ensure!(accepted && elapsed.as_secs()<45,"Autorización cancelada");
+        Ok(Confirmed(self))
+    }
+}
+
+pub struct Confirmed(Decision);
+impl Confirmed {
+    pub fn record(&self,db:&Connection,profile:&Path,limit:usize)->Result<()>{
+        let d=&self.0;
+        let (current,_dir)=Decision::prepare(db,profile,&d.id,d.max,limit)?;
+        ensure!(*d==current,"Cambió la autorización o la carpeta");
+        store::grant(db,&d.id,&d.cwd,d.max,d.identity)
+    }
+}
+
+// Only this runner owns the epochs. SQLite cannot mint, restore or widen a grant.
+#[derive(Default)]
+pub struct Authority {
+    epochs:HashMap<String,u64>,
+    active:HashMap<String,ProcessGrant>,
+}
+
+#[derive(PartialEq,Eq)]
+pub struct ProcessGrant {
+    decision:Decision,
+    generation:String,
+    epoch:u64,
+}
+
+impl Authority {
+    pub fn sessions(&self)->impl Iterator<Item=&str> { self.active.keys().map(String::as_str) }
+
+    pub fn epoch(&self,id:&str)->u64 { self.epochs.get(id).copied().unwrap_or_default() }
+
+    pub fn is_active(&self,id:&str)->bool { self.active.contains_key(id) }
+
+    /// Drops an active grant that no longer matches the session as observed now
+    /// (gone, or another generation). Touches nothing without an active grant,
+    /// so a pending confirmation is not cancelled by a mere observation.
+    pub fn drop_stale(&mut self,id:&str,observed:Option<&str>)->bool {
+        let stale=self.active.get(id).is_some_and(|g|observed!=Some(g.generation.as_str()));
+        stale && self.revoke(id)
+    }
+
+    pub fn revoke(&mut self,id:&str)->bool {
+        *self.epochs.entry(id.into()).or_default()+=1;
+        self.active.remove(id).is_some()
+    }
+
+    pub fn publish(&mut self,confirmed:Confirmed,generation:&str){
+        let decision=confirmed.0;
+        let id=decision.id.clone();
+        self.revoke(&id);
+        let epoch=self.epoch(&id);
+        self.active.insert(id,ProcessGrant{decision,generation:generation.into(),epoch});
+    }
+
+    pub fn current(&self,id:&str,generation:&str)->Result<&ProcessGrant>{
+        self.active.get(id).filter(|g|g.generation==generation && g.epoch==self.epoch(id))
+            .context("Autorización caducada")
+    }
+}
+
+impl ProcessGrant {
+    pub fn scope(&self)->(&str,&str,usize){
+        (&self.decision.provider,&self.decision.cwd,self.decision.max)
+    }
+
+    /// Borrow from Authority::current under admission and live custody.
+    #[allow(dead_code)] // No launch channel until v2.
+    pub fn directory(&self,db:&Connection,profile:&Path,requested:&Path,limit:usize)->Result<Directory>{
+        let d=&self.decision;
+        let (current,root)=Decision::prepare(db,profile,&d.id,d.max,limit)?;
+        ensure!(*d==current,"Cambió la carpeta autorizada");
+        let live=db.prepare("SELECT id FROM sessions WHERE status NOT IN ('exited','stopped','failed','interrupted','released')")?
+            .query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
+        let mut occupied=live.len();
+        let mut count=0;
+        for row in children(db,profile)? {
+            let id=row["id"].as_str().unwrap();
+            if !live.contains(id) {
+                if db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?)",[id],|r|r.get::<_,bool>(0))? {continue}
+                occupied+=1;
+            }
+            if row["parentId"]==d.id {count+=1;}
+        }
+        ensure!(occupied<limit && count<d.max,"Cuota agotada");
+        root.beneath(Path::new(&d.cwd),requested)
+    }
+}
+
+#[cfg(all(not(test),not(target_os="macos")))]
+fn native_confirmation(_: &str) -> bool { false }
+
+/// Synchronous system dialog. Only the alternate button grants authority.
+/// Default, escape, timeout, no GUI and API failures all deny.
+#[cfg(all(not(test),target_os="macos"))]
+fn native_confirmation(message: &str) -> bool {
+    use std::{ffi::c_void, ptr::null};
+    type Ref = *const c_void;
+    #[link(name="CoreFoundation",kind="framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithBytes(allocator:Ref, bytes:*const u8, length:isize, encoding:u32, external:u8)->Ref;
+        fn CFRelease(value:Ref);
+        fn CFUserNotificationDisplayAlert(timeout:f64, flags:usize, icon:Ref, sound:Ref,
+            localization:Ref, header:Ref, message:Ref, default:Ref, alternate:Ref, other:Ref,
+            response:*mut usize)->i32;
+    }
+    const UTF8:u32=0x08000100;
+    const CAUTION:usize=2;
+    const ALTERNATE:usize=1;
+    let mut response=usize::MAX;
+    // SAFETY: all byte slices are valid for the duration of creation. The
+    // four retained strings outlive the synchronous call and are released once.
+    unsafe {
+        let strings=["Jauría · ¿Autorizar como orquestadora?",message,"Cancelar","Autorizar"]
+            .map(|s|CFStringCreateWithBytes(null(),s.as_ptr(),s.len() as isize,UTF8,0));
+        let accepted=strings.iter().all(|s|!s.is_null())
+            && CFUserNotificationDisplayAlert(45.0,CAUTION,null(),null(),null(),
+                strings[0],strings[1],strings[2],strings[3],null(),&mut response)==0
+            && response==ALTERNATE;
+        for value in strings { if !value.is_null(){ CFRelease(value); } }
+        accepted
+    }
+}

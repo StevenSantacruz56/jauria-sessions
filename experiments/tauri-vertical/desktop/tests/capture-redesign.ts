@@ -1,3 +1,4 @@
+import { installOrchestration } from './browser/orchestration-fixture.ts';
 /** Synthetic screenshots and PTY measurements of the 1.4 workbench. Real shell,
  * CSS and xterm; synthetic Tauri boundary only (no runner, providers or profiles).
  * Not part of the test globs. From desktop:
@@ -22,6 +23,7 @@ await server.listen();
 const url = server.resolvedUrls!.local[0];
 
 async function install(page: Page) {
+  await installOrchestration(page);
   await page.addInitScript(() => {
     const w = window as any;
     const sessions = [
@@ -63,6 +65,8 @@ async function install(page: Page) {
         return { ok: true, result: structuredClone(result) };
       }
       if (cmd === 'runner_request') {
+        const orchestrationReply = (window as any).orchestrationFixture.rpc(a, status);
+        if (orchestrationReply) return orchestrationReply;
         if (a.op === 'status') return { ok: true, result: status() };
         if (a.op === 'telemetry') return { ok: true, result: { resources: { app: { processes: [{ cpuPercent: 3.2, rssBytes: 412 * 1024 * 1024 }] } } } };
         if (a.op === 'get_settings') return { ok: true, result: status().settings };

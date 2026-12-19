@@ -1,6 +1,7 @@
 //! Storage-only fixtures; the retained legacy task schema initializer is real.
 #![allow(dead_code)]
 #[path = "../src/storage.rs"] mod storage;
+#[path = "../src/orchestration_store.rs"] mod orchestration_store;
 #[path = "../src/codex_store.rs"] mod codex_store;
 #[path = "../src/legacy_tasks.rs"] mod legacy_tasks;
 #[path = "../src/process_custody.rs"] mod process_custody;
@@ -371,7 +372,7 @@ fn storage_v2_known_layout_migrates_and_recounts_markers() -> Result<()> {
         PRAGMA user_version=2;")?;
     drop(db);
     let mut db=Store::open(&path)?;
-    assert_eq!(db.retention()?["schemaVersion"],5);
+    assert_eq!(db.retention()?["schemaVersion"],6);
     assert_eq!(db.retention()?["eventRows"],2);
     assert_eq!(db.retention()?["physicalEventRows"],3);
     assert_eq!(db.retention()?["outputEncodedBytes"],4);
@@ -484,19 +485,19 @@ fn storage_metadata_reservation_allows_both_live_sessions_to_finish() -> Result<
 }
 
 #[test]
-fn storage_v3_to_v5_preserves_limits_counters_rejection_and_private_backup() -> Result<()> {
+fn storage_v3_to_v6_preserves_limits_counters_rejection_and_private_backup() -> Result<()> {
     let tmp=tempfile::tempdir()?;let path=tmp.path().join("v3");
     let mut db=Store::open(&path)?;
     session(&mut db,"old","running")?;db.output("old","old-output")?;
     db.set_test_limits(12345,123,17)?;
     db.0.execute("UPDATE storage_meta SET output_rejected=1",[])?;
     let before=db.retention()?;
-    db.0.execute_batch("UPDATE storage_meta SET output_rejected=1; DROP TABLE verification_runs; DROP TRIGGER storage_insert_guard; DROP TRIGGER storage_update_guard; DROP TRIGGER storage_insert_count; DROP TRIGGER storage_update_count; DROP TRIGGER storage_delete_count; DROP TABLE provider_requests; DROP TABLE model_attempts; DROP TABLE model_turns; DROP TABLE provider_commands; DROP TABLE codex_sessions; PRAGMA user_version=3;")?;
+    db.0.execute_batch("UPDATE storage_meta SET output_rejected=1; DROP TABLE orchestration_links; DROP TABLE orchestration_grants; DROP TABLE verification_runs; DROP TRIGGER storage_insert_guard; DROP TRIGGER storage_update_guard; DROP TRIGGER storage_insert_count; DROP TRIGGER storage_update_count; DROP TRIGGER storage_delete_count; DROP TABLE provider_requests; DROP TABLE model_attempts; DROP TABLE model_turns; DROP TABLE provider_commands; DROP TABLE codex_sessions; PRAGMA user_version=3;")?;
     db.0.execute_batch(include_str!("storage_v3_triggers.sql"))?;
     drop(db);
     let db=Store::open(&path)?;let after=db.retention()?;
-    assert_eq!(after["schemaVersion"],5);
-    let mut expected=before;expected["schemaVersion"]=json!(5);assert_eq!(after,expected);
+    assert_eq!(after["schemaVersion"],6);
+    let mut expected=before;expected["schemaVersion"]=json!(6);assert_eq!(after,expected);
     legacy_tasks::validate_verification_schema(&db.0)?;
     let backups=std::fs::read_dir(tmp.path())?.filter_map(|e|e.ok()).filter(|e|e.file_name().to_string_lossy().starts_with(".storage-backup-")).collect::<Vec<_>>();
     assert_eq!(backups.len(),1);
@@ -1050,5 +1051,39 @@ fn auto_purge_failure_rolls_back() -> Result<()> {
     db.0.execute_batch("DROP TRIGGER fail_auto")?;
     assert!(db.auto_purge_final_output("a", None)?.is_some());
     assert_eq!(meta(&db).0, 0);
+    Ok(())
+}
+
+#[test]
+fn migration_is_atomic_validates_layout_and_preserves_the_v5_backup()->Result<()> {
+    use std::fs;
+    let tmp=tempfile::tempdir()?;
+    let path=tmp.path().join("runner.sqlite");
+    let db=storage::Store::open(&path)?.0;
+    db.execute_batch("DROP TABLE orchestration_links; DROP TABLE orchestration_grants;
+        INSERT INTO sessions(id,title,kind,status,rows,cols) VALUES('old','original','codex','exited',24,80);
+        CREATE TABLE orchestration_links(bad); PRAGMA user_version=5;")?;
+    drop(db);
+    assert!(storage::Store::open(&path).is_err());
+    let db=Connection::open(&path)?;
+    assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0))?,5);
+    assert_eq!(db.query_row("SELECT count(*) FROM sqlite_master WHERE name='orchestration_grants'",[],|r|r.get::<_,i64>(0))?,0);
+    db.execute_batch("DROP TABLE orchestration_links")?;
+    drop(db);
+    let profile=storage::Store::open(&path)?;
+    assert_eq!(profile.retention()?["schemaVersion"],6);
+    assert_eq!(profile.session("old")?.unwrap()["title"],"original");
+    assert!(orchestration_store::history(&profile.0)?.is_empty());
+    assert!(orchestration_store::links(&profile.0)?.is_empty());
+    let mut snapshots=0;
+    for entry in fs::read_dir(tmp.path())?.flatten().filter(|e|e.file_name().to_string_lossy().starts_with(".storage-backup-")){
+        let backup=Connection::open(entry.path().join("before-migration.sqlite"))?;
+        assert_eq!(backup.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0))?,5);
+        snapshots+=1;
+    }
+    assert_eq!(snapshots,2);
+    profile.0.execute_batch("DROP INDEX orchestration_parent")?;
+    drop(profile);
+    assert!(storage::Store::open(&path).is_err());
     Ok(())
 }

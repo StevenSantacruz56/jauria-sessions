@@ -95,6 +95,8 @@ fn rpc_timeout(layout: &Layout, op: &str, args: Value, timeout: Duration) -> Res
 /// Each list must stay within the runner's (rpc_contract_tests checks it).
 fn bridge_fields(op: &str) -> Option<&'static [&'static str]> {
     Some(match op {
+        "orchestration_tree" => &[],
+        "orchestration_set" => &["id","generation","enabled","maxChildren"],
         "status" | "telemetry" | "refresh_quotas" | "get_settings" => &[],
         // settingsVersion 2 adds pulsoAutoAccess; settingsVersion 1 sends only the limit.
         "set_settings" => &["maxConcurrentSessions","pulsoAutoAccess"],
@@ -132,6 +134,7 @@ fn validate(op: &str, args: &Value) -> Result<()> {
         let id = args["id"].as_str().ok_or("Falta id")?;
         if id.is_empty() || id.len() > 80 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { return Err("ID inválido".into()); }
     }
+    if op=="orchestration_set" { rpc_contract::orchestration_args(args)?; }
     if op == "set_settings" && args["maxConcurrentSessions"].as_u64().is_none_or(|n| !(1..=8).contains(&n)) {
         return Err("El límite de sesiones debe ser un entero entre 1 y 8".into());
     }
@@ -249,7 +252,7 @@ async fn runner_request(op: String, args: Value, state: tauri::State<'_, Bridge>
         sample["webEngine"]=discovery.get("helpersStatus").cloned().unwrap_or(json!("unavailable"));
         sample["discovery"]=discovery;Some(sample)
     }else{None};
-        if matches!(op.as_str(),"start_codex"|"codex_resume"|"resume_native"|"stop") { rpc_timeout(&layout,&op,args,Duration::from_secs(60)) }
+        if matches!(op.as_str(),"orchestration_set"|"start_codex"|"codex_resume"|"resume_native"|"stop") { rpc_timeout(&layout,&op,args,Duration::from_secs(60)) }
         else {
             let mut response=rpc(&layout,&op,args)?;
             if let Some(mut metrics)=app_metrics {
@@ -804,7 +807,7 @@ mod tests {
 /// tests/rpc-contract.test.ts keeps in sync with the client sources) must pass
 /// the bridge validation and the runner allowlist. A bridge allowlist narrower
 /// than the runner's broke Configuración in 1.3.3 without any test noticing.
-#[cfg(test)]
+#[allow(dead_code)]
 #[path = "../../../runner/src/rpc_contract.rs"]
 mod rpc_contract;
 #[cfg(test)]
@@ -849,7 +852,22 @@ mod rpc_contract_tests {
             for key in args.as_object().unwrap().keys() {
                 assert!(allowed.contains(&key.as_str()), "runner rejects {op}.{key}");
             }
+            if op == "orchestration_set" { rpc_contract::orchestration_args(&args).unwrap(); }
             if op == "set_settings" { rpc_contract::settings_args(&args).unwrap_or_else(|e| panic!("runner {args}: {e}")); }
+        }
+    }
+    #[test]
+    fn orchestration_does_not_trust_confirmation_or_agent_claims() {
+        let valid=json!({"id":"parent","enabled":true,"generation":"r:2","maxChildren":2});
+        assert!(validate("orchestration_set",&valid).is_ok());
+        for (field,value) in [("parentId",json!("other")),("nativeConfirmed",json!(true)),("enabled",json!(1)),
+            ("generation",json!(null)),("maxChildren",json!(8)),("maxChildren",json!(0))] {
+            let mut args=valid.clone();
+            args[field]=value;
+            assert!(validate("orchestration_set",&args).is_err());
+        }
+        for op in ["orchestration_launch","orchestration_children","orchestration_receipt"] {
+            assert!(bridge_fields(op).is_none() && rpc_contract::allowed_args(op).is_none());
         }
     }
     #[test]
@@ -862,7 +880,7 @@ mod rpc_contract_tests {
     }
     #[test]
     fn bridge_never_accepts_a_key_the_runner_rejects() {
-        let ops = ["status","telemetry","refresh_quotas","get_settings","set_settings","rename_session","native_binding","resume_native","purge_history","compact_history",
+        let ops = ["orchestration_set","orchestration_tree","status","telemetry","refresh_quotas","get_settings","set_settings","rename_session","native_binding","resume_native","purge_history","compact_history",
             "start_codex","codex_state","codex_request","codex_resume","codex_turn","codex_command","codex_interrupt","codex_permission","start","input","resize","stop","interrupt","events","session_events","history_usage","terminal_live","mark_seen"];
         for op in ops {
             let runner = rpc_contract::allowed_args(op).unwrap_or_else(|| panic!("runner does not know {op}"));

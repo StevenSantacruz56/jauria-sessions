@@ -82,3 +82,8 @@ export function rememberRecentFolder(storage: Pick<Storage, 'getItem' | 'setItem
 export function folderLabel(folder: string, home: string | null): string {
   return home && (folder === home || folder.startsWith(`${home}/`)) ? `~${folder.slice(home.length)}` : folder;
 }
+
+/** La sesión padre también ocupa una plaza. Crear una sesión nunca concede permisos. */
+export function defaultChildQuota(limit: number) {
+  return Number.isInteger(limit) && limit >= 2 && limit <= 8 ? Math.min(2, limit - 1) : 0;
+}
