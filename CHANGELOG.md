@@ -4,6 +4,10 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 ## [Unreleased]
 
+### Recuperación con contexto local
+
+- Interrumpidas e Historial muestran proveedor, carpeta, causa de cierre y si se puede continuar la conversación. «Ver extracto local» muestra hasta 12 líneas y 1200 caracteres de la salida disponible. Si falta la identidad o el runner no admite la continuación, se puede empezar de nuevo sin reenviar texto.
+
 ### Navegación por decisiones
 
 - ⌘⇧J y la paleta recorren las sesiones con decisiones pendientes en el orden de la bandeja, una vez por vuelta. Al elegir una sesión visible en Dividir, enfocan su panel; navegar no ejecuta «Marcar visto» ni envía entrada al agente.

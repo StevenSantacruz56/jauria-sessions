@@ -54,7 +54,9 @@ export function lifecycleLabel(status: string): string {
  */
 export type EndDetail = { [key: string]: unknown } | null | undefined;
 export function ranBeforeFailing(detail: EndDetail): boolean {
-  return !!detail && (typeof detail.exitCode === 'number' || detail.outputNotRetained === true);
+  const wait = detail?.waitResult as EndDetail;
+  return Number.isSafeInteger(detail?.exitCode) || Number.isSafeInteger(wait?.exitCode) ||
+    detail?.signaled === true || wait?.signaled === true || detail?.outputNotRetained === true;
 }
 
 /** The runner's own cause of an `interrupted` (runner 1.4.3 writes `shutdown`); anything else is the generic one. */
@@ -70,7 +72,7 @@ export function interruptionDetail(status: string, detail?: EndDetail): string {
       const cause = interruptionCause(detail);
       return cause === 'shutdown' ? 'Interrumpida por apagado del runner (al reiniciar o actualizar Jauría)'
         : cause === 'crash' ? 'El runner se cerró inesperadamente y el proceso ya no existe'
-        : 'El runner se reinició y el proceso ya no existe';
+        : 'Interrupción con causa sin confirmar';
     }
     case 'failed': return !ranBeforeFailing(detail) ? 'No se inició'
       : detail!.outputNotRetained === true ? 'Se detuvo y su último tramo de salida no quedó guardado' : 'Terminó con un error';
@@ -95,7 +97,14 @@ export function endCause(status: string, detail?: EndDetail): string {
       return code === null ? 'Terminó por su cuenta' : code === 0 ? 'Terminó por su cuenta (código 0)' : `Terminó con error (código ${code})`;
     case 'stopped': return 'Se detuvo desde Jauría (Terminar o apagado del runner)';
     case 'released': return 'Se liberó la plaza';
-    case 'interrupted': case 'failed': return interruptionDetail(status, detail);
+    case 'failed': {
+      if (detail?.fault === true && detail.waitConfirmed === true) return 'Falló la conexión con el proveedor';
+      if (!ranBeforeFailing(detail) && !detail?.reason) return 'Fallo con causa sin confirmar';
+      const reason = interruptionDetail(status, detail);
+      if (signaled) return 'Terminó por una señal' + (detail?.outputNotRetained ? ' · último tramo sin guardar' : '');
+      return code === null ? reason : `${reason} (código ${code})`;
+    }
+    case 'interrupted': return interruptionDetail(status, detail);
     default: return '';
   }
 }
@@ -118,37 +127,60 @@ export type ContinuationSession = {
   transport?: string;
   pid?: number;
   detail?: EndDetail;
-  codex?: { nativeThreadId: string | null } | null;
+  codex?: { generation?: number; nativeThreadId: string | null } | null;
 };
-/** What the recovery offers: continue the same conversation, or a new session in the same folder. */
-export type Continuation = { action: 'continue' | 'restart'; note: string };
+export type Identity = 'unknown' | 'none' | 'present' | 'unverified';
+export type Continuation = { action: 'continue' | 'restart' | 'check' | 'blocked'; note: string };
 
-/**
- * The one recovery rule (plan C.4). `binding` is what `native_binding` said
- * about a Claude session: 'present' (a registered identity), 'none', or
- * 'unknown' while it is not read yet (the action is offered and the runner
- * has the last word).
- */
-export function continuation(session: ContinuationSession, caps: { nativeResume: boolean }, binding: 'unknown' | 'none' | 'present' = 'unknown'): Continuation {
-  // The card already says why it ended; the note only says what the action does.
+export function claudeIdentity(binding: unknown): Identity {
+  if (binding === null) return 'none';
+  const value = binding as { provider?: unknown; conversationId?: unknown } | undefined;
+  return value?.provider === 'claude' && validId(value.conversationId) && value.conversationId.trim() ? 'present' : 'unverified';
+}
+
+/** A thread alone does not prove the native turn required by codex_resume. */
+export function continuation(session: ContinuationSession, caps: { nativeResume: boolean; codex?: boolean }, identity: Identity = 'unknown'): Continuation {
+  if (!processClosed(session.status)) return { action: 'blocked', note: 'Cierre del proceso sin confirmar.' };
   const fresh: Continuation = { action: 'restart', note: 'Se abre una sesión nueva en la misma carpeta.' };
-  // A failure after running is recovered like any other interruption of that kind of session.
+  const unknown: Continuation = { action: 'restart', note: 'Identidad o continuación sin confirmar.' };
+  const checking: Continuation = { action: 'check', note: 'Comprobando la identidad de la conversación…' };
   const unstarted = session.status === 'failed' && !ranBeforeFailing(session.detail);
   if (session.transport === 'app-server') {
+    if (session.kind !== 'codex') return unknown;
     if (session.status === 'failed') return fresh;
-    return session.codex?.nativeThreadId
-      ? { action: 'continue', note: 'Continúa el mismo hilo de Codex.' }
-      : { action: 'restart', note: 'Esta conversación de Codex no tiene turnos registrados para continuar.' };
+    const thread = session.codex;
+    if (!caps.codex || !thread || !Number.isSafeInteger(thread.generation) || (thread.generation ?? 0) < 1) return unknown;
+    if (!validId(thread.nativeThreadId) || !thread.nativeThreadId.trim() || identity === 'none')
+      return { action: 'restart', note: 'Sin hilo o turnos nativos registrados para continuar.' };
+    if (identity === 'unknown') return checking;
+    return identity === 'present' ? { action: 'continue', note: 'Hilo de Codex y turnos nativos confirmados.' } : unknown;
   }
   if (session.kind === 'claude') {
-    if (unstarted || session.pid === undefined || session.pid === null) return fresh;
-    if (!caps.nativeResume) return { action: 'restart', note: 'Este runner no permite continuar conversaciones; reinícialo para hacerlo.' };
-    if (binding === 'none') return { action: 'restart', note: 'No se registró la identidad de la conversación.' };
-    return { action: 'continue', note: 'Abre una sesión nueva con la misma conversación de Claude Code.' };
+    if (unstarted || !Number.isSafeInteger(session.pid) || (session.pid ?? 0) < 1) return fresh;
+    if (!caps.nativeResume) return { action: 'restart', note: 'Identidad sin confirmar. Este runner no permite continuar conversaciones.' };
+    if (identity === 'none') return { action: 'restart', note: 'No se registró la identidad de la conversación.' };
+    if (identity === 'unknown') return checking;
+    return identity === 'present' ? { action: 'continue', note: 'Identidad registrada. Se abre la misma conversación de Claude Code en otra sesión.' } : unknown;
   }
   if (unstarted) return fresh;
   if (session.kind === 'codex') return { action: 'restart', note: 'Codex en terminal no permite continuar la conversación.' };
   return { action: 'restart', note: 'Una terminal no guarda la conversación; se abre otra en la misma carpeta.' };
+}
+
+/**
+ * resume_native is idempotent by destination id. A lost response keeps the same
+ * id for the next explicit attempt. A confirmed row, even failed, spends it.
+ */
+export async function resumeClaude<T extends { id: string }>(
+  attempts: Map<string, string>, sourceId: string, allocate: () => string,
+  send: (id: string) => Promise<T>,
+): Promise<T> {
+  const id = attempts.get(sourceId) ?? allocate();
+  attempts.set(sourceId, id);
+  const session = await send(id);
+  if (session.id !== id) throw new Error('El runner no confirmó la sesión solicitada.');
+  if (attempts.get(sourceId) === id) attempts.delete(sourceId);
+  return session;
 }
 
 /** Most recent first. The runner lists oldest first and gives no dates (1.3.x and 1.4.0). */

@@ -1,7 +1,7 @@
 /** Reading a session's saved history (1.4.4): page validity, which errors are retried, the tail answer and its line. Pure. */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { historyPageLimit, historyProgress, historyTailBytes, loadAllColumn, mebibytes, omittedLine, parseTailStart, tailOmits, transientHistoryError, validArchivePage } from '../src/history-replay.ts';
+import { historyExcerpt, historyPageLimit, historyProgress, historyTailBytes, loadAllColumn, mebibytes, omittedLine, parseTailStart, tailOmits, transientHistoryError, validArchivePage } from '../src/history-replay.ts';
 import { TerminalStreamCursor, type TerminalFrame } from '../src/terminal-stream.ts';
 
 test('pages stay within the bridge and runner limits; the tail size is within the bridge range', () => {
@@ -61,4 +61,14 @@ test('a tail replay starts at a later frame without a hole; a later jump is stil
   assert.deepEqual(painted, [500, 501]); assert.equal(gaps, 0); assert.equal(cursor.desynchronized, false);
   await cursor.consume('g', [out(510)], consumer);
   assert.equal(gaps, 1, 'only the first frame of the tail is expected');
+});
+
+test('local excerpt bounds rows scanned and displayed, preserves order and strips controls', () => {
+  const rows = Array.from({ length: 18 }, (_, i) => String(18 - i));
+  assert.equal(historyExcerpt(['', '', ...rows]), rows.slice(0, 12).reverse().join('\n'));
+  assert.equal(historyExcerpt(['😀' + 'a'.repeat(1199)]), 'a'.repeat(1199));
+  assert.equal(historyExcerpt(['abc\x00\u202edef', '<html>']), '<html>\nabcdef');
+  assert.equal(historyExcerpt([]), '');
+  function *empty() { for (let i = 0; i < 256; i++) yield ''; throw Error('unbounded scan'); }
+  assert.equal(historyExcerpt(empty()), '');
 });

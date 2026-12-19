@@ -40,7 +40,9 @@ function summary(v: unknown, id: string): Summary {
   if (s.sessionId !== id || !Number.isSafeInteger(s.generation) || Number(s.generation) < 1 || !statesAllowed.has(str(s.status)) || !Array.isArray(s.turns) || !s.turns.every(validTurn) || !Array.isArray(s.requests) || !s.requests.every(r => validTurn(r) && !!str(obj(r).id) && !!str(obj(r).method))) throw new Error('Estado Codex inválido.');
   return s as Summary;
 }
-export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm: Rpc): {
+export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm: Rpc, recoveryChanged?: () => void): {
+  recovery(generation?: number, thread?: string | null, status?: string): 'unknown' | 'none' | 'present' | 'unverified';
+  recentRows(id: string): Iterable<string>;
   select(session: CodexSession | null, seen?: readonly string[]): void; applyEvent(event: CodexEvent): void; saveDraft(id:string):unknown;restoreDraft(id:string,value:unknown):void; dispose(): void;
 } {
   const root = el('section', '', 'codex-conversation'); root.setAttribute('aria-label', 'Conversación Codex'); root.hidden = true;
@@ -118,7 +120,7 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
       for (const id of s.requestErrors.keys()) if (!liveIds.has(id)) s.requestErrors.delete(id);
       accept(s);
     } catch { if (active(s) && token === epoch) { s.online = false; s.error = 'Sin conexión confirmada con el runner. Se conserva el borrador; no se reenvía ningún mensaje.'; } }
-    finally { reading = false; if (!disposed) { paint(); schedule(); } }
+    finally { reading = false; if (!disposed) { paint(); schedule(); recoveryChanged?.(); } }
   }
   function entry(s: State, value: Entry): void {
     value.key = clipped(value.key, 2048);
@@ -155,7 +157,7 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
     // Only on change: WebKit drops a click whose text node a repaint replaced between press and release.
     const stopLabel = live && (live.status === 'cancel_requested' || s.stopIntent === live.turnId) ? 'Cancelación solicitada' : 'Cancelar turno';
     if (stopButton.textContent !== stopLabel) stopButton.textContent = stopLabel;
-    resumeButton.hidden = !v || !['closed', 'interrupted'].includes(v.status);
+    resumeButton.hidden = (!!recoveryChanged && v?.connectionStatus !== 'running') || !v || !['closed', 'interrupted'].includes(v.status);
     resumeButton.disabled = !s.online || s.busy || !!s.pending || s.resumeIntent || !v?.hasNativeTurns || v.connectionStatus==='needs_attention';
     sendButton.disabled = !s.online || s.busy || !!s.pending || v?.status !== 'idle' || v?.acceptingTurns===false || !v?.nativeThreadId || (v?.connectionStatus!==undefined && v.connectionStatus!=='running') || !s.draft.trim();
     retryButton.hidden = !s.pending; retryButton.disabled = !s.online || s.busy;
@@ -273,6 +275,21 @@ export function mountCodexConversation(host: HTMLElement, request: Rpc, confirm:
   input.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.isComposing && !composing && e.keyCode !== 229) { e.preventDefault(); if (current) void submit(current); } });
   form.addEventListener('submit', e => { e.preventDefault(); if (current && !composing) void submit(current); });
   return {
+    recovery(generation, thread, status) {
+      const s = current, v = s?.summary;
+      if (!s || (!v && !s.error)) return 'unknown';
+      if (!s.online || !v || v.generation !== generation || v.nativeThreadId !== thread ||
+          v.connectionStatus !== status || !['closed', 'interrupted'].includes(v.status) ||
+          s.pending || s.busy || s.resumeIntent || v.requests.length || v.hasMoreRequests) return 'unverified';
+      return v.hasNativeTurns === true ? 'present' : v.hasNativeTurns === false ? 'none' : 'unverified';
+    },
+    *recentRows(id) {
+      const s = cache.get(id);
+      if (!s) return;
+      for (const entry of [...s.entries.values()].reverse()) {
+        yield* entry.body.slice(-1200).split('\n').reverse();
+      }
+    },
     saveDraft(id){const s=cache.get(id);return s?{draft:s.draft,pending:s.pending?{...s.pending}:null}:null;},
     restoreDraft(id,value){const v=obj(value);const s=state(id);if(typeof v.draft==='string')s.draft=v.draft.slice(0,120000);const p=obj(v.pending);if(p.id===id && ['commandId','turnId','attemptId','prompt'].every(k=>typeof p[k]==='string') && Number.isSafeInteger(p.generation) && Number(p.generation)>0)s.pending=p as unknown as Submission;},
     select(session, seen = []) {

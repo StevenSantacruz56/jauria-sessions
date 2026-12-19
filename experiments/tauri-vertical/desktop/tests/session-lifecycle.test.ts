@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFile } from 'node:fs/promises';
-import { CLOSED, category, categoryLabel, continuation, dismissedKey, dismissedLimit, endCause, interruptionCause, interruptionDetail, isClosed, lifecycleIncident, lifecycleLabel, orderRecent, processClosed, readDismissed, saveDismissed, withDismissed } from '../src/session-lifecycle.ts';
+import { CLOSED, category, categoryLabel, claudeIdentity, resumeClaude, continuation, dismissedKey, dismissedLimit, endCause, interruptionCause, interruptionDetail, isClosed, lifecycleIncident, lifecycleLabel, orderRecent, processClosed, readDismissed, saveDismissed, withDismissed } from '../src/session-lifecycle.ts';
 
 test('every runner state has one of four categories; unknown states are Sin confirmar', () => {
   const expected: Record<string, string> = {
@@ -19,12 +19,12 @@ test('labels: four words, «Abriendo» while it starts, and the reason of an int
   assert.deepEqual((['open', 'unconfirmed', 'interrupted', 'ended'] as const).map(categoryLabel), ['Abierta', 'Sin confirmar — ocupa plaza', 'Interrumpida', 'Terminada']);
   const labels: Record<string, string> = { starting: 'Abriendo', running: 'Abierta', exited: 'Terminada', stopped: 'Terminada', released: 'Terminada', failed: 'Interrumpida', interrupted: 'Interrumpida', needs_attention: 'Sin confirmar — ocupa plaza', odd: 'Sin confirmar — ocupa plaza' };
   for (const [status, label] of Object.entries(labels)) assert.equal(lifecycleLabel(status), label, status);
-  assert.equal(interruptionDetail('interrupted'), 'El runner se reinició y el proceso ya no existe');
+  assert.equal(interruptionDetail('interrupted'), 'Interrupción con causa sin confirmar');
   assert.equal(interruptionDetail('failed'), 'No se inició');
   assert.equal(interruptionDetail('failed', { reason: 'spawn' }), 'No se inició');
   assert.equal(interruptionDetail('failed', { exitCode: 1 }), 'Terminó con un error', 'it ran: never «No se inició»');
   assert.equal(interruptionDetail('failed', { exitCode: 1, outputNotRetained: true }), 'Se detuvo y su último tramo de salida no quedó guardado');
-  assert.equal(interruptionDetail('interrupted', { exitCode: 1 }), 'El runner se reinició y el proceso ya no existe');
+  assert.equal(interruptionDetail('interrupted', { exitCode: 1 }), 'Interrupción con causa sin confirmar');
   assert.equal(interruptionDetail('released'), '', '1.4.4: a freed slot is Terminada, its cause is in endCause');
   assert.equal(interruptionDetail('exited'), '');
 });
@@ -35,7 +35,7 @@ test('1.4.4: the runner\'s shutdown is its own cause of an Interrumpida, without
   for (const detail of [undefined, null, {}, { cause: 'user' }, { cause: 1 }]) assert.equal(interruptionCause(detail), null);
   assert.equal(interruptionDetail('interrupted', { cause: 'shutdown', exitCode: 1, signaled: true }), 'Interrumpida por apagado del runner (al reiniciar o actualizar Jauría)');
   assert.equal(interruptionDetail('interrupted', { cause: 'crash' }), 'El runner se cerró inesperadamente y el proceso ya no existe');
-  assert.equal(interruptionDetail('interrupted', { cause: 'future' }), 'El runner se reinició y el proceso ya no existe', 'an unknown cause reads as the generic one');
+  assert.equal(interruptionDetail('interrupted', { cause: 'future' }), 'Interrupción con causa sin confirmar', 'an unknown cause reads as the generic one');
   assert.equal(category('interrupted'), 'interrupted');
   assert.equal(lifecycleIncident('interrupted', { cause: 'shutdown' }), false, 'it waits in Interrumpidas, no bell');
   assert.equal(lifecycleIncident('interrupted', { cause: 'crash' }), true);
@@ -48,7 +48,7 @@ test('1.4.4: the runner\'s shutdown is its own cause of an Interrumpida, without
   assert.equal(endCause(structured.status, structured.detail), 'Interrumpida por apagado del runner (al reiniciar o actualizar Jauría)');
   assert.equal(lifecycleIncident(structured.status, structured.detail), false);
   assert.equal(category(structured.status), 'interrupted');
-  assert.equal(continuation({ ...structured, codex: { nativeThreadId: 't' } }, { nativeResume: true }).action, 'continue', 'with turns: Continuar conversación');
+  assert.equal(continuation({ ...structured, codex: { nativeThreadId: 't', generation: 1 } }, { nativeResume: true, codex: true }, 'present').action, 'continue', 'with turns: Continuar conversación');
   assert.equal(continuation({ ...structured, codex: { nativeThreadId: null } }, { nativeResume: true }).action, 'restart');
 });
 
@@ -63,7 +63,9 @@ test('1.4.4: how a closed session ended, for the Historial header', () => {
   assert.equal(endCause('stopped', { exitCode: 1, signaled: true, wait: 'Killed: 9' }), 'Se detuvo desde Jauría (Terminar o apagado del runner)');
   assert.equal(endCause('released'), 'Se liberó la plaza');
   assert.equal(endCause('interrupted', { cause: 'shutdown' }), 'Interrumpida por apagado del runner (al reiniciar o actualizar Jauría)');
-  assert.equal(endCause('interrupted'), 'El runner se reinició y el proceso ya no existe');
+  assert.equal(endCause('interrupted'), 'Interrupción con causa sin confirmar');
+  assert.equal(endCause('failed'), 'Fallo con causa sin confirmar');
+  assert.equal(endCause('failed', { fault: true, waitConfirmed: true, reason: 'private' }), 'Falló la conexión con el proveedor');
   assert.equal(endCause('failed', { reason: 'spawn' }), 'No se inició');
   for (const status of ['running', 'starting', 'needs_attention', 'odd']) assert.equal(endCause(status, { exitCode: 0 }), '');
 });
@@ -81,22 +83,22 @@ test('Liberar plaza does not confirm the process ended', () => {
 });
 
 test('one recovery rule per provider (plan C.4)', () => {
-  const caps = { nativeResume: true };
+  const caps = { nativeResume: true, codex: true };
   const claude = { kind: 'claude', status: 'interrupted', pid: 42 };
-  assert.equal(continuation(claude, caps).action, 'continue', 'Claude with a PID: continue (the runner checks the identity)');
+  assert.equal(continuation(claude, caps).action, 'check', 'a PID does not prove a Claude identity');
   assert.equal(continuation(claude, caps, 'present').action, 'continue');
   assert.deepEqual(continuation(claude, caps, 'none'), { action: 'restart', note: 'No se registró la identidad de la conversación.' });
   const fresh = { action: 'restart', note: 'Se abre una sesión nueva en la misma carpeta.' };
   assert.deepEqual(continuation({ kind: 'claude', status: 'interrupted' }, caps), fresh, 'no PID: never started');
   assert.deepEqual(continuation({ ...claude, status: 'failed' }, caps), fresh, 'failed with no recorded exit: never started');
   // A failure after running (a recorded exit, or lost output) recovers like any interruption of its kind.
-  assert.equal(continuation({ ...claude, status: 'failed', detail: { exitCode: 1 } }, caps).action, 'continue');
+  assert.equal(continuation({ ...claude, status: 'failed', detail: { exitCode: 1 } }, caps, 'present').action, 'continue');
   assert.equal(continuation({ kind: 'codex', status: 'failed', pid: 1, detail: { exitCode: 1, outputNotRetained: true } }, caps).note, 'Codex en terminal no permite continuar la conversación.');
   assert.deepEqual(continuation({ kind: 'codex', status: 'failed', transport: 'app-server', codex: { nativeThreadId: 't' }, detail: { exitCode: 1 } }, caps), fresh, 'structured Codex: a failure is never continued');
   assert.match(continuation(claude, { nativeResume: false }).note, /runner/);
   assert.equal(continuation(claude, { nativeResume: false }).action, 'restart', 'runner 1.3.x without native resume');
   assert.deepEqual(continuation({ kind: 'codex', status: 'interrupted', pid: 1 }, caps), { action: 'restart', note: 'Codex en terminal no permite continuar la conversación.' });
-  assert.equal(continuation({ kind: 'codex', status: 'interrupted', transport: 'app-server', codex: { nativeThreadId: 't' } }, caps).action, 'continue', 'structured Codex with a thread');
+  assert.equal(continuation({ kind: 'codex', status: 'interrupted', transport: 'app-server', codex: { nativeThreadId: 't', generation: 1 } }, caps, 'present').action, 'continue', 'structured Codex with a thread');
   assert.equal(continuation({ kind: 'codex', status: 'interrupted', transport: 'app-server', codex: { nativeThreadId: null } }, caps).action, 'restart');
   assert.equal(continuation({ kind: 'terminal', status: 'interrupted', pid: 3 }, caps).action, 'restart');
   assert.deepEqual(continuation({ kind: 'terminal', status: 'failed' }, caps), fresh);
@@ -149,4 +151,44 @@ test('no other client source keeps its own list of closed runner states', async 
     assert.doesNotMatch(source, /\[\s*'exited'\s*,\s*'stopped'\s*,\s*'released'/, file);
     assert.doesNotMatch(source, /\['needs_attention',\s*'failed',\s*'interrupted'\]/, file);
   }
+});
+
+test('recovery requires a confirmed exit and a verified provider identity', () => {
+  const caps = { nativeResume: true, codex: true };
+  const claude = { kind: 'claude', pid: 21, status: 'interrupted' };
+  for (const status of ['running', 'starting', 'needs_attention', 'released', 'future']) {
+    assert.equal(continuation({ ...claude, status }, caps, 'present').action, 'blocked');
+  }
+  for (const invalid of [undefined, {}, { provider: 'codex', conversationId: 't' }, { provider: 'claude', conversationId: ' ' }]) {
+    assert.equal(claudeIdentity(invalid), 'unverified');
+    assert.equal(continuation(claude, caps, claudeIdentity(invalid)).action, 'restart');
+  }
+  assert.equal(claudeIdentity(null), 'none');
+  assert.equal(claudeIdentity({ provider: 'claude', conversationId: 'test' }), 'present');
+  const app = { kind: 'codex', transport: 'app-server', status: 'exited', codex: { generation: 3, nativeThreadId: 't' } };
+  assert.equal(continuation(app, caps).action, 'check');
+  assert.equal(continuation(app, caps, 'none').action, 'restart');
+  assert.equal(continuation(app, { nativeResume: true }, 'present').action, 'restart');
+  assert.equal(continuation({ ...app, codex: { nativeThreadId: 't' } }, caps, 'present').action, 'restart');
+  assert.equal(continuation(app, caps, 'present').action, 'continue');
+  assert.match(endCause('failed', { waitResult: { exitCode: 17 } }), /código 17/);
+  assert.match(endCause('failed', { exitCode: 8, outputNotRetained: true }), /no quedó guardado.*código 8/);
+});
+
+test('Claude retry reuses an uncertain destination, but never retries a confirmed failed row', async () => {
+  const attempts = new Map<string, string>();
+  let allocations = 0;
+  const allocate = () => 'destination-' + ++allocations;
+  const ids: string[] = [];
+  const run = () => resumeClaude(attempts, 'source', allocate, async id => {
+    ids.push(id);
+    if (ids.length === 1) throw new Error('lost');
+    return { id, status: ids.length === 2 ? 'failed' : 'running' };
+  });
+  await assert.rejects(run(), /lost/);
+  assert.deepEqual(ids, ['destination-1']);
+  assert.equal((await run()).status, 'failed');
+  assert.equal((await run()).status, 'running');
+  assert.deepEqual(ids, ['destination-1', 'destination-1', 'destination-2']);
+  assert.equal(attempts.size, 0);
 });

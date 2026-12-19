@@ -14,11 +14,11 @@ export type PickerGroup = 'none' | 'open' | 'interrupted' | 'new';
 export type PickerOption = { id: string; label: string; detail: string; group: PickerGroup; disabled: boolean; selected: boolean; kind: string };
 /** The «Nueva sesión…» row: never a session id (the runner refuses ':' in ids). */
 export const NEW_SESSION_OPTION = ':new';
-export const pickerGroupLabels: Record<PickerGroup, string> = { none: '', open: 'Abiertas', interrupted: 'Interrumpidas · se pueden continuar', new: '' };
+export const pickerGroupLabels: Record<PickerGroup, string> = { none: '', open: 'Abiertas', interrupted: 'Interrumpidas · revisar continuación', new: '' };
 export type PickerRules = {
   /** Dismissed or continued interrupted sessions are Terminadas. */
   retired?: (id: string) => boolean;
-  /** An Interrumpida is listed only when its conversation can be continued (session-lifecycle `continuation`). */
+  /** An Interrumpida is listed when it is a candidate for continuation (session-lifecycle `continuation`). */
   canContinue?: (session: PickerSession) => boolean;
 };
 

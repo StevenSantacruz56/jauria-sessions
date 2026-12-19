@@ -716,6 +716,19 @@ try {
         });
       });
 
+      await t.test('reading the recovery excerpt leaves the failed process alert unseen', async () => {
+        await fixture({ runner: true }, async page => {
+          await open(page);
+          await fx(page, `f.end('foreground','failed',17);`);
+          const card = page.locator('.pane-recovery:visible');
+          await card.filter({ hasText: 'Proceso cerrado · Terminó con un error (código 17)' }).waitFor();
+          await card.locator('summary').click();
+          await card.locator('pre').filter({ hasText: 'Claude foreground' }).waitFor();
+          assert.equal(await row(page, 'foreground').getAttribute('data-unseen'), 'true');
+          assert.deepEqual(await fx(page, "return f.calls.filter(op => ['input','mark_seen','codex_permission','resume_native'].includes(op));"), []);
+        });
+      });
+
       await t.test('a process that failed (code 2) is «Proceso falló (código 2)», counts in «te necesita» and is a «Necesita tu atención» notice', async () => {
         await fixture({ runner: true }, async page => {
           await open(page);

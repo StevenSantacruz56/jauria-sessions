@@ -30,7 +30,7 @@ test('picker options (1.4.0): Abiertas with Sin confirmar, continuable Interrump
   const rules = { retired: (id: string) => id === 'h', canContinue: (s: any) => s.kind === 'claude' };
   const options = m.sessionPickerOptions(sessions, 0, ['a', 'b'], true, rules);
   assert.deepEqual(options.map((o: any) => [o.id, o.group]), [['', 'none'], ['e', 'open'], ['c', 'open'], ['b', 'open'], ['a', 'open'], ['f', 'interrupted'], [m.NEW_SESSION_OPTION, 'new']]);
-  assert.equal(m.pickerGroupLabels.interrupted, 'Interrumpidas · se pueden continuar');
+  assert.equal(m.pickerGroupLabels.interrupted, 'Interrumpidas · revisar continuación');
   assert.match(options.find((o: any) => o.id === 'e').detail, /^Sin confirmar — ocupa plaza/);
   assert.equal(options.find((o: any) => o.id === 'a').label, 'Plan · Claude Code · uno');
   assert.equal(options.find((o: any) => o.id === 'c').label, 'Codex', 'a title equal to the provider is not repeated');

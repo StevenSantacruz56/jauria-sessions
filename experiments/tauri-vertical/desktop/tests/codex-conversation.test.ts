@@ -366,3 +366,21 @@ test('seen applies only to the matching pending question and generation, without
   assert.deepEqual(statuses(), [false, false]);
   assert.equal(f.sent('codex_permission').length, 0);
 });
+
+test('recovery only trusts the selected closed generation and reads retained entries without sending', async t => {
+  const f = fixture(t);
+  f.snapshot = ready('a', { status: 'interrupted', connectionStatus: 'interrupted', hasNativeTurns: true });
+  await f.selected();
+  const check = () => f.view.recovery(1, 'native-thread', 'interrupted');
+  assert.equal(check(), 'present');
+  assert.equal(f.view.recovery(2, 'native-thread', 'interrupted'), 'unverified');
+  assert.equal(f.view.recovery(1, 'other', 'interrupted'), 'unverified');
+  f.emit('notice', { text: 'one\ntwo' });
+  assert.deepEqual([...f.view.recentRows('a')], ['two', 'one']);
+  f.view.applyEvent({ seq: 20, sessionId: 'a', kind: 'purged', data: '{}' });
+  assert.deepEqual([...f.view.recentRows('a')], []);
+  f.snapshot.hasNativeTurns = false;
+  await f.poll();
+  assert.equal(check(), 'none');
+  assert.deepEqual(f.calls.map(c => c.op), ['codex_state', 'codex_state']);
+});
