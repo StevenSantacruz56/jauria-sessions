@@ -5,7 +5,7 @@ use crate::{codex_store as ledger,codex_runtime::{self,Control,Intent}};
 impl Runner {
     pub(super) fn codex_request(self:&Arc<Self>,op:&str,args:&Value)->Result<Value>{
         let id=args["id"].as_str().context("Falta sesión")?;validate_id(id)?;
-        if op=="codex_state" {let jobs=self.codex_jobs.lock().unwrap();let db=self.db.lock().unwrap();let mut result=ledger::summary(&db.0,id)?;let session=db.session(id)?.context("Sesión desconocida")?;result["acceptingTurns"]=json!(result["status"]=="idle" && jobs.get(id).is_some_and(|job|job.control.generation==result["generation"].as_i64().unwrap_or(0) && !job.worker.is_finished() && !job.control.stop.load(Ordering::Acquire) && job.control.ready.load(Ordering::Acquire)));result["connectionStatus"]=session["status"].clone();result["connectionDetail"]=session["detail"].clone();return Ok(result);}
+        if op=="codex_state" {let db=self.db.lock().unwrap();let mut result=ledger::summary(&db.0,id)?;let session=db.session(id)?.context("Sesión desconocida")?;drop(db);let jobs=self.codex_jobs.lock().unwrap();result["acceptingTurns"]=json!(result["status"]=="idle" && jobs.get(id).is_some_and(|job|job.control.generation==result["generation"].as_i64().unwrap_or(0) && !job.worker.is_finished() && !job.control.stop.load(Ordering::Acquire) && job.control.ready.load(Ordering::Acquire)));result["connectionStatus"]=session["status"].clone();result["connectionDetail"]=session["detail"].clone();return Ok(result);}
         if op=="codex_command" {
             let db=self.db.lock().unwrap();let cid=args["commandId"].as_str().context("Falta comando")?;
             let exists:bool=db.0.query_row("SELECT EXISTS(SELECT 1 FROM provider_commands WHERE id=?)",[cid],|r|r.get(0))?;
@@ -115,10 +115,10 @@ impl Runner {
     pub(super) fn stop_codex(&self,id:&str,generation:i64)->Result<Value>{
         {
             let _guard=self.mutations.lock().unwrap();
-            let jobs=self.codex_jobs.lock().unwrap();
             let stored=self.db.lock().unwrap().session(id)?.context("Sesión desconocida")?;
             ensure!(stored["codex"]["generation"]==generation,"La conexión cambió; la detención no se aplica a otra generación");
             if let Some(pulso)=&self.pulso {let _=pulso.revoke_session(id);}
+            let jobs=self.codex_jobs.lock().unwrap();
             if let Some(job)=jobs.get(id){ensure!(job.control.generation==generation,"La conexión cambió");self.attention.stop_requested(id);job.control.request_stop(codex_runtime::STOP_USER);}
             else {ensure!(matches!(stored["status"].as_str(),Some("exited"|"stopped"|"failed"|"interrupted"|"released")),"Sesión sin custodia; no se envían señales");return Ok(stored);}
         }
@@ -127,10 +127,10 @@ impl Runner {
             let jobs=self.codex_jobs.lock().unwrap();
             if let Some(job)=jobs.get(id){ensure!(job.control.generation==generation,"La conexión cambió tras la solicitud; consulta el estado actual");}
             let worker_done=jobs.get(id).is_some_and(|job|job.worker.is_finished());
+            drop(jobs);
             let stored=self.db.lock().unwrap().session(id)?.context("Sesión desconocida")?;
             ensure!(stored["codex"]["generation"]==generation,"La conexión cambió tras la solicitud; consulta el estado actual");
             if worker_done || !matches!(stored["status"].as_str(),Some("starting"|"running")){return Ok(stored);}
-            drop(jobs);
             ensure!(Instant::now()<until,"Detención solicitada; espera y consulta el estado antes de liberar");thread::sleep(Duration::from_millis(10));
         }
     }

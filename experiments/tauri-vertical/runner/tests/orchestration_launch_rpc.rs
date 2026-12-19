@@ -176,7 +176,9 @@ fn launch_stdio_discovery_never_grants_access() -> Result<()> {
     drop(input);
     let out=mcp.wait_with_output()?;
     assert!(out.status.success());
-    let mut replies=serde_json::Deserializer::from_slice(&out.stdout).into_iter::<Value>().collect::<serde_json::Result<Vec<_>>>()?;
+    let stdout=std::str::from_utf8(&out.stdout)?;
+    assert!(stdout.ends_with('\n'));
+    let mut replies=stdout.lines().map(serde_json::from_str::<Value>).collect::<serde_json::Result<Vec<_>>>()?;
     replies.sort_by_key(|reply|reply["id"].as_u64());
     assert_eq!(replies.len(),4);
     assert_eq!(replies[0]["result"]["serverInfo"]["name"],"jauria-sesiones");
@@ -204,8 +206,12 @@ fn messaging_stdio_results_and_ping_overtake_wait()->Result<()>{
     let (tx,rx)=std::sync::mpsc::channel();
     let output=mcp.stdout.take().unwrap();
     let reader=thread::spawn(move||{
-        for line in BufReader::new(output).lines().map_while(Result::ok){
+        let mut stdout=BufReader::new(output);
+        let mut line=String::new();
+        while stdout.read_line(&mut line).unwrap()!=0 {
+            assert!(line.ends_with('\n'));
             let reply:Value=serde_json::from_str(&line).unwrap();
+            line.clear();
             if tx.send(reply).is_err(){break}
         }
     });
@@ -239,10 +245,28 @@ fn messaging_stdio_results_and_ping_overtake_wait()->Result<()>{
     assert_eq!(reply["result"]["structuredContent"]["items"],json!([]));
     writeln!(input,"{}",json!({"jsonrpc":"2.0","id":3,"method":"ping"}))?;
     assert_eq!(rx.recv_timeout(timeout)?["id"],3);
-    writeln!(wait,"{}",json!({"state":"timed_out"}))?;
-    assert_eq!(rx.recv_timeout(timeout)?["id"],1);
+    writeln!(input,"{}",call(4,"jauria_read_result",json!({"sessionId":"b","after":0,"maxBytes":8192})))?;
+    let mut concurrent=accept("orchestration_results")?;
+    let finish=std::sync::Barrier::new(2);
+    thread::scope(|scope|->Result<()>{
+        let other=scope.spawn(||{
+            finish.wait();
+            writeln!(concurrent,"{}",json!({"items":["concurrent"]}))
+        });
+        finish.wait();
+        writeln!(wait,"{}",json!({"state":"timed_out"}))?;
+        other.join().unwrap()?;
+        Ok(())
+    })?;
+    let mut replies=[rx.recv_timeout(timeout)?,rx.recv_timeout(timeout)?];
+    replies.sort_by_key(|r|r["id"].as_u64());
+    assert_eq!(replies[0]["id"],1);
+    assert_eq!(replies[0]["result"]["structuredContent"]["state"],"timed_out");
+    assert_eq!(replies[1]["id"],4);
+    assert_eq!(replies[1]["result"]["structuredContent"]["items"],json!(["concurrent"]));
     drop(input);
     assert!(mcp.wait()?.success());
     reader.join().unwrap();
+    assert!(rx.try_recv().is_err());
     Ok(())
 }

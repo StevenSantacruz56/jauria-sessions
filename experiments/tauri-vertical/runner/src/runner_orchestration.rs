@@ -22,38 +22,34 @@ impl Runner {
         }
     }
 
-    // Caller holds admission. Keep lifecycle pinned through publication. Match
-    // telemetry's lifecycle -> jobs order, and Codex's jobs -> DB order.
-    pub(super) fn with_custody<T>(&self,session:&Value,action:impl FnOnce(&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
+    pub(super) fn check_custody(&self,session:&Value)->Result<()>{
+        self.with_custody(session,||Ok(()))
+    }
+
+    // Only pin the live process for in-memory publication. SQLite may block
+    // indefinitely and telemetry takes lifecycle before codex_jobs.
+    fn with_custody(&self,session:&Value,publish:impl FnOnce()->Result<()>)->Result<()>{
         let id=session["id"].as_str().context("Sesión desconocida")?;
         ensure!(session["status"]=="running","Se necesita una sesión activa");
         if let Some(n)=session["codex"]["generation"].as_i64(){
             let jobs=self.codex_jobs.lock().unwrap();
             let job=jobs.get(id).context("Codex sin custodia")?;
-            let check=||{
-                ensure!(session["kind"]=="codex" && job.control.generation==n && job.live()
-                    && job.control.thread.get().is_some_and(|thread|session["codex"]["nativeThreadId"]==*thread)
-                    && job.root.to_str()==session["cwd"].as_str()
-                    && job.control.stop_cause.load(Ordering::Acquire)==crate::codex_runtime::STOP_NONE
-                    && !job.control.stop.load(Ordering::Acquire),"Codex cambió de generación o terminó");
-                Ok(())
-            };
-            check()?;
-            return action(&check)
+            ensure!(session["kind"]=="codex" && job.control.generation==n && job.live()
+                && job.control.thread.get().is_some_and(|thread|session["codex"]["nativeThreadId"]==*thread)
+                && job.root.to_str()==session["cwd"].as_str()
+                && job.control.stop_cause.load(Ordering::Acquire)==crate::codex_runtime::STOP_NONE
+                && !job.control.stop.load(Ordering::Acquire),"Codex cambió de generación o terminó");
+            return publish()
         }
         let owned=self.owned.lock().unwrap().get(id).cloned().context("PTY sin custodia")?;
         let life=owned.lifecycle.lock().unwrap();
-        let check=||{
-            let live=self.terminal_streams.session(id).context("PTY sin estado vivo")?;
-            ensure!(!life.reaped && !life.uncertain && life.stop_cause.is_none()
-                && !owned.exited.load(Ordering::Acquire) && live["status"]=="running"
-                && live["kind"]==session["kind"] && live["cwd"]==session["cwd"]
-                && live["pid"]==owned.pid && session["pid"]==owned.pid
-                && !leader_exited(owned.pid) && !leader_exiting(owned.pid),"La PTY cambió o terminó");
-            Ok(())
-        };
-        check()?;
-        action(&check)
+        let live=self.terminal_streams.session(id).context("PTY sin estado vivo")?;
+        ensure!(!life.reaped && !life.uncertain && life.stop_cause.is_none()
+            && !owned.exited.load(Ordering::Acquire) && live["status"]=="running"
+            && live["kind"]==session["kind"] && live["cwd"]==session["cwd"]
+            && live["pid"]==owned.pid && session["pid"]==owned.pid
+            && !leader_exited(owned.pid) && !leader_exiting(owned.pid),"La PTY cambió o terminó");
+        publish()
     }
 
     pub(super) fn orchestration_tree(&self)->Result<Value>{
@@ -86,7 +82,7 @@ impl Runner {
                 (Some(session),Some(grant))=>{
                     let (kind,cwd,max)=grant.scope();
                     let verified=self.admissions.lock().unwrap().verify(&self.data_dir,id,kind=="claude").is_ok();
-                    (verified && session["kind"]==kind && session["cwd"]==cwd && self.with_custody(session,|_|Ok(())).is_ok())
+                    (verified && session["kind"]==kind && session["cwd"]==cwd && self.check_custody(session).is_ok())
                         .then(||json!({"id":id,"enabled":true,"requiresConfirmation":false,"rootCwd":cwd,"maxChildren":max}))
                 }
                 _=>None,
@@ -185,7 +181,7 @@ impl Runner {
             let s=session()?;
             let (decision,dir)=Decision::prepare(&self.db.lock().unwrap().0,&self.data_dir,id,max,self.settings.limit())?;
             self.admissions.lock().unwrap().verify(&self.data_dir,id,s["kind"]=="claude")?;
-            self.with_custody(&s,|_|Ok(()))?;
+            self.check_custody(&s)?;
             let epoch=self.authority.lock().unwrap().epoch(id);
             if let Some(channel_epoch)=self.codex_jobs.lock().unwrap().get(id).and_then(|j|j.control.channel_epoch) {
                 ensure!(channel_epoch==epoch+1,"Reconecta Codex o abre otra sesión estructurada para renovar el canal MCP");
@@ -199,9 +195,9 @@ impl Runner {
         // active grant of this session, so no later restore of old values can
         // revive it. Only one confirmation runs at a time (_dialog).
         let outcome=(||->Result<Value>{
-        let s=session()?;
-        ensure!(s["pid"]==original["pid"] && s["cwd"]==original["cwd"] && s["kind"]==original["kind"],"La sesión cambió");
-        self.with_custody(&s,|check|{
+            let s=session()?;
+            ensure!(s["pid"]==original["pid"] && s["cwd"]==original["cwd"] && s["kind"]==original["kind"],"La sesión cambió");
+            self.check_custody(&s)?;
             ensure!(self.authority.lock().unwrap().epoch(id)==fence,"Autorización cancelada");
             let mut db=self.db.lock().unwrap();
             let tx=db.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -215,25 +211,24 @@ impl Runner {
             }
             confirmed.record(&tx,&self.data_dir,self.settings.limit())?;
             let verify=||self.admissions.lock().unwrap().verify(&self.data_dir,id,s["kind"]=="claude");
-            check()?;
+            self.check_custody(&s)?;
             verify()?;
             tx.commit()?;
-            check()?;
             verify()?;
             if let Some(thread)=process.2 {
                 let current=crate::codex_store::get_session(&db.0,id)?;
                 ensure!(current["nativeThreadId"]==thread && current["generation"]==json!(process.0),"Cambió el hilo nativo de Codex");
             }
-            {
+            self.with_custody(&s,||{
                 let mut authority=self.authority.lock().unwrap();
                 ensure!(authority.epoch(id)==fence,"Autorización cancelada");
                 authority.publish(confirmed,generation);
-            }
+                Ok(())
+            })?;
             self.admissions.lock().unwrap().revision+=1;
             self.refresh_status_cache(&db);
             let revision=self.orchestration_revision();
             Ok(json!({"id":id,"enabled":true,"maxChildren":max,"revision":revision}))
-        })
         })();
         if outcome.is_err() && self.authority.lock().unwrap().revoke(id) {self.admissions.lock().unwrap().revision+=1;}
         outcome
@@ -576,7 +571,7 @@ mod tests {
             if id=="again" {
                 *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
                 fs::remove_file(r.data_dir.join("native-sessions/again.json"))?;
-                r.with_custody(&r.db.lock().unwrap().session(id)?.unwrap(),|_|Ok(()))?;
+                r.check_custody(&r.db.lock().unwrap().session(id)?.unwrap())?;
                 let after=rpc(r,"orchestration_tree",json!({}))?;
                 let result=enable(r,id);
                 assert_eq!(after["children"],tree["children"]);
@@ -727,6 +722,13 @@ mod tests {
             let deadline=Instant::now()+Duration::from_secs(2);
             while !BUSY.load(Ordering::Acquire) && Instant::now()<deadline {thread::yield_now();}
             assert!(BUSY.load(Ordering::Acquire));
+            let owner=r.clone();
+            let telemetry=thread::spawn(move||rpc(&owner,"telemetry",json!({})));
+            let deadline=Instant::now()+Duration::from_secs(2);
+            while pty.lifecycle.try_lock().is_ok(){
+                assert!(Instant::now()<deadline,"telemetry did not pin the PTY");
+                thread::yield_now();
+            }
             pty.input(b"exit
 ")?;
             let done=pty.wait_done(Duration::from_secs(1));
@@ -734,11 +736,37 @@ mod tests {
             // Revocation during the write must also roll back the new receipt.
             r.expire_orchestration("parent");
             external.execute_batch("ROLLBACK")?;
+            telemetry.join().unwrap()?;
             assert!(writer.join().unwrap().is_err());
             assert_eq!(external.query_row("SELECT count(*) FROM orchestration_messages",[],|row|row.get::<_,i64>(0))?,0);
             assert!(done);
             Ok(())
         })
+    }
+
+    #[test]
+    fn messaging_uncertain_before_queued_survives_suspension()->Result<()>{
+        for reason in ["restart","revoked"] {
+            with_busy_child(|r,scope,id,c,mail,initial|{
+                for key in ["first","second"] {
+                    r.restricted(scope,"orchestration_send",&json!({"sessionId":id,"text":"fixture","idempotencyKey":key}))?;
+                }
+                let tid=crate::codex_runtime::simulated_completion(&r.db,c,initial,"native")?;
+                mail.dispatch(c,&tid,|_,_|Ok(()),|_|Ok(()))?;
+                assert_eq!(r.orchestration_tree()?["children"][0]["queue"],"uncertain");
+                if reason=="restart" {
+                    *r.db.lock().unwrap()=Store::open(&r.data_dir.join("runner.sqlite"))?;
+                } else {
+                    rpc(r,"orchestration_set",args(r,"parent",false))?;
+                }
+                let latest:String=r.db.lock().unwrap().0.query_row(
+                    "SELECT reason FROM orchestration_messages WHERE child=? ORDER BY seq DESC LIMIT 1",[id],|row|row.get(0))?;
+                assert_eq!(latest,reason);
+                assert_eq!(r.orchestration_tree()?["children"][0]["queue"],"uncertain","{reason}");
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     #[test]

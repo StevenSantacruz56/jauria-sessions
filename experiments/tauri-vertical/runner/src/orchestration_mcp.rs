@@ -60,9 +60,13 @@ fn response(message: &Value) -> Option<Value> {
 }
 
 fn write_reply(value:&Value)->Result<()> {
+    write_line(value,||io::stdout().lock())
+}
+
+fn write_line<W:Write>(value:&Value,writer:impl FnOnce()->W)->Result<()> {
     let mut line=serde_json::to_vec(value)?;
     line.push(b'\n');
-    let mut output=io::stdout().lock();
+    let mut output=writer();
     output.write_all(&line)?;
     output.flush()?;
     Ok(())
@@ -133,6 +137,37 @@ mod tests{
         release.send(())?;
         assert_eq!(replies.recv_timeout(Duration::from_secs(2))?,1);
         server.join().unwrap()
+    }
+
+    #[test]
+    fn messaging_concurrent_replies_are_complete_lines()->Result<()> {
+        use std::sync::{Barrier,Mutex};
+        // Force both first writes into the stream before either worker can
+        // append more bytes. A separate newline would concatenate two objects.
+        struct Output<'a>{bytes:&'a Mutex<Vec<u8>>, first:Option<&'a Barrier>}
+        impl Write for Output<'_>{
+            fn write(&mut self,data:&[u8])->io::Result<usize>{
+                self.bytes.lock().unwrap().extend_from_slice(data);
+                if let Some(barrier)=self.first.take(){barrier.wait();}
+                Ok(data.len())
+            }
+            fn flush(&mut self)->io::Result<()>{Ok(())}
+        }
+        let bytes=Mutex::new(Vec::new());
+        let barrier=Barrier::new(2);
+        let reply=|id|response(&json!({"jsonrpc":"2.0","id":id,"method":"ping"})).unwrap();
+        std::thread::scope(|scope|->Result<()>{
+            let send=|id|write_line(&reply(id),||Output{bytes:&bytes,first:Some(&barrier)});
+            let other=scope.spawn(move||send(1));
+            send(2)?;
+            other.join().unwrap()
+        })?;
+        let output=String::from_utf8(bytes.into_inner().unwrap())?;
+        assert!(output.ends_with('\n'));
+        let mut replies=output.lines().map(serde_json::from_str::<Value>).collect::<serde_json::Result<Vec<_>>>()?;
+        replies.sort_by_key(|r|r["id"].as_u64());
+        assert_eq!(replies,[reply(1),reply(2)]);
+        Ok(())
     }
 
     #[test] fn closed_tools() {

@@ -17,7 +17,7 @@ impl Initial {
     pub(super) fn parent(&self) -> &str{&self.scope.parent}
     pub(super) fn insert(&self,session:&Value) -> Result<Value> {
         let runner=self.owner.upgrade().context("Runner cerrado")?;
-        runner.authorized(&self.scope,|grant|{
+        runner.authorized(&self.scope,|grant,_|{
                 let mut db=runner.db.lock().unwrap();
                 let current=grant.directory(&db.0,&runner.data_dir,&self.cwd,runner.settings.limit())?;
                 ensure!(current.root()==self.directory.root() && current.identity()?==self.directory.identity()?,"Cambió la carpeta");
@@ -38,18 +38,18 @@ impl Initial {
     // Called under the same admission lock as dialog publication and revocation.
     pub fn check(&self) -> Result<()> {
         let runner=self.owner.upgrade().context("Runner cerrado")?;
-        runner.authorized(&self.scope,|grant|{
+        runner.authorized(&self.scope,|grant,_|{
                 grant.check_directory(&self.directory,&self.cwd)
             })
     }
 
     // Synchronously use the actor's regular Start path before exposing ready.
-    // Keep custody and admission through the one actual write, never through a reply.
+    // Keep admission and recheck custody immediately before the native write.
     pub fn submit(self,control:&Control,send:impl FnOnce(Intent) -> Result<()>) -> Result<()> {
         let runner=self.owner.upgrade().context("Runner cerrado")?;
         let _gate=runner.mutations.lock().unwrap();
         self.check()?;
-        runner.authorized(&self.scope,|_|{
+        runner.authorized(&self.scope,|_,check|{
                 let id=self.command["sessionId"].as_str().unwrap();
                 ensure!(control.generation==1 && !control.stop.load(Ordering::Acquire),"Hija detenida");
                 let db=runner.db.lock().unwrap();
@@ -61,7 +61,7 @@ impl Initial {
                 let start=crate::codex_store::start_initial(&db.0,&self.command)?;
                 ensure!(start["shouldSend"]==true,"Entrega ya registrada");
                 drop(db);
-                runner.check_epoch(&self.scope)?;
+                check()?;
                 send(Intent::Start{claim:start["result"].clone(),command_id:self.command["commandId"].as_str().unwrap().into(),prompt:self.command["prompt"].as_str().unwrap().into()})
             })
     }
@@ -75,7 +75,7 @@ impl Runner {
         Ok(())
     }
 
-    pub(super) fn authorized<T>(&self,scope:&Scope,action:impl FnOnce(&ProcessGrant) -> Result<T>) -> Result<T> {
+    pub(super) fn authorized<T>(&self,scope:&Scope,action:impl FnOnce(&ProcessGrant,&dyn Fn()->Result<()>) -> Result<T>) -> Result<T> {
         ensure!(!self.quitting.load(Ordering::Acquire),"Runner cerrado");
         let id=&scope.parent;
         let observed=self.db.lock().unwrap().session(id)?;
@@ -84,18 +84,22 @@ impl Runner {
             self.admissions.lock().unwrap().revision+=1;
         }
         let session=observed.context("Padre ausente")?;
-        self.with_custody(&session,|check|{
-                let authority=self.authority.lock().unwrap();
-                ensure!(authority.epoch(id)==scope.epoch && self.process_generation(&session)==scope.generation && session["codex"]["generation"].is_number(),"Canal caducado");
-                let grant=authority.current(id,&scope.generation)?.clone();
-                drop(authority);
-                ensure!(grant.scope().0=="codex" && session["cwd"]==grant.scope().1,"Padre incompatible");
-                self.admissions.lock().unwrap().verify(&self.data_dir,id,false)?;
-                check()?;
-                let result=action(&grant)?;
-                self.check_epoch(scope)?;
-                Ok(result)
-            })
+        let check=||{
+            self.check_custody(&session)?;
+            self.check_epoch(scope)
+        };
+        ensure!(self.process_generation(&session)==scope.generation && session["codex"]["generation"].is_number(),"Canal caducado");
+        let grant={
+            let authority=self.authority.lock().unwrap();
+            ensure!(authority.epoch(id)==scope.epoch,"Canal caducado");
+            authority.current(id,&scope.generation)?.clone()
+        };
+        ensure!(grant.scope().0=="codex" && session["cwd"]==grant.scope().1,"Padre incompatible");
+        self.admissions.lock().unwrap().verify(&self.data_dir,id,false)?;
+        check()?;
+        let result=action(&grant,&check)?;
+        check()?;
+        Ok(result)
     }
 
     pub(super) fn restricted(self:&Arc<Self>,scope:&Scope,op:&str,args:&Value) -> Result<Value> {
@@ -110,7 +114,7 @@ impl Runner {
         let key=args["idempotencyKey"].as_str().unwrap_or_default();
         let digest=format!("{:x}",Sha256::digest(serde_json::to_vec(args)?));
         let mut pending=None;
-        let existing=self.authorized(scope,|grant|{
+        let existing=self.authorized(scope,|grant,_|{
                 let db=self.db.lock().unwrap();
                 if op=="orchestration_children"{
                     let rows=db.0.prepare("SELECT l.child_id,s.status FROM orchestration_links l JOIN sessions s ON s.id=l.child_id WHERE l.parent_id=? ORDER BY l.created_at,l.child_id")?

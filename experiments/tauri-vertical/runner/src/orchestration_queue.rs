@@ -47,7 +47,7 @@ impl Mailbox{
             parent.control.clone()
         };
         let mut claimed=false;
-        let result=r.authorized(&self.scope,|grant|{
+        let result=r.authorized(&self.scope,|grant,check|{
             let db=r.db.lock().unwrap();
             store::expire(&db.0)?;
             let next=db.0.query_row(
@@ -79,7 +79,7 @@ impl Mailbox{
             drop(db);
             verify(&dir,cwd)?;
             ensure!(Self::open(c) && Self::open(&parent),"Canal cerrado");
-            r.check_epoch(&self.scope)?;
+            check()?;
             send(Intent::Start{claim:start["result"].clone(),prompt,command_id:cid})
         });
         if result.is_err(){
@@ -103,9 +103,10 @@ impl Mailbox{
 
 impl Runner{
     pub(super) fn notify_family(&self,id:&str){
-        for job in self.codex_jobs.lock().unwrap().values(){
-            if let Some(m)=&job.control.mailbox && (m.scope.parent==id || m.id==id){m.notify()}
-        }
+        let mailboxes:Vec<_>=self.codex_jobs.lock().unwrap().values()
+            .filter_map(|job|job.control.mailbox.clone())
+            .filter(|m|m.scope.parent==id || m.id==id).collect();
+        for mailbox in mailboxes {mailbox.notify()}
     }
     pub(super) fn messaging(
         &self, scope:&Scope, op:&str, args:&Value, reporter:Option<&Arc<Mailbox>>
@@ -119,7 +120,7 @@ impl Runner{
             let control=self.codex_jobs.lock().unwrap().get(child).filter(|j|j.live()).map(|j|j.control.clone());
             let mail=control.as_ref().and_then(|c|c.mailbox.clone());
             let version=mail.as_ref().map(|m|*m.revision.lock().unwrap());
-            let answer=self.authorized(scope,|_|{
+            let answer=self.authorized(scope,|_,check|{
                 let db=self.db.lock().unwrap();
                 ensure!(db.0.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_links WHERE child_id=? AND parent_id=? AND provider='codex')",params![child,scope.parent],|r|r.get::<_,bool>(0))?,"Parentesco inválido");
 
@@ -148,7 +149,7 @@ impl Runner{
                     ensure!(Arc::ptr_eq(source,m),"Generación caducada");
                     let tx=db.0.unchecked_transaction()?;
                     let receipt=store::report(&tx,child,c.generation,args)?;
-                    self.check_epoch(scope)?;
+                    check()?;
                     tx.commit()?;
                     return Ok(Some(receipt))
                 }
@@ -163,7 +164,7 @@ impl Runner{
                     store::expire(&tx)?;
                     db.ensure_capacity()?;
                     let receipt=store::enqueue(&tx,&scope.parent,child,c.generation,scope.epoch,args)?;
-                    self.check_epoch(scope)?;
+                    check()?;
                     tx.commit()?;
                     m.ready();
                     m.notify();

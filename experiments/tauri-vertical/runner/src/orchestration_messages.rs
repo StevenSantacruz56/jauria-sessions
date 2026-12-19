@@ -68,7 +68,7 @@ pub fn permission(db:&Connection,id:&str)->Result<bool>{
 }
 
 pub fn notice(db:&Connection,id:&str)->Result<Option<String>>{
-    let reason=db.query_row("SELECT CASE WHEN state IN ('queued','uncertain') THEN state ELSE reason END FROM orchestration_messages WHERE child=? ORDER BY (state='uncertain') DESC,seq DESC LIMIT 1",[id],|r|r.get::<_,Option<String>>(0)).optional()?.flatten();
+    let reason=db.query_row("SELECT CASE WHEN state IN ('queued','uncertain') THEN state ELSE reason END FROM orchestration_messages WHERE child=? ORDER BY (state='uncertain' OR reason IS 'uncertain') DESC,seq DESC LIMIT 1",[id],|r|r.get::<_,Option<String>>(0)).optional()?.flatten();
     if reason.as_deref()==Some("queued") && permission(db,id)? {return Ok(Some("permission_pending".into()))}
     Ok(reason)
 }
