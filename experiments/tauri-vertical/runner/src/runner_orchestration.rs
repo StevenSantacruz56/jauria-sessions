@@ -137,6 +137,10 @@ impl Runner {
         // No admission, storage or authority lock across a human decision.
         let confirmed=decision.confirm(#[cfg(test)] &*self.test_dialog.lock().unwrap())?;
         let _gate=self.mutations.lock().unwrap();
+        // Fail closed: once the human answered, any refusal below drops the
+        // active grant of this session, so no later restore of old values can
+        // revive it. Only one confirmation runs at a time (_dialog).
+        let outcome=(||->Result<Value>{
         let s=session()?;
         ensure!(s["pid"]==original["pid"] && s["cwd"]==original["cwd"] && s["kind"]==original["kind"],"La sesión cambió");
         self.with_custody(&s,|check|{
@@ -169,6 +173,9 @@ impl Runner {
             let revision=self.admissions.lock().unwrap().revision;
             Ok(json!({"id":id,"enabled":true,"maxChildren":max,"revision":revision}))
         })
+        })();
+        if outcome.is_err() && self.authority.lock().unwrap().revoke(id) {self.admissions.lock().unwrap().revision+=1;}
+        outcome
     }
 }
 
@@ -280,6 +287,25 @@ mod tests {
         assert!(rpc(&r,"orchestration_set",args(&r,"a",true)).is_err(),"a request for another generation is refused");
         external.execute("UPDATE codex_sessions SET generation=?1 WHERE session_id='a'",[generation])?;
         assert_eq!(rpc(&r,"orchestration_tree",json!({}))?["roots"][0]["enabled"],false,"the stale enable saw another generation and dropped the grant");
+        Ok(())
+    }
+
+    #[test]
+    fn a_change_during_the_dialog_drops_the_previous_grant()->Result<()> {
+        let (_tmp,r)=fixture()?;
+        let _worker=codex(&r,"a")?;
+        *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+        rpc(&r,"orchestration_set",args(&r,"a",true))?;
+        let db=r.data_dir.join("runner.sqlite");
+        let generation:i64=rusqlite::Connection::open(&db)?.query_row("SELECT generation FROM codex_sessions WHERE session_id='a'",[],|row|row.get(0))?;
+        let during=db.clone();
+        *r.test_dialog.lock().unwrap()=Box::new(move|_|{
+            rusqlite::Connection::open(&during)?.execute("UPDATE codex_sessions SET generation=?1 WHERE session_id='a'",[generation+1])?;
+            Ok((true,Duration::ZERO))
+        });
+        assert!(rpc(&r,"orchestration_set",args(&r,"a",true)).is_err(),"the session changed while the human decided");
+        rusqlite::Connection::open(&db)?.execute("UPDATE codex_sessions SET generation=?1 WHERE session_id='a'",[generation])?;
+        assert_eq!(rpc(&r,"orchestration_tree",json!({}))?["roots"][0]["enabled"],false,"a restored generation needs a new confirmation");
         Ok(())
     }
 
