@@ -55,30 +55,23 @@ export function visitRows<T extends AlertRow>(rows: readonly T[], ranks: Map<str
   return [...rows].sort((a, b) => ranks.get(key(a))! - ranks.get(key(b))!);
 }
 
-/** Selecting a session can move its alert to the end of its rank or clear it.
- * Keep visited IDs for one pass, always taking priority from the latest bell. */
+/** One visit per session in the tray's decision-row order. New rows join the current pass. */
 export function createNeedsCycle() {
   let ids: string[] = [];
-  let last: string | null = null;
-  let started = false;
   const visited = new Set<string>();
   return {
-    update(rows: readonly AlertRow[]) {
-      ids = rows.filter(row => row.kind === 'needs' || row.kind === 'notice').map(row => row.id);
+    update(rows: readonly DecisionRow[]) {
+      ids = [...new Set(rows.filter(row => row.kind === 'needs').map(row => row.id))];
       for (const id of visited) if (!ids.includes(id)) visited.delete(id);
     },
-    next(current: string | null): string | null {
-      if (current !== last) visited.clear();
-      if (started && current && ids.includes(current)) visited.add(current);
+    next(): string | null {
       let target = ids.find(id => !visited.has(id));
       if (!target) {
         visited.clear();
-        target = ids.find(id => id !== current) ?? ids[0];
+        target = ids[0];
       }
       if (target) visited.add(target);
-      if (ids.length) started = true;
-      last = target ?? null;
-      return last;
+      return target ?? null;
     },
   };
 }
@@ -130,6 +123,7 @@ export class AlertsPopover {
   private readonly ranks = new Map<string, number>();
   private filter: 'all' | 'needs' | 'finished' | 'closed' = 'all';
   private rows: readonly DecisionRow[] = [];
+  private allRows: readonly DecisionRow[] = [];
   private markedFocus: { id: string; index: number } | null = null;
   /** Shared dismissal rule (floating.ts): only one floating control open at a time. */
   private readonly floating = { contains: (node: Node) => this.options.panel.contains(node) || this.options.button.contains(node), close: (restore: boolean) => this.close(restore) };
@@ -160,6 +154,7 @@ export class AlertsPopover {
   }
 
   get isOpen() { return this.open; }
+  get navigationRows() { return this.allRows; }
   setFilter(filter: 'all' | 'needs' | 'finished' | 'closed') { this.filter = filter; }
   toggle() { if (this.open) this.close(true); else this.show(); }
   show() {
@@ -194,10 +189,11 @@ export class AlertsPopover {
       const seqs = row.keys.flatMap(key => { const match = /:agent:[a-z]+:\d+:(\d+)$/.exec(key); return match ? [Number(match[1])] : []; });
       return { ...row, markable: !seqs.length || Math.max(...seqs) <= (earliest.get(row.id) ?? Infinity) };
     });
-    rows = filterDecisionRows(rows, this.filter);
-    this.rows = rows;
     const continuing = this.ranks.size > 0;
     if (this.open) rows = visitRows(rows, this.ranks);
+    this.allRows = rows;
+    rows = filterDecisionRows(rows, this.filter);
+    this.rows = rows;
     const key = JSON.stringify([rows.map(row => row.rowId), more]);
     const list = this.options.list;
     if (key !== this.renderedKey) {

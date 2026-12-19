@@ -4,6 +4,10 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 ## [Unreleased]
 
+### Navegación por decisiones
+
+- ⌘⇧J y la paleta recorren las sesiones con decisiones pendientes en el orden de la bandeja, una vez por vuelta. Al elegir una sesión visible en Dividir, enfocan su panel; navegar no ejecuta «Marcar visto» ni envía entrada al agente.
+
 ### Bandeja de decisiones
 
 - La campana muestra una fila por causa y sesión, con filtros para decisiones, turnos y procesos, acceso por teclado y «Marcar visto» por fila. Conserva el orden durante la visita y señala las sesiones que el runner dejó sin listar. Los permisos vistos permanecen pendientes hasta que `codex_state` confirme su resolución.

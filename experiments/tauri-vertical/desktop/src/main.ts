@@ -47,7 +47,7 @@ import { CommandPalette, type PaletteItem } from './command-palette';
 import { appCommands, newSessionUnavailable, paletteEntries, type AppCommandContext, type Theme } from './app-commands';
 import { capacityText, claudeFolderConflict, folderConflict, folderConflictText, folderLabel, isMissingFolderError, providerNames, readRecentFolders, rememberRecentFolder, startBlockedReason, type Provider, type ToolState } from './new-session';
 import { createClaudeTrustLookup, trustNotice } from './claude-trust';
-import { createShortcutHandler, installShortcutListeners, isMacPlatform, shortcutAria, shortcutHint } from './shortcuts';
+import { isPaneInputKey, createShortcutHandler, installShortcutListeners, isMacPlatform, shortcutAria, shortcutHint } from './shortcuts';
 import { claimFloating, release as releaseFloating } from './floating';
 import { clampShare, clampWidth, defaultSidebarLayout, effectiveSidebarWidth, maxSidebarWidth, projectsMaxHeight, projectsShare, readSidebarLayout, sameLayout, saveSidebarLayout, separatorKey, sidebarOverlayBelow, sidebarWidth, type SidebarLayout } from './sidebar-layout';
 import { readTerminalFont, saveTerminalFont, terminalFontSize } from './terminal-font';
@@ -203,6 +203,10 @@ function loadSidebarProjects() {
 }
 let currentActivity = new Map<string, { kind: ActivityKind; label: string }>();
 const needsCycle = createNeedsCycle();
+// A shortcut visit alone does not acknowledge an alert, even after its frame paints.
+const navigationVisits = new Set<string>();
+// Each ⌘⇧J visit has its own number: a deferred acknowledgement belongs to the visit it started in.
+let navigationVisitGeneration = 0;
 let announcedAlerts = new Set<string>();
 let stopTarget: string | null = null;
 let stopGeneration:number|null=null;
@@ -414,14 +418,20 @@ function learnBinding(session: Session) {
  * Terminada opens the Historial view, never a pane (owner, 1.4.0), unless it
  * is already on screen (it ended there): then that pane takes focus.
  */
-function selectSession(id: string) {
+function acknowledgeSession(id: string) {
+  navigationVisits.delete(id);
+  source.select(id, attentionSessions());
+}
+function selectSession(id: string, markSeen = true) {
   const chosen = views.get(id)?.session; if (!chosen) return;
+  if (!markSeen) { navigationVisits.add(id); navigationVisitGeneration++; }
   if (chosen.kind === 'claude' && chosen.cwd) claudeTrust.show(chosen.cwd);
   const onScreen = panes.find((pane, index) => pane.id === id && (index === 0 || split));
-  if (lifecycleOf(chosen) === 'ended' && !(onScreen && stageView === 'terminal')) { showHistory(id); return; }
+  if (lifecycleOf(chosen) === 'ended' && !(onScreen && stageView === 'terminal')) { showHistory(id, markSeen); return; }
   // Choosing a session whose tab was hidden brings the tab back.
   rememberHiddenTabs(withoutHiddenTabs(hiddenTabs, [id]));
-  source.select(id, attentionSessions()); lastUsed.set(id, ++usedClock);
+  if (markSeen) acknowledgeSession(id);
+  lastUsed.set(id, ++usedClock);
   stageView = 'terminal';
   const target = panes[focusedPane];
   const other = panes.find(p => p !== target && p.id === id);
@@ -469,8 +479,41 @@ for (let i = 0; i < 2; i++) {
   });
   const pane: Pane = { root, host: root.querySelector('.terminal-host')!, trigger, picker, id: null };
   panes.push(pane);
-  root.addEventListener('pointerdown', () => { const consumed = pane.id ? source.consumeActivity(pane.id) : false; if (focusedPane !== i || consumed) { focusedPane = i; refresh(); } });
-  root.addEventListener('focusin', () => { const consumed = pane.id ? source.consumeActivity(pane.id) : false; if (focusedPane !== i || consumed) { focusedPane = i; refresh(); } });
+  // Capture human input before xterm or Codex handles it. onData also carries automatic replies.
+  const interact: EventListener = event => {
+    const id = pane.id;
+    const focusPane = event.type === 'pointerdown' || event.type === 'focusin';
+    let changed = focusPane && focusedPane !== i;
+    if (focusPane) focusedPane = i;
+    if (id && navigationVisits.has(id) && event.type === 'pointerdown') {
+      // A press ends the visit only after its click has run: repainting while the button is held
+      // would move or rebuild it under the pointer (two pending Codex permissions).
+      let done = false; const visit = navigationVisitGeneration;
+      const finish = () => {
+        if (done) return; done = true;
+        window.removeEventListener('pointerup', finish, true); window.removeEventListener('pointercancel', finish, true);
+        setTimeout(() => { if (disposed || pane.id !== id || !navigationVisits.has(id) || navigationVisitGeneration !== visit) return; acknowledgeSession(id); refresh(); }, 0);
+      };
+      // pointerup also covers a drag released elsewhere; the timeout runs after the click it produces.
+      window.addEventListener('pointerup', finish, true); window.addEventListener('pointercancel', finish, true);
+      if (changed) queueMicrotask(() => { if (!disposed) refresh(); });
+      return;
+    }
+    if (id && navigationVisits.has(id)) {
+      if (event.type !== 'focusin') {
+        acknowledgeSession(id);
+        changed = true;
+      }
+    } else if (id && focusPane && source.consumeActivity(id)) {
+      changed = true;
+    }
+    if (changed) queueMicrotask(() => { if (!disposed) refresh(); });
+  };
+  root.addEventListener('focusin', interact);
+  root.addEventListener('keydown', event => {
+    if (isPaneInputKey(event, mac)) interact(event);
+  }, true);
+  for (const type of ['pointerdown', 'paste', 'beforeinput', 'compositionend']) root.addEventListener(type, interact, true);
   const menu = root.querySelector<HTMLDetailsElement>('.pane-menu')!;
   const menuSummary = menu.querySelector<HTMLElement>('summary')!;
   // Shared dismissal rule (floating.ts): a press outside, Escape, Tab out or another floating control closes it.
@@ -640,7 +683,7 @@ function dismissSession(id: string, afterFocus?: () => void) {
   const session = views.get(id)?.session; if (!session || category(session.status) !== 'interrupted') return;
   rememberDismissed(withDismissed(dismissed, id));
   // Discarding is the person's decision about it: its alerts (runner ones included) are seen.
-  source.select(id, attentionSessions());
+  acknowledgeSession(id);
   recoveryFolded.delete(id);
   const shown = panes.find((pane, index) => pane.id === id && (index === 0 || split));
   if (shown) leavePane(shown, id); else refresh();
@@ -958,7 +1001,6 @@ function refresh() {
   $('#session-alerts').title = `${alertLabel}. ${total - unseen} ya vistas o atendidas.\n` + alerts.map(a => `${views.get(a.id)?.session.title}: ${a.reason}`).join('\n') + (hidden ? `\ny ${hidden} más sin listar` : '');
   // Same priority as the sidebar: action, notices, unseen finish, working, waiting, no report.
   const rows = alertRows(alerts, id => views.get(id)?.session.title, id => activityById.get(id));
-  needsCycle.update(rows);
   const firstAlert = rows[0];
   if (!total && alertsPopover.isOpen) {
     // The bell is already hidden: focus inside the popover goes to the terminal or the palette button, never body.
@@ -970,6 +1012,7 @@ function refresh() {
   $('#attention-banner').hidden = !alertsPopover.isOpen || !total;
   $('#attention-banner').dataset.open = String(alertsPopover.isOpen && !!total);
   const firstVisible = alertsPopover.render(decisionRows(alerts, id => views.get(id)?.session.title, id => activityById.get(id)), hidden);
+  needsCycle.update(alertsPopover.navigationRows);
   text('#attention-summary', total ? `${total} ${total === 1 ? 'aviso' : 'avisos'}; ${unseen} sin ver.` : 'Sin avisos nuevos.');
   $('#open-attention-session').dataset.sessionId = firstVisible?.id ?? '';
   $('#open-attention-session').setAttribute('aria-label', firstVisible ? `Abrir sesión ${firstVisible.title}` : 'Abrir sesión');
@@ -2317,7 +2360,7 @@ function hideSessionTab(id: string) {
     const others = panes.filter((other, i) => other !== pane && (i === 0 || split)).map(other => other.id);
     const next = neighborTab(order, id, others);
     assign(pane, next);
-    if (next && index === focusedPane && stageView === 'terminal') { source.select(next, attentionSessions()); lastUsed.set(next, ++usedClock); }
+    if (next && index === focusedPane && stageView === 'terminal') { acknowledgeSession(next); lastUsed.set(next, ++usedClock); }
   });
   refresh();
   // Keyboard: focus stays in the bar (the next tab, else Nueva sesión); a pointer press left focus where it was.
@@ -2544,7 +2587,7 @@ function terminalCovered(pane = panes[focusedPane]): boolean {
 function visiblePane(id: string) { return panes.find((pane, index) => pane.id === id && (index === 0 || split)); }
 function isAttended(id: string) {
   const pane = visiblePane(id);
-  return !!pane && document.visibilityState === 'visible' && document.hasFocus() && stageView === 'terminal' && !terminalCovered(pane);
+  return !!pane && !navigationVisits.has(id) && document.visibilityState === 'visible' && document.hasFocus() && stageView === 'terminal' && !terminalCovered(pane);
 }
 /** Sessions on screen now, for automatic seen and activity consumption. */
 function attendedSessions(): string[] { return panes.flatMap((pane, index) => pane.id && (index === 0 || split) && isAttended(pane.id) ? [pane.id] : []); }
@@ -2820,13 +2863,15 @@ function commandContext(): AppCommandContext {
       showPulso, leavePulso, newProject: function newProjectAction() { if (!pulsoNavigationAllowed(newProjectAction)) return; showPulso(); pulsoPanel?.newProject(); },
       openSettings, openUsage: openTelemetry, markAlertsSeen, resetSidebar, toggleSection, createFixtures: smoke ? createFixtures : undefined,
       nextNeeds() {
-        const current = stageView === 'terminal' ? view?.session.id : stageView === 'history' ? historyId : null;
-        const id = needsCycle.next(current ?? null);
-        if (id) this.openSession(id);
-        else {
-          const hidden = source.hiddenUnseen();
-          notice(hidden ? `Hay ${hidden} ${hidden === 1 ? 'sesión con avisos sin listar' : 'sesiones con avisos sin listar'}. Marca como vistos los avisos listados para que aparezcan.` : 'Ninguna sesión te necesita.');
-        }
+        const navigate = () => {
+          const id = needsCycle.next();
+          if (id && views.has(id)) selectSession(id, false);
+          else {
+            const hidden = source.hiddenUnseen();
+            notice(hidden ? `Hay ${hidden} ${hidden === 1 ? 'sesión con avisos sin listar' : 'sesiones con avisos sin listar'}. Marca como vistos los avisos listados para que aparezcan.` : 'Ninguna sesión te necesita.');
+          }
+        };
+        if (pulsoNavigationAllowed(navigate)) navigate();
       },
       openSession: function openSessionAction(id) { if (views.has(id) && pulsoNavigationAllowed(() => openSessionAction(id))) selectSession(id); },
       toggleGrouping, showFilter, setTheme: applyTheme, rename: openRename, interrupt: focusInterruptControl,
@@ -2966,9 +3011,9 @@ let historySearch = { query: '', index: -1 };
 let historyReturn: { index: number; id: string } | null = null;
 /** xterm keeps scrollback + rows lines: at that length older output was cut from the view (the runner keeps it). */
 function historyTrimmed(view: View) { return view.term.buffer.active.length >= (view.term.options.scrollback ?? 1000) + view.term.rows; }
-function showHistory(id: string) {
-  const session = views.get(id)?.session; if (!session || !pulsoNavigationAllowed(() => showHistory(id))) return;
-  source.select(id, attentionSessions());
+function showHistory(id: string, markSeen: boolean) {
+  const session = views.get(id)?.session; if (!session || !pulsoNavigationAllowed(() => showHistory(id, markSeen))) return;
+  if (markSeen) acknowledgeSession(id);
   historyId = id; stageView = 'history'; historySearch = { query: '', index: -1 };
   openTerminal(views.get(id)!);
   $<HTMLInputElement>('#history-search').value = ''; text('#history-search-count', '');

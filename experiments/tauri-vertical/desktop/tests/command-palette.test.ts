@@ -70,6 +70,17 @@ test('groups are capped; the total keeps the real count', () => {
   assert.equal(section.items.length, 12); assert.equal(section.total, 30);
 });
 
+test('pane input ends a visit for terminal keys and Codex submit, excluding modifiers and app shortcuts', () => {
+  for (const event of [key('x'), key('ArrowUp'), key('c', { ctrlKey: true }), key('Dead'),
+    ...['Backspace', 'v', 'Enter', 'w'].map(k => key(k, { metaKey: true })),
+    { ...key('x'), isComposing: true }, { ...key('x'), keyCode: 229 }, { ...key('x'), defaultPrevented: true }])
+    assert.equal(m.isPaneInputKey(event, true), true, event.key);
+  for (const event of [key('Shift'), key('Meta'), key('Control'), key('Alt'), key('AltGraph'), key('CapsLock'),
+    key('J', { metaKey: true, shiftKey: true }), key('k', { metaKey: true })])
+    assert.equal(m.isPaneInputKey(event, true), false, event.key);
+  assert.equal(m.isPaneInputKey(key('P', { ctrlKey: true, shiftKey: true }), false), false);
+});
+
 test('shortcuts: existing Command-only chords and the platform palette chord', () => {
   assert.equal(m.matchShortcut(key('n', { metaKey: true }), true), 'new-session');
   assert.equal(m.matchShortcut(key('k', { metaKey: true }), true), 'search-sessions');

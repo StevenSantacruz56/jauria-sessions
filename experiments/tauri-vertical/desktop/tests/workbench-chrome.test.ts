@@ -159,33 +159,26 @@ test('decision tray separates causes and keeps each row stable during a visit', 
   assert.deepEqual(m.visitRows(survivor, ranks).map((row: any) => row.rowId), [first[1].rowId]);
 });
 
-test('next needs follows the bell across seen reordering, removals and wraparound', () => {
+test('next needs follows decision rows across additions, removals and wraparound', () => {
   const cycle = m.createNeedsCycle();
-  const rows = (...ids: string[]) => m.alertRows(ids.map(id => ({ id, reason: '', unseen: id !== 'seen' })),
-    (id: string) => id, (id: string) => ({ kind: ['notice', 'finished', 'working'].includes(id) ? id : 'needs', label: '' }));
-  cycle.update(rows('finished', 'notice', 'seen', 'permission', 'error'));
-  assert.equal(cycle.next('working'), 'permission');
-  cycle.update(rows('error', 'seen', 'permission', 'notice'));
-  assert.equal(cycle.next('permission'), 'error');
-  cycle.update(rows('permission', 'seen', 'notice'));
-  assert.equal(cycle.next('error'), 'seen');
-  assert.equal(cycle.next('seen'), 'notice');
-  assert.equal(cycle.next('notice'), 'permission');
-  cycle.update(rows('finished', 'working'));
-  assert.equal(cycle.next('permission'), null);
-  cycle.update(rows('permission', 'error'));
-  assert.equal(cycle.next('permission'), 'error');
-  cycle.update(rows('error'));
-  assert.equal(cycle.next('error'), 'error');
+  const row = (id: string, kind = 'needs') => ({ id, rowId: `${id}:${kind}`, kind });
+  cycle.update([row('a'), row('a'), row('finished', 'finished'), row('b'), row('notice', 'notice')]);
+  assert.equal(cycle.next(), 'a');
+  cycle.update([row('new'), row('a'), row('b')]);
+  assert.equal(cycle.next(), 'new', 'a new cause joins on the next press without resetting the pass');
+  cycle.update([row('a'), row('b')]);
+  assert.equal(cycle.next(), 'b', 'a removed row does not repeat a visited session');
+  assert.equal(cycle.next(), 'a', 'wrap starts at the first decision row');
+  cycle.update([row('b')]);
+  assert.equal(cycle.next(), 'b');
+  cycle.update([row('finished', 'finished'), row('notice', 'notice')]);
+  assert.equal(cycle.next(), null, 'non-decision causes are skipped');
 });
 
-test('first next-needs visit includes the focused session when it has highest priority', () => {
+test('first next-needs visit includes the focused decision and deduplicates its causes', () => {
   const cycle = m.createNeedsCycle();
-  const rows = m.alertRows([
-    { id: 'focused', reason: '', unseen: false },
-    { id: 'other', reason: '', unseen: true },
-  ], (id: string) => id, (id: string) => ({ kind: id === 'focused' ? 'needs' : 'notice', label: '' }));
-  cycle.update(rows);
-  assert.equal(cycle.next('focused'), 'focused');
-  assert.equal(cycle.next('focused'), 'other');
+  cycle.update([{ id: 'focused', rowId: 'focused:permission', kind: 'needs' }, { id: 'focused', rowId: 'focused:needs', kind: 'needs' }, { id: 'other', rowId: 'other:needs', kind: 'needs' }]);
+  assert.equal(cycle.next(), 'focused');
+  assert.equal(cycle.next(), 'other');
+  assert.equal(cycle.next(), 'focused');
 });

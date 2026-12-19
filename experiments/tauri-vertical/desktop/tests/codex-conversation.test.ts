@@ -356,6 +356,9 @@ test('seen applies only to the matching pending question and generation, without
   await f.selected();
   const statuses = () => f.byClass('codex-conversation-permission').map(row => row.textContent.includes('Vista, sigue pendiente'));
   assert.deepEqual(statuses(), [false, false]);
+  const pressed = f.button('Ver comando');
+  f.view.select({ id: 'a', status: 'running' }, ['1:q', '1:permission']);
+  assert.equal(f.button('Ver comando'), pressed, 'acknowledging preserves the pressed button until click');
   f.view.select({ id: 'a', status: 'running' }, ['1:q', '2:permission']);
   assert.deepEqual(statuses(), [false, true]);
   f.snapshot.requests[1].status = 'resolved';
