@@ -65,12 +65,21 @@ impl Runner {
         for row in &mut roots {
             let id=row["id"].as_str().unwrap();
             if children.iter().any(|c|c["id"]==id){continue}
-            let Some(session)=sessions.iter().find(|s|s["id"]==id) else {continue};
-            let Ok(grant)=authority.current(id,&self.process_generation(session)) else {continue};
-            let (kind,cwd,max)=grant.scope();
-            let verified=self.admissions.lock().unwrap().verify(&self.data_dir,id,kind=="claude").is_ok();
-            if verified && session["kind"]==kind && session["cwd"]==cwd && self.with_custody(session,|_|Ok(())).is_ok(){
-                *row=json!({"id":id,"enabled":true,"requiresConfirmation":false,"rootCwd":cwd,"maxChildren":max});
+            let session=sessions.iter().find(|s|s["id"]==id);
+            // A grant whose session or generation no longer matches is gone for
+            // good: restoring the row or the generation later must not revive it.
+            let grant=session.and_then(|s|authority.current(id,&self.process_generation(s)).ok());
+            let keep=match (session,grant) {
+                (Some(session),Some(grant))=>{
+                    let (kind,cwd,max)=grant.scope();
+                    let verified=self.admissions.lock().unwrap().verify(&self.data_dir,id,kind=="claude").is_ok();
+                    (verified && session["kind"]==kind && session["cwd"]==cwd && self.with_custody(session,|_|Ok(())).is_ok())
+                        .then(||json!({"id":id,"enabled":true,"requiresConfirmation":false,"rootCwd":cwd,"maxChildren":max}))
+                }
+                _=>None,
+            };
+            if let Some(enabled)=keep {
+                *row=enabled;
             } else if authority.revoke(id) {
                 // Restoring evidence later cannot revive a grant lost with custody.
                 let mut admitted=self.admissions.lock().unwrap();
@@ -197,6 +206,23 @@ mod tests {
         assert!(rpc(&r,"orchestration_set",args(&r,"a",true)).is_err());
         external.execute_batch("UPDATE codex_sessions SET native_thread_id='a'")?;
         assert_eq!(rpc(&r,"orchestration_tree",json!({}))?["roots"][0]["enabled"],false);
+        Ok(())
+    }
+
+    #[test]
+    fn restoring_codex_generation_does_not_restore_authority()->Result<()> {
+        let (_tmp,r)=fixture()?;
+        let _worker=codex(&r,"a")?;
+        *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+        let enabled=rpc(&r,"orchestration_set",args(&r,"a",true))?;
+        let external=rusqlite::Connection::open(r.data_dir.join("runner.sqlite"))?;
+        let generation:i64=external.query_row("SELECT generation FROM codex_sessions WHERE session_id='a'",[],|row|row.get(0))?;
+        external.execute("UPDATE codex_sessions SET generation=?1 WHERE session_id='a'",[generation+1])?;
+        let denied=rpc(&r,"orchestration_tree",json!({}))?;
+        assert_eq!(denied["roots"][0]["enabled"],false);
+        assert!(denied["revision"].as_u64().unwrap()>enabled["revision"].as_u64().unwrap());
+        external.execute("UPDATE codex_sessions SET generation=?1 WHERE session_id='a'",[generation])?;
+        assert_eq!(rpc(&r,"orchestration_tree",json!({}))?["roots"][0]["enabled"],false,"a restored generation needs a new confirmation");
         Ok(())
     }
 
