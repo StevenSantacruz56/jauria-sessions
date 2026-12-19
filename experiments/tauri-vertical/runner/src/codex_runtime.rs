@@ -15,6 +15,7 @@ pub enum Intent {
 }
 #[derive(Clone)]
 pub struct Control { pub stop: Arc<AtomicBool>, pub ready:Arc<AtomicBool>, pub tx: SyncSender<Intent>, pub generation: i64,
+    pub thread: Arc<std::sync::OnceLock<String>>,
     /// Runner attention ledger; told only about newly inserted permission requests.
     pub attention: Option<Arc<crate::agent_attention::Attention>>,
     /// PID of the provider process last spawned for this session (0: none).
@@ -60,7 +61,7 @@ impl Control {
 }
 pub fn channel(generation: i64) -> (Control, Receiver<Intent>) {
     let (tx, rx) = mpsc::sync_channel(32);
-    (Control { stop: Arc::new(AtomicBool::new(false)), ready:Arc::new(AtomicBool::new(false)), tx, generation, attention: None, pid: Arc::new(AtomicU32::new(0)), retention: None, stop_cause: Arc::new(AtomicU8::new(STOP_NONE)) }, rx)
+    (Control { thread:Default::default(), stop: Arc::new(AtomicBool::new(false)), ready:Arc::new(AtomicBool::new(false)), tx, generation, attention: None, pid: Arc::new(AtomicU32::new(0)), retention: None, stop_cause: Arc::new(AtomicU8::new(STOP_NONE)) }, rx)
 }
 fn lock<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
     m.lock().map_err(|_| anyhow::anyhow!("Actor mutex poisoned"))
@@ -473,6 +474,7 @@ pub fn run(db: Arc<Mutex<Store>>, admission: Arc<Mutex<()>>, control: Control,
         ensure!(session["generation"] == control.generation, "Stale connection generation");
         let mut params = json!({"cwd":cwd.to_str().context("Non UTF-8 cwd")?,"approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":"workspace-write"});
         let resume = session["nativeThreadId"].as_str().filter(|s| !s.is_empty());
+        ensure!(resume==control.thread.get().map(String::as_str),"Codex thread changed before boot");
         if let Some(thread) = resume { params["threadId"] = json!(thread); params["excludeTurns"] = json!(true); }
         thread_requested=true;
         let reply = boot_rpc(p,&control,deadline,4,if resume.is_some(){"thread/resume"}else{"thread/start"},params)?;
@@ -481,6 +483,7 @@ pub fn run(db: Arc<Mutex<Store>>, admission: Arc<Mutex<()>>, control: Control,
         let thread = text(&reply["thread"],"id")?.to_owned();
         ensure!(resume.is_none_or(|old| old == thread), "Resume returned another thread");
         ensure!(Instant::now() < deadline && !control.stop.load(Ordering::Acquire), "Boot stopped or expired");
+        ensure!(control.thread.get_or_init(||thread.clone())==&thread,"Codex thread changed");
         { let mut store = lock(&db)?; ledger::bind_thread(&store.0,&session_id,control.generation,&thread)?;
             store.activate(&session_id,p.pid())?; }
         control.ready.store(true,Ordering::Release);

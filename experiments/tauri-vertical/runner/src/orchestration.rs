@@ -1,6 +1,7 @@
 //! Only the runner may commit a native decision. Neither the socket token nor
 //! any field supplied by a webview is evidence of human confirmation.
-use crate::orchestration_store as store;
+use crate::{native_sessions::{self,Binding},orchestration_store as store};
+use serde_json::Value;
 use anyhow::{Context,Result,ensure};
 use rusqlite::Connection;
 use std::{collections::{HashMap,HashSet},ffi::CString,fs::File,os::unix::{ffi::OsStrExt,fs::MetadataExt,io::{AsRawFd,FromRawFd}},path::{Path,Component}};
@@ -42,30 +43,117 @@ impl Directory {
     }
 }
 
-// The native reservation is durable across runner restarts. Resolve aliases
-// without inserting new launches (the original parent may already be revoked).
-pub fn children(db:&Connection, profile:&Path)->Result<Vec<serde_json::Value>> {
-    let mut rows=store::links(db)?;
-    inherit_native(db,profile,&mut rows,true)?;
-    Ok(rows)
+// Scoped to a runner generation. Never acquire DB, authority or lifecycle
+// locks while holding this state. Status can read it even on a cache hit.
+#[derive(Default)]
+pub struct Admissions {
+    bindings: HashMap<String,Binding>,
+    children: HashMap<String,Value>,
+    history: Vec<Value>,
+    links: Vec<Value>,
+    pub revision: u64,
 }
 
-pub fn history(db:&Connection,profile:&Path)->Result<Vec<serde_json::Value>> {
-    let mut rows=store::history(db)?;
-    inherit_native(db,profile,&mut rows,false)?;
+impl Admissions {
+    // Observe external edits without trusting persisted epochs as a clock.
+    pub fn observe(&mut self,db:&Connection)->Result<()>{
+        let history=store::history(db)?;
+        let links=store::links(db)?;
+        if history!=self.history || links!=self.links {
+            self.revision+=1;
+            self.history=history;
+            self.links=links;
+        }
+        Ok(())
+    }
+
+    fn binding(&self,profile:&Path,id:&str)->Result<Option<Binding>>{
+        match self.bindings.get(id) {
+            Some(binding)=>Ok(Some(binding.clone())),
+            None=>native_sessions::load(profile,id),
+        }
+    }
+
+    pub fn tree(&mut self,db:&Connection,profile:&Path)->Result<(Vec<Value>,Vec<Value>,u64)>{
+        self.observe(db)?;
+        let mut roots=self.history.clone();
+        let mut children=self.links.clone();
+        inherit_native(db,profile,&mut roots,false,self)?;
+        inherit_native(db,profile,&mut children,true,self)?;
+        for pinned in self.children.values() {
+            if let Some(row)=children.iter_mut().find(|row|row["id"]==pinned["id"]) {
+                *row=pinned.clone();
+            } else {
+                children.push(pinned.clone());
+            }
+        }
+        Ok((roots,children,self.revision))
+    }
+
+    // Called before spawn. Pin the exact reservation passed to the CLI and
+    // its entire chain, including sources from an earlier runner generation.
+    pub fn admit(&mut self,db:&Connection,profile:&Path,id:&str,binding:Option<&Binding>)->Result<()>{
+        if let Some(first)=binding {
+            let mut key=id.to_owned();
+            let mut seen=HashSet::new();
+            let mut chain=Vec::new();
+            loop {
+                ensure!(seen.insert(key.clone()),"Ciclo de reanudación");
+                let current=native_sessions::load(profile,&key)?.context("Falta la reserva nativa")?;
+                ensure!(current.provider==first.provider && current.conversation_id.eq_ignore_ascii_case(&first.conversation_id)
+                    && (key!=id || &current==first) && self.bindings.get(&key).is_none_or(|old|old==&current),
+                    "Cambió la identidad nativa");
+                let next=current.resumed_from.clone();
+                chain.push((key,current));
+                let Some(source)=next else {break};
+                key=source;
+            }
+            self.bindings.extend(chain);
+        }
+        let mut rows=store::links(db)?;
+        if binding.is_some(){inherit_native(db,profile,&mut rows,true,self)?;}
+        if let Some(child)=rows.into_iter().find(|row|row["id"]==id) {
+            if let Some(previous)=self.children.get(id) {
+                ensure!(previous==&child,"Cambió el parentesco de la sesión");
+            } else {
+                self.children.insert(id.to_owned(),child);
+                self.revision+=1;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn verify(&self,profile:&Path,id:&str,claude:bool)->Result<()>{
+        ensure!(!self.children.contains_key(id),"Una hija no puede orquestar");
+        if claude {
+            let mut key=id;
+            loop {
+                let expected=self.bindings.get(key).context("Falta la identidad admitida")?;
+                ensure!(native_sessions::load(profile,key)?.as_ref()==Some(expected),"Cambió la identidad nativa");
+                let Some(source)=expected.resumed_from.as_deref() else {break};
+                key=source;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn children(db:&Connection,profile:&Path)->Result<Vec<Value>> {
+    let mut rows=store::links(db)?;
+    inherit_native(db,profile,&mut rows,true,&Admissions::default())?;
     Ok(rows)
 }
 
 // A resumed root inherits only a hint. An explicit decision for its local ID
 // takes precedence. Children always inherit the restriction, even after revoke.
-fn inherit_native(db:&Connection,profile:&Path,rows:&mut Vec<serde_json::Value>,child:bool)->Result<()> {
+fn inherit_native(db:&Connection,profile:&Path,rows:&mut Vec<serde_json::Value>,child:bool,admitted:&Admissions)->Result<()> {
     if rows.is_empty(){return Ok(())}
     let mut direct=HashMap::new();
     let mut conversations=HashMap::new();
     for row in rows.iter() {
         let id=row["id"].as_str().unwrap();
         direct.insert(id.to_owned(),row.clone());
-        if let Some(binding)=crate::native_sessions::load(profile,id)? {
+        if let Some(binding)=admitted.binding(profile,id)? {
             conversations.insert(binding.conversation_id.to_ascii_lowercase(),row.clone());
         }
     }
@@ -79,7 +167,7 @@ fn inherit_native(db:&Connection,profile:&Path,rows:&mut Vec<serde_json::Value>,
         loop {
             if unrelated.contains(&cursor) {break}
             ensure!(seen.insert(cursor.clone()),"Ciclo de reanudación");
-            let Some(binding)=crate::native_sessions::load(profile,&cursor)? else {break};
+            let Some(binding)=admitted.binding(profile,&cursor)? else {break};
             let source=binding.resumed_from;
             if let Some(parent)=source.as_ref().and_then(|s|direct.get(s))
                 .or_else(||conversations.get(&binding.conversation_id.to_ascii_lowercase())) {
@@ -109,7 +197,7 @@ impl Decision {
         let mut links=store::links(db)?;
         let direct=links.len();
         ensure!(!links.iter().any(|c|c["id"]==id),"Una hija no puede orquestar");
-        inherit_native(db,profile,&mut links,true)?;
+        inherit_native(db,profile,&mut links,true,&Admissions::default())?;
         ensure!(!links[direct..].iter().any(|c|c["id"]==id),"Una hija no puede orquestar");
         ensure!(max>0 && max<limit && limit<=8,"La cuota debe dejar una plaza para el padre");
         let (provider,cwd):(String,String)=db.query_row("SELECT kind,cwd FROM sessions WHERE id=? AND status='running' AND kind IN ('claude','codex')",[id],|r|Ok((r.get(0)?,r.get(1)?))).context("Se necesita una sesión de agente activa")?;
@@ -160,9 +248,9 @@ impl Authority {
 
     pub fn epoch(&self,id:&str)->u64 { self.epochs.get(id).copied().unwrap_or_default() }
 
-    pub fn revoke(&mut self,id:&str) {
-        self.active.remove(id);
+    pub fn revoke(&mut self,id:&str)->bool {
         *self.epochs.entry(id.into()).or_default()+=1;
+        self.active.remove(id).is_some()
     }
 
     pub fn publish(&mut self,confirmed:Confirmed,generation:&str){

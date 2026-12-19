@@ -252,6 +252,7 @@ pub struct Runner {
     terminal_streams: Arc<crate::terminal_stream::TerminalStreams>,
     confirmation: Mutex<()>,
     authority: Mutex<crate::orchestration::Authority>,
+    admissions: Mutex<crate::orchestration::Admissions>,
     #[cfg(test)] test_dialog: Mutex<Box<dyn Fn(&str)->Result<(bool,Duration)>+Send>>,
     #[cfg(test)] fixture_claude: bool,
     status_cache: Mutex<Value>,
@@ -357,7 +358,7 @@ impl Runner {
         };
         let retention=Arc::new(crate::auto_purge::Wake::default());
         terminal_streams.set_retention_wake(retention.clone());
-        let runner=Self {data_dir, socket, token, generation, terminal_streams, settings, pulso, attention, retention, retention_worker:Mutex::new(None), confirmation:Mutex::new(()),authority:Default::default(),
+        let runner=Self {data_dir, socket, token, generation, terminal_streams, settings, pulso, attention, retention, retention_worker:Mutex::new(None), confirmation:Mutex::new(()),authority:Default::default(),admissions:Default::default(),
             #[cfg(test)] fixture_claude:false,
             #[cfg(test)] test_dialog:Mutex::new(Box::new(|_|bail!("Diálogo no configurado"))),
             status_cache:Mutex::new(Value::Null), _lock:lock, db, owned:Mutex::new(HashMap::new()), mutations:Arc::new(Mutex::new(())), workspace_mutations:Mutex::new(()), quitting:AtomicBool::new(false), quota_cache:Mutex::new(json!({"codex":{"available":false,"error":"Pulsa actualizar para consultar"},"claude":{"available":false,"error":"Sin consultar"}})), quota_refreshing:AtomicBool::new(false), quota_task:Mutex::new(None),codex_jobs:Mutex::new(HashMap::new()), resources:Mutex::new(crate::resources::ResourcesSampler::default()),
@@ -376,9 +377,12 @@ impl Runner {
     /// order as rename: a pre-rename snapshot cannot overwrite the renamed fallback.
     fn refresh_status_cache(&self, db: &Store) {
         let value=(|| -> Result<Value> {
-            Ok(json!({"pid":std::process::id(),"generation":self.generation,"sessions":db.sessions()?,"lastSeq":db.last_seq()?,"statusVersion":2,"orchestrationVersion":1,"orchestrationRevision":crate::orchestration_store::revision(&db.0)?,"pulsoVersion":1,"pulsoBoardVersion":1,"pulsoAvailable":self.pulso.as_ref().is_some_and(|p|p.available()),"nativeResumeVersion":1,"terminalSessionVersion":1,"normalTerminalVersion":1,"claudeNativeConfigVersion":1,"terminalStreamVersion":1,"nativePermissionsVersion":1,"runnerVersion":env!("CARGO_PKG_VERSION"),"runnerCommit":env!("JAURIA_RUNNER_COMMIT"),"telemetryVersion":1,"codexVersion":1,"retention":db.retention()?}))
+            self.admissions.lock().unwrap().observe(&db.0)?;
+            Ok(json!({"pid":std::process::id(),"generation":self.generation,"sessions":db.sessions()?,"lastSeq":db.last_seq()?,"statusVersion":2,"orchestrationVersion":1,"pulsoVersion":1,"pulsoBoardVersion":1,"pulsoAvailable":self.pulso.as_ref().is_some_and(|p|p.available()),"nativeResumeVersion":1,"terminalSessionVersion":1,"normalTerminalVersion":1,"claudeNativeConfigVersion":1,"terminalStreamVersion":1,"nativePermissionsVersion":1,"runnerVersion":env!("CARGO_PKG_VERSION"),"runnerCommit":env!("JAURIA_RUNNER_COMMIT"),"telemetryVersion":1,"codexVersion":1,"retention":db.retention()?}))
         })();
-        if let Ok(value)=value { *self.status_cache.lock().unwrap()=value; }
+        if let Ok(value)=value {
+            *self.status_cache.lock().unwrap()=value;
+        }
     }
 
     fn inventory(&self, sid: u32) -> Result<Vec<u32>> {
@@ -650,6 +654,7 @@ impl Runner {
             self.db.try_lock().ok().map(|db| self.refresh_status_cache(&db));
             let mut result=self.status_cache.lock().unwrap().clone();
             ensure!(!result.is_null(),"Storage status unavailable; terminal_live and owned controls remain available");
+            result["orchestrationRevision"]=json!(self.admissions.lock().unwrap().revision);
             // Settings remain current even when SQLite uses the cached fallback.
             result["pulsoAvailable"]=json!(self.pulso.as_ref().is_some_and(|p|p.available()));
             result["settings"]=self.settings.snapshot();
@@ -899,7 +904,7 @@ impl Runner {
             cmd.env("HOME",&self.data_dir);
             cmd.cwd(&cwd);
         }
-        if let Some(binding)=binding {
+        if let Some(binding)=&binding {
             cmd.arg(if args["resumeFrom"].is_string() {"--resume"} else {"--session-id"});
             cmd.arg(&binding.conversation_id);
         }
@@ -942,7 +947,17 @@ impl Runner {
         let mut session = json!({"id":id,"title":title,"kind":kind,"status":"starting","pid":null,"rows":size.rows,"cols":size.cols,
             "cwd":cwd,"workspace":workspace,"detail":{"terminalStream":{"generation":self.generation,"history":{"state":"recording","lastFrame":0,"durableFrame":0}}}});
         self.terminal_streams.prepare_register(&session)?;
-        self.db.lock().unwrap().insert_native(&session)?;
+        {
+            let mut db=self.db.lock().unwrap();
+            db.insert_native(&session)?;
+            if matches!(kind,"claude"|"codex") {
+                let result=self.admissions.lock().unwrap().admit(&db.0,&self.data_dir,id,binding.as_ref());
+                if let Err(error)=result {
+                    db.state(id,"failed",json!({"reason":"Native identity admission failed"}))?;
+                    return Err(error);
+                }
+            }
+        }
         let mut child = match pair.slave.spawn_command(cmd) {
             Ok(child) => child,
             Err(e) => { self.db.lock().unwrap().state(id,"failed",json!({"reason":e.to_string()}))?; return Err(e.context("spawn PTY child")); }
@@ -975,7 +990,7 @@ impl Runner {
             let _=self.db.lock().unwrap().state(id,"failed",json!({"reason":"native live admission failed; owned child stopped before publication"}));
             return Err(error);
         }
-        self.authority.lock().unwrap().revoke(id);
+        self.expire_orchestration(id);
         self.owned.lock().unwrap().insert(id.to_owned(),owned.clone());
         self.read_output(id.to_owned(),owned.clone(),reader);
         let runner = self.clone();
@@ -1030,6 +1045,7 @@ impl Runner {
             };
             owned.exited.store(true,Ordering::Release);
             drop(life);
+            runner.expire_orchestration(&id);
             let until = Instant::now() + Duration::from_millis(500);
             while !owned.reader_done.load(Ordering::Acquire) && Instant::now() < until { thread::sleep(Duration::from_millis(5)); }
             let (status, mut detail) = if owned.reader_done.load(Ordering::Acquire) {
@@ -2343,7 +2359,7 @@ mod orchestration_tests {
             for id in ["parent","child"] { db.state(id,"exited",json!({}))?; }
         }
         let tree=rpc(&r,"orchestration_tree",json!({}))?;
-        assert_eq!(tree["revision"],2);
+        assert!(tree["revision"].as_u64().unwrap()>0);
         let purged=rpc(&r,"purge_history",json!({"id":"child","confirmed":true}))?;
         assert_eq!(purged["purgedRanges"],1);
         assert_eq!(rpc(&r,"orchestration_tree",json!({}))?,tree);
@@ -2358,13 +2374,13 @@ mod orchestration_tests {
         assert!(rpc(&r,"orchestration_set",args.clone()).is_err());
         args["generation"]=json!(r.generation);
         let revoke=rpc(&r,"orchestration_set",args.clone())?;
-        assert_eq!(revoke["revision"],3);
+        assert!(revoke["revision"].as_u64()>tree["revision"].as_u64());
         assert_eq!(rpc(&r,"orchestration_set",args.clone())?,revoke);
         args["id"]=json!("child");
         args["enabled"]=json!(true);
         assert!(rpc(&r,"orchestration_set",args).unwrap_err().to_string().contains("hija"));
         assert_eq!(rpc(&r,"orchestration_tree",json!({}))?["children"],tree["children"]);
-        assert_eq!(rpc(&r,"status",json!({}))?["orchestrationRevision"],3);
+        assert_eq!(rpc(&r,"status",json!({}))?["orchestrationRevision"],revoke["revision"]);
         Ok(())
     }
 }

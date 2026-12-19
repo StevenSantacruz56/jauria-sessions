@@ -144,7 +144,7 @@ fn child_never_becomes_a_parent_even_after_purge_revocation_and_restart()->Resul
     let purged=app.rpc("purge_history",json!({"id":"child","confirmed":true}));
     assert_eq!(purged["purgedRanges"],1);
     let revoked=app.rpc("orchestration_set",set("parent",&status,false,1));
-    assert_eq!(revoked["revision"],3);
+    assert!(revoked["revision"].as_u64()>tree["revision"].as_u64());
     assert_eq!(app.rpc("orchestration_set",set("parent",&status,false,1)),revoked);
     app.stop();
     app.launch();
@@ -180,7 +180,8 @@ fn component_boundaries_symlinks_and_replacement_during_confirmation()->Result<(
     fs::rename(&root,root.with_file_name("old"))?;
     fs::create_dir(&root)?;
     assert!(pending.confirm(&|_|Ok((true,Duration::ZERO)))?.record(&db,&root,2).is_err());
-    assert_eq!(orchestration_store::revision(&db)?,0);
+    assert!(orchestration_store::history(&db)?.is_empty());
+    assert!(orchestration_store::links(&db)?.is_empty());
     Ok(())
 }
 

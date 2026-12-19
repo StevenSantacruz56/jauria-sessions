@@ -62,6 +62,8 @@ export class Orchestration {
     const { id, generation, enabled, maxChildren } = args;
     const result = await request<{ id: string; enabled: boolean; maxChildren: number; revision: number }>(
       'orchestration_set', { id, generation, enabled, maxChildren });
+    // Discard in-flight reads too, even if a runner reuses a revision.
+    this.reset();
     if (result.id !== id || result.enabled !== enabled || result.maxChildren !== maxChildren) throw new Error('La autorización no se pudo verificar.');
     return result;
   }

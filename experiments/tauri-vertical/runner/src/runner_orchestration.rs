@@ -1,7 +1,13 @@
 use super::*;
-use crate::{orchestration::{self,Decision},orchestration_store as store};
+use crate::{orchestration::Decision,orchestration_store as store};
 
 impl Runner {
+    pub(super) fn expire_orchestration(&self,id:&str) {
+        if self.authority.lock().unwrap().revoke(id) {
+            self.admissions.lock().unwrap().revision+=1;
+        }
+    }
+
     fn process_generation(&self,session:&Value)->String {
         match session["codex"]["generation"].as_i64() {
             Some(n)=>format!("{}:{n}",self.generation),
@@ -19,6 +25,7 @@ impl Runner {
             let job=jobs.get(id).context("Codex sin custodia")?;
             let check=||{
                 ensure!(session["kind"]=="codex" && job.control.generation==n && job.live()
+                    && job.control.thread.get().is_some_and(|thread|session["codex"]["nativeThreadId"]==*thread)
                     && job.root.to_str()==session["cwd"].as_str()
                     && !job.control.stop.load(Ordering::Acquire),"Codex cambió de generación o terminó");
                 Ok(())
@@ -43,12 +50,12 @@ impl Runner {
 
     pub(super) fn orchestration_tree(&self)->Result<Value>{
         let _gate=self.mutations.lock().unwrap();
-        let (mut roots,children,revision,sessions)={
+        let (mut roots,children,mut revision,sessions)={
             let db=self.db.lock().unwrap();
-            (orchestration::history(&db.0,&self.data_dir)?,orchestration::children(&db.0,&self.data_dir)?,
-             store::revision(&db.0)?,db.sessions()?)
+            let (roots,children,revision)=self.admissions.lock().unwrap().tree(&db.0,&self.data_dir)?;
+            (roots,children,revision,db.sessions()?)
         };
-        let authority=self.authority.lock().unwrap();
+        let mut authority=self.authority.lock().unwrap();
         // An external deletion of history must not hide the revoke action.
         for id in authority.sessions() {
             if !roots.iter().any(|row|row["id"]==id) {
@@ -61,8 +68,14 @@ impl Runner {
             let Some(session)=sessions.iter().find(|s|s["id"]==id) else {continue};
             let Ok(grant)=authority.current(id,&self.process_generation(session)) else {continue};
             let (kind,cwd,max)=grant.scope();
-            if session["kind"]==kind && session["cwd"]==cwd && self.with_custody(session,|_|Ok(())).is_ok(){
+            let verified=self.admissions.lock().unwrap().verify(&self.data_dir,id,kind=="claude").is_ok();
+            if verified && session["kind"]==kind && session["cwd"]==cwd && self.with_custody(session,|_|Ok(())).is_ok(){
                 *row=json!({"id":id,"enabled":true,"requiresConfirmation":false,"rootCwd":cwd,"maxChildren":max});
+            } else if authority.revoke(id) {
+                // Restoring evidence later cannot revive a grant lost with custody.
+                let mut admitted=self.admissions.lock().unwrap();
+                admitted.revision+=1;
+                revision=admitted.revision;
             }
         }
         roots.retain(|row|row["maxChildren"].is_number());
@@ -82,7 +95,7 @@ impl Runner {
             session()?;
             let mut authority=self.authority.lock().unwrap();
             let quota=authority.current(id,generation).ok().map(|g|g.scope().2);
-            authority.revoke(id);
+            if authority.revoke(id){self.admissions.lock().unwrap().revision+=1;}
             drop(authority);
             let mut db=self.db.lock().unwrap();
             let tx=db.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -90,9 +103,9 @@ impl Runner {
             let stored=tx.query_row("SELECT coalesce((SELECT max_children FROM orchestration_grants WHERE session_id=?1),?2)",
                 rusqlite::params![id,max as i64],|r|r.get::<_,i64>(0))?;
             let max=quota.map(|n|n as i64).unwrap_or(stored);
-            let revision=store::revision(&tx)?;
             tx.commit()?;
             self.refresh_status_cache(&db);
+            let revision=self.admissions.lock().unwrap().revision;
             return Ok(json!({"id":id,"enabled":false,"maxChildren":max,"revision":revision}))
         }
         let _dialog=self.confirmation.try_lock().map_err(|_|anyhow::anyhow!("Ya hay una confirmación pendiente"))?;
@@ -100,6 +113,7 @@ impl Runner {
             let _gate=self.mutations.lock().unwrap();
             let s=session()?;
             let (decision,dir)=Decision::prepare(&self.db.lock().unwrap().0,&self.data_dir,id,max,self.settings.limit())?;
+            self.admissions.lock().unwrap().verify(&self.data_dir,id,s["kind"]=="claude")?;
             self.with_custody(&s,|_|Ok(()))?;
             let epoch=self.authority.lock().unwrap().epoch(id);
             (decision,dir,epoch,s)
@@ -114,16 +128,24 @@ impl Runner {
             ensure!(authority.epoch(id)==fence,"Autorización cancelada");
             let mut db=self.db.lock().unwrap();
             let tx=db.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let process=tx.query_row("SELECT (SELECT generation FROM codex_sessions WHERE session_id=s.id),pid FROM sessions s WHERE id=?",[id],
-                |row|Ok((row.get::<_,Option<i64>>(0)?,row.get::<_,Option<u32>>(1)?)))?;
-            ensure!(s["codex"]["generation"]==json!(process.0) && s["pid"]==json!(process.1),"La sesión cambió de proceso");
+            let process=tx.query_row("SELECT c.generation,s.pid,c.native_thread_id FROM sessions s LEFT JOIN codex_sessions c ON c.session_id=s.id WHERE s.id=?",[id],
+                |row|Ok((row.get::<_,Option<i64>>(0)?,row.get::<_,Option<u32>>(1)?,row.get::<_,Option<String>>(2)?)))?;
+            ensure!(s["codex"]["generation"]==json!(process.0) && s["pid"]==json!(process.1) && s["codex"]["nativeThreadId"]==json!(process.2),"La sesión cambió de proceso");
             confirmed.record(&tx,&self.data_dir,self.settings.limit())?;
-            let revision=store::revision(&tx)?;
+            let verify=||self.admissions.lock().unwrap().verify(&self.data_dir,id,s["kind"]=="claude");
             check()?;
+            verify()?;
             tx.commit()?;
             check()?;
+            verify()?;
+            if let Some(thread)=process.2 {
+                let current=crate::codex_store::get_session(&db.0,id)?;
+                ensure!(current["nativeThreadId"]==thread && current["generation"]==json!(process.0),"Cambió el hilo nativo de Codex");
+            }
             authority.publish(confirmed,generation);
+            self.admissions.lock().unwrap().revision+=1;
             self.refresh_status_cache(&db);
+            let revision=self.admissions.lock().unwrap().revision;
             Ok(json!({"id":id,"enabled":true,"maxChildren":max,"revision":revision}))
         })
     }
@@ -154,18 +176,57 @@ mod tests {
     fn codex(r:&Runner,id:&str)->Result<std::sync::mpsc::Sender<()>>{
         r.db.lock().unwrap().insert_codex(&json!({"id":id,"title":id,"kind":"codex","cwd":r.data_dir,"status":"running","rows":24,"cols":80}))?;
         let (control,_rx)=crate::codex_runtime::channel(1);
+        crate::codex_store::bind_thread(&r.db.lock().unwrap().0,id,1,id)?;
+        control.thread.set(id.into()).unwrap();
         let (tx,end)=channel();
         let worker=thread::spawn(move||{let _=end.recv();});
         r.codex_jobs.lock().unwrap().insert(id.into(),CodexJob{root:r.data_dir.clone(),control,worker,done:Default::default()});
         Ok(tx)
     }
     #[test]
+    fn restoring_codex_thread_does_not_restore_authority()->Result<()> {
+        let (_tmp,r)=fixture()?;
+        let _worker=codex(&r,"a")?;
+        *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+        let enabled=rpc(&r,"orchestration_set",args(&r,"a",true))?;
+        let external=rusqlite::Connection::open(r.data_dir.join("runner.sqlite"))?;
+        external.execute_batch("UPDATE codex_sessions SET native_thread_id='different'")?;
+        let denied=rpc(&r,"orchestration_tree",json!({}))?;
+        assert_eq!(denied["roots"][0]["enabled"],false);
+        assert!(denied["revision"].as_u64().unwrap()>enabled["revision"].as_u64().unwrap());
+        assert!(rpc(&r,"orchestration_set",args(&r,"a",true)).is_err());
+        external.execute_batch("UPDATE codex_sessions SET native_thread_id='a'")?;
+        assert_eq!(rpc(&r,"orchestration_tree",json!({}))?["roots"][0]["enabled"],false);
+        Ok(())
+    }
+
+    #[test]
+    fn revision_advances_when_history_is_rebuilt()->Result<()> {
+        let (_tmp,r)=fixture()?;
+        let _worker=codex(&r,"a")?;
+        let external=rusqlite::Connection::open(r.data_dir.join("runner.sqlite"))?;
+        store::grant(&external,"a",r.data_dir.to_str().unwrap(),1,(1,1))?;
+        let before=rpc(&r,"orchestration_tree",json!({}))?;
+        assert_eq!(before["roots"][0]["requiresConfirmation"],true);
+        external.execute_batch("DELETE FROM orchestration_grants")?;
+        *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+        let result=rpc(&r,"orchestration_set",args(&r,"a",true))?;
+        assert_eq!(external.query_row("SELECT epoch FROM orchestration_grants",[],|row|row.get::<_,i64>(0))?,1);
+        assert!(result["revision"].as_u64().unwrap()>before["revision"].as_u64().unwrap());
+        assert_eq!(rpc(&r,"status",json!({}))?["orchestrationRevision"],result["revision"]);
+        let tree=rpc(&r,"orchestration_tree",json!({}))?;
+        assert_eq!(tree["revision"],result["revision"]);
+        assert_eq!(tree["roots"][0]["enabled"],true);
+        Ok(())
+    }
+
+    #[test]
     fn rpc_requires_dialog_and_never_trusts_external_history()->Result<()>{
         let (tmp,r)=fixture()?;
         let tx=codex(&r,"a")?;
         let set=||rpc(&r,"orchestration_set",args(&r,"a",true));
         let external=rusqlite::Connection::open(r.data_dir.join("runner.sqlite"))?;
-        let identity=orchestration::Directory::open(&r.data_dir,Path::new("."))?.identity()?;
+        let identity=crate::orchestration::Directory::open(&r.data_dir,Path::new("."))?.identity()?;
         store::grant(&external,"a",r.data_dir.to_str().unwrap(),1,identity)?;
         let root=||Ok::<_,anyhow::Error>(rpc(&r,"orchestration_tree",json!({}))?["roots"][0].clone());
         assert_eq!(root()?["enabled"],false);
@@ -209,7 +270,7 @@ mod tests {
 
     #[test]
     fn pending_rpc_checks_own_epoch_and_live_worker()->Result<()>{
-        for event in ["a","b","done","generation","stop","finished","root"] {
+        for event in ["a","b","done","generation","stop","finished","root","thread"] {
             let (_tmp,r)=fixture()?;
             let end=codex(&r,"a")?;
             let _b=codex(&r,"b")?;
@@ -225,6 +286,7 @@ mod tests {
             wait.recv_timeout(Duration::from_secs(5))?;
             match event {
                 "a"|"b"=>{rpc(&r,"orchestration_set",args(&r,event,false))?;},
+                "thread"=>{r.db.lock().unwrap().0.execute("UPDATE codex_sessions SET native_thread_id=NULL WHERE session_id='a'",[])?;},
                 "root"=>r.codex_jobs.lock().unwrap().get_mut("a").unwrap().root.push("changed"),
                 "done"=>r.codex_jobs.lock().unwrap()["a"].done.store(true,Ordering::Release),
                 "generation"=>r.codex_jobs.lock().unwrap().get_mut("a").unwrap().control.generation=2,
@@ -274,6 +336,27 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn changed_native_reservation_cancels_pending_and_future_grants()->Result<()> {
+        let (_tmp,r)=fixture()?;
+        start(&r)?;
+        let profile=r.data_dir.clone();
+        *r.test_dialog.lock().unwrap()=Box::new(move|_|{
+            fs::remove_file(profile.join("native-sessions/original.json"))?;
+            crate::native_sessions::reserve(&profile,"original","claude",&crate::native_sessions::new_uuid()?,None)?;
+            Ok((true,Duration::ZERO))
+        });
+        assert!(enable(&r,"original").is_err());
+        *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+        assert!(enable(&r,"original").is_err());
+        fs::remove_file(r.data_dir.join("native-sessions/original.json"))?;
+        assert!(enable(&r,"original").is_err());
+        assert!(rpc(&r,"orchestration_tree",json!({}))?["roots"].as_array().unwrap().is_empty());
+        rpc(&r,"stop",json!({"id":"original"}))?;
+        r.cleanup_owned();
+        Ok(())
+    }
+
+    #[test]
     fn resumed_native_root_needs_fresh_dialog()->Result<()>{
         let (tmp,r)=fixture()?;
         start(&r)?;
@@ -308,13 +391,25 @@ mod tests {
             store::revoke(&db.0,"parent")?;
         }
         let resume=|r:&Arc<Runner>,source:&str,id:&str|->Result<()>{
+            let before=rpc(r,"status",json!({}))?["orchestrationRevision"].as_u64().unwrap();
             rpc(r,"resume_native",json!({"sourceId":source,"id":id,"rows":24,"cols":80}))?;
             let binding=crate::native_sessions::load(&r.data_dir,id)?.unwrap();
             assert_eq!(binding.conversation_id,conversation);
             assert_eq!(binding.resumed_from.as_deref(),Some(source));
             let tree=rpc(r,"orchestration_tree",json!({}))?;
+            assert!(tree["revision"].as_u64().unwrap()>before);
+            assert_eq!(rpc(r,"status",json!({}))?["orchestrationRevision"],tree["revision"]);
             assert!(tree["children"].as_array().unwrap().iter().any(|c|c["id"]==id && c["parentId"]=="parent"));
             assert!(enable(r,id).unwrap_err().to_string().contains("hija"));
+            if id=="again" {
+                *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+                fs::remove_file(r.data_dir.join("native-sessions/again.json"))?;
+                r.with_custody(&r.db.lock().unwrap().session(id)?.unwrap(),|_|Ok(()))?;
+                let after=rpc(r,"orchestration_tree",json!({}))?;
+                let result=enable(r,id);
+                assert_eq!(after["children"],tree["children"]);
+                assert!(result.unwrap_err().to_string().contains("hija"));
+            }
             rpc(r,"stop",json!({"id":id}))?;
             Ok(())
         };

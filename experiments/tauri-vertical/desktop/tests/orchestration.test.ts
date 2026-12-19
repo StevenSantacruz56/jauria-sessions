@@ -86,3 +86,18 @@ test('el historial exige reconfirmación y un nuevo proceso invalida el árbol e
     { id: 's', enabled: true, maxChildren: 1, generation: 'one:2' });
   assert.equal(model.change(snapshot(2), { ...session, status: 'exited' }, 1), null);
 });
+
+test('reconstruir el historial con la misma revisión permite revocar tras confirmar', async () => {
+  const model = new Orchestration();
+  const snapshot = { ...status, orchestrationRevision: 1, sessions: [session] };
+  const root = { id: 's', enabled: false, requiresConfirmation: true, rootCwd: '/a', maxChildren: 1 };
+  const read = async <T>() => ({ ...empty, revision: 1, roots: [{ ...root }] }) as T;
+  await model.load(snapshot, read);
+  const change = model.change(snapshot, session, 1)!;
+  assert.equal(change.enabled, true);
+  await model.set(async <T>() => ({ ...change, revision: 1 }) as T, change);
+  root.enabled = true;
+  root.requiresConfirmation = false;
+  assert.ok(await model.load(snapshot, read));
+  assert.equal(model.change(snapshot, session, 1)?.enabled, false);
+});

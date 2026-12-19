@@ -43,10 +43,6 @@ pub fn validate_schema(db:&Connection)->Result<()> {
     Ok(())
 }
 
-// Epochs only increase and links are append-only. Read once per status snapshot.
-pub fn revision(db:&Connection)->Result<i64>{
-    Ok(db.query_row("SELECT coalesce(sum(epoch),0)+(SELECT count(*) FROM orchestration_links) FROM orchestration_grants",[],|r|r.get(0))?)
-}
 pub fn history(db:&Connection)->Result<Vec<Value>>{
     let roots=db.prepare("SELECT session_id,enabled,root_cwd,max_children FROM orchestration_grants ORDER BY session_id")?
         .query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"enabled":false,"requiresConfirmation":r.get::<_,bool>(1)?,"rootCwd":r.get::<_,String>(2)?,"maxChildren":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;

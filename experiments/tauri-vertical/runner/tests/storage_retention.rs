@@ -1073,7 +1073,8 @@ fn migration_is_atomic_validates_layout_and_preserves_the_v5_backup()->Result<()
     let profile=storage::Store::open(&path)?;
     assert_eq!(profile.retention()?["schemaVersion"],6);
     assert_eq!(profile.session("old")?.unwrap()["title"],"original");
-    assert_eq!(orchestration_store::revision(&profile.0)?,0);
+    assert!(orchestration_store::history(&profile.0)?.is_empty());
+    assert!(orchestration_store::links(&profile.0)?.is_empty());
     let mut snapshots=0;
     for entry in fs::read_dir(tmp.path())?.flatten().filter(|e|e.file_name().to_string_lossy().starts_with(".storage-backup-")){
         let backup=Connection::open(entry.path().join("before-migration.sqlite"))?;
