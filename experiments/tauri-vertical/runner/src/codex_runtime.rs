@@ -15,6 +15,7 @@ pub enum Intent {
 }
 #[derive(Clone)]
 pub struct Control {
+    pub mailbox:Option<Arc<crate::runner::orchestration_queue::Mailbox>>,
     pub orchestrated_child:bool,
     pub channel_epoch:Option<u64>, pub stop: Arc<AtomicBool>, pub ready:Arc<AtomicBool>, pub tx: SyncSender<Intent>, pub generation: i64,
     pub thread: Arc<std::sync::OnceLock<String>>,
@@ -63,7 +64,7 @@ impl Control {
 }
 pub fn channel(generation: i64) -> (Control, Receiver<Intent>) {
     let (tx, rx) = mpsc::sync_channel(32);
-    (Control { orchestrated_child:false,channel_epoch:None,thread:Default::default(), stop: Arc::new(AtomicBool::new(false)), ready:Arc::new(AtomicBool::new(false)), tx, generation, attention: None, pid: Arc::new(AtomicU32::new(0)), retention: None, stop_cause: Arc::new(AtomicU8::new(STOP_NONE)) }, rx)
+    (Control { mailbox:None,orchestrated_child:false,channel_epoch:None,thread:Default::default(), stop: Arc::new(AtomicBool::new(false)), ready:Arc::new(AtomicBool::new(false)), tx, generation, attention: None, pid: Arc::new(AtomicU32::new(0)), retention: None, stop_cause: Arc::new(AtomicU8::new(STOP_NONE)) }, rx)
 }
 fn lock<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
     m.lock().map_err(|_| anyhow::anyhow!("Actor mutex poisoned"))
@@ -212,6 +213,7 @@ impl Actor<'_> {
         if let Some(turn)=self.turn.as_mut(){
             if turn.terminal && turn.acked && !turn.ready_notified {
                 turn.ready_notified=true;
+                if let Some(m)=&self.control.mailbox {m.ready();}
                 if !self.control.stop.load(Ordering::Acquire){self.control.ready.store(true,Ordering::Release);}
             }
         }
@@ -228,7 +230,10 @@ impl Actor<'_> {
         let mut binding = t.identity.clone(); binding["nativeTurnId"] = json!(native);
         let db=lock(self.db)?;
         ledger::bind_turn(&db.0, &binding)?;
-        if self.control.orchestrated_child {crate::orchestration_store::reconcile(&db.0,Some(self.sid),false)?;}
+        if self.control.orchestrated_child {
+            crate::orchestration_store::reconcile(&db.0,Some(self.sid),false)?;
+            db.0.execute("UPDATE orchestration_messages SET state='delivered',updated=unixepoch() WHERE child=? AND turn=? AND state='uncertain'",rusqlite::params![self.sid,t.identity["turnId"].as_str()])?;
+        }
         t.native = Some(native.to_owned()); Ok(())
     }
     fn interrupt(&mut self, p: &mut Process) -> Result<()> {
@@ -324,6 +329,7 @@ impl Actor<'_> {
                 };
                 p.send_packet(&bytes)?;
                 ledger::mark_permission_delivered(&db.0,&json!({"id":stored["id"],"sessionId":stored["sessionId"],"turnId":stored["turnId"],"attemptId":stored["attemptId"],"generation":stored["generation"],"nativeRpcId":stored["nativeRpcId"]}))?;
+                if let Some(m)=&self.control.mailbox {m.notify();}
             }
         } Ok(())
     }
@@ -333,7 +339,8 @@ impl Actor<'_> {
         let pending = self.pending.remove(&n).context("Unmatched native response")?;
         if pending.method == "turn/start" {
             if let Some(v) = result {
-                let native = text(&v["turn"],"id")?; self.bind(native)?;
+                let native = text(&v["turn"],"id")?;
+                self.bind(native)?;
                 let t = self.turn.as_mut().unwrap();
                 ledger::finish_command(&lock(self.db)?.0,&json!({"commandId":t.command,"result":{"nativeTurnId":native}}))?;
                 t.acked = true;
@@ -381,6 +388,7 @@ impl Actor<'_> {
         let (_,inserted)=ledger::record_request_reporting(&db.0,&row)?;
         drop(db);
         // Committed (autocommit savepoint) and new: a deduplicated retry is not an alert.
+        if inserted && let Some(m)=&self.control.mailbox {m.notify();}
         if inserted { if let Some(attention)=&self.control.attention { attention.permission(self.sid,&rid,self.control.generation); } }
         self.approvals.insert(rid.clone(),a);
         self.event(json!({"method":"runtime/approval","params":{"id":rid,"method":method,"payload":row["payload"]}}))
@@ -399,8 +407,16 @@ impl Actor<'_> {
                 ledger::invalidate_request(&lock(self.db)?.0,&id,self.sid,self.control.generation)?;
                 self.approvals.remove(&id);
             }
+            if let Some(m)=&self.control.mailbox {m.notify();}
         } else if method.starts_with("turn/") {
-            let native = text(&v["turn"],"id")?; self.bind(native)?;
+            let native = text(&v["turn"],"id")?;
+            if self.control.mailbox.is_some() && method=="turn/completed" {
+                let old:bool=lock(self.db)?.0.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_events WHERE child=? AND generation=? AND native=? AND outcome=?)",
+                    rusqlite::params![self.sid,self.control.generation,native,v["turn"]["status"].as_str()],|r|r.get(0))?;
+                if old {return Ok(())}
+                ensure!(self.turn.as_ref().and_then(|t|t.native.as_deref())==Some(native),"Fin sin turno correlacionado");
+            }
+            self.bind(native)?;
             if method == "turn/started" {self.turn.as_mut().unwrap().native_started=true;}
             if method == "turn/completed" {
                 let status = text(&v["turn"],"status")?;
@@ -408,7 +424,23 @@ impl Actor<'_> {
                 let t = self.turn.as_mut().unwrap();
                 let first = !t.terminal;
                 let mut end = t.identity.clone(); end["nativeTurnId"] = json!(native); end["status"] = json!(status);
-                ledger::finish_turn(&lock(self.db)?.0,&end)?; t.terminal = true; self.approvals.clear();
+                if first && let Some(m)=&self.control.mailbox {
+                    let mut db=lock(self.db)?;
+                    let tx=db.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    let session=ledger::get_session(&tx,self.sid)?;
+                    ensure!(session["nativeThreadId"]==self.thread && session["generation"]==self.control.generation,
+                        "Cambió el hilo o la generación del turno");
+                    ledger::finish_turn(&tx,&end)?;
+                    crate::orchestration_store::messages::completed(&tx,self.sid,self.control.generation,text(&end,"turnId")?,native,status)?;
+                    if status=="interrupted"{crate::orchestration_store::messages::suspend(&tx,Some(self.sid),"uncertain")?;}
+                    tx.commit()?;
+                    drop(db);
+                    m.notify();
+                }else{
+                    ledger::finish_turn(&lock(self.db)?.0,&end)?;
+                }
+                t.terminal = true;
+                self.approvals.clear();
                 // Committed end of turn: «Turno terminado» for whoever is not looking (once per turn).
                 if first { if let Some(attention)=&self.control.attention { attention.structured_turn_finished(self.sid,status); } }
                 // Native completion is authoritative even when an interrupt ACK
@@ -427,7 +459,7 @@ impl Actor<'_> {
         ensure!(method != "error" && !(method == "thread/status/changed" && params["status"]["type"] == "systemError"),
             "Provider reported execution error"); Ok(())
     }
-    fn pump(&mut self, p: &mut Process, rx: &Receiver<Intent>) -> Result<()> {
+    fn pump(&mut self, p: &mut Process, rx: &Receiver<Intent>,watch:Option<&crate::orchestration::RenameWatch>) -> Result<()> {
         loop {
             if self.control.stop.load(Ordering::Acquire) { return Ok(()); }
             ensure!(self.pending.values().all(|p| Instant::now() < p.deadline), "Native RPC ACK expired; no resend");
@@ -447,6 +479,15 @@ impl Actor<'_> {
                 Err(TryRecvError::Disconnected) => return Ok(()), Err(TryRecvError::Empty) => (),
             }
             ensure!(!p.leader_exited()?, "Owned provider exited");
+            if let Some(m)=&self.control.mailbox && self.control.ready.load(Ordering::Acquire)
+                && let Some(t)=&self.turn && t.terminal && t.acked && self.approvals.is_empty() {
+                let previous=text(&t.identity,"turnId")?.to_owned();
+                let pid=p.pid();
+                m.dispatch(self.control,&previous,|dir,cwd|{
+                    dir.check_provider(pid,cwd)?;
+                    watch.context("Sin vigilancia")?.check()
+                },|intent|self.intent(p,intent))?;
+            }
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -530,9 +571,9 @@ pub fn run(db: Arc<Mutex<Store>>, admission: Arc<Mutex<()>>, control: Control,
                 actor.intent(p,intent)
             })?;
         }else{control.ready.store(true,Ordering::Release);}
-        drop(watch);
+
         drop(resumed);
-        let pumped=actor.pump(p,&rx);
+        let pumped=actor.pump(p,&rx,watch.as_ref());
         control.ready.store(false,Ordering::Release);pumped
     })();
     // The work ended (on its own, by a stop or by a fault): a stop from now on
@@ -565,6 +606,24 @@ pub(crate) fn finish(db: &Mutex<Store>, control: &Control, session_id: &str, fau
     drop(store);
     if let Some(attention)=&control.attention { attention.structured_ended(session_id,final_status); }
     Ok(final_status)
+}
+
+#[cfg(test)]
+pub(crate) fn simulated_completion(db:&Mutex<Store>,control:&Control,intent:Intent,native:&str)->Result<String>{
+    let Intent::Start{claim,command_id,..}=intent else{bail!("Unexpected actor operation")};
+    let id=identity(&claim)?;
+    let mut a=Actor{db,control,sid:text(&id,"sessionId")?,thread:"thread".into(),next:5,approvals:HashMap::new(),
+        retired_interrupts:HashSet::new(),pending:HashMap::from([(5,Pending{method:"turn/start",deadline:Instant::now()+Duration::from_secs(10)})]),
+        turn:Some(Turn{identity:id.clone(),command:command_id,native:None,terminal:false,acked:false,
+            cancelled:false,interrupt_sent:false,native_started:false,ready_notified:false}),rows:0,deltas_dropped:false};
+    a.response(RpcId::Number(5),Some(json!({"turn":{"id":native}})))?;
+    let end=json!({"threadId":"thread","turn":{"id":native,"status":"completed"}});
+    assert!(a.notification("turn/completed",&json!({"threadId":"wrong","turn":end["turn"]})).is_err());
+    assert!(a.notification("turn/completed",&json!({"threadId":"thread","turn":{"id":"wrong","status":"completed"}})).is_err());
+    assert!(!control.ready.load(Ordering::Acquire));
+    a.notification("turn/completed",&end)?;
+    a.notification("turn/completed",&end)?;
+    Ok(text(&id,"turnId")?.to_owned())
 }
 
 #[cfg(test)]
@@ -621,7 +680,7 @@ mod tests {
         let approval=codec::parse_approval(&request).unwrap();assert!(a.approval_cancelled(&approval,&lock(&db).unwrap().0).unwrap());assert!(a.turn.as_ref().unwrap().cancelled);
         assert_eq!(lock(&db).unwrap().0.query_row("SELECT count(*) FROM provider_requests",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     }
-    #[test] fn launch_channel_is_exact_and_absent_on_children()->Result<()>{
+    #[test] fn session_channel_requires_exact_configuration()->Result<()>{
         let tmp=tempfile::tempdir()?;
         let own=crate::orchestration_mcp_config::Channel{runner:tmp.path().join("runner"),handle:tmp.path().join("handle"),socket:tmp.path().join("socket")};
         let config=json!({"config":{"mcp_servers":{"jauria-sesiones":{

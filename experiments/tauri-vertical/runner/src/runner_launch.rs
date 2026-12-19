@@ -4,11 +4,11 @@ use crate::{orchestration::{Directory,ProcessGrant},orchestration_store as store
 use sha2::{Digest,Sha256};
 use rusqlite::params;
 
-#[derive(Clone)]
+#[derive(Clone,PartialEq,Eq)]
 pub(super) struct Scope{pub parent:String,pub generation:String,pub epoch:u64}
 
 pub(crate) struct Initial{
-    owner:std::sync::Weak<Runner>, scope:Scope,
+    owner:std::sync::Weak<Runner>, pub(super) scope:Scope,
     pub directory:Directory, cwd:PathBuf,
     key:String,digest:String,operation:String, command:Value,
 }
@@ -67,7 +67,7 @@ impl Initial {
 }
 
 impl Runner {
-    fn authorized<T>(&self,scope:&Scope,action:impl FnOnce(&ProcessGrant) -> Result<T>) -> Result<T> {
+    pub(super) fn authorized<T>(&self,scope:&Scope,action:impl FnOnce(&ProcessGrant) -> Result<T>) -> Result<T> {
         ensure!(!self.quitting.load(Ordering::Acquire),"Runner cerrado");
         let id=&scope.parent;
         let observed=self.db.lock().unwrap().session(id)?;
@@ -89,6 +89,10 @@ impl Runner {
 
     pub(super) fn restricted(self:&Arc<Self>,scope:&Scope,op:&str,args:&Value) -> Result<Value> {
         crate::rpc_contract::restricted_args(op,args).map_err(anyhow::Error::msg)?;
+        if matches!(op,"orchestration_wait"|"orchestration_send"|"orchestration_results"){
+            return self.messaging(scope,op,args,None)
+        }
+        ensure!(op!="orchestration_report","Solo la hija puede informar");
         let _workspace=if op=="orchestration_launch"{Some(self.workspace_mutations.lock().unwrap())}else{None};
         let _gate=self.mutations.lock().unwrap();
         let parent=&scope.parent;
@@ -128,7 +132,7 @@ impl Runner {
 
     // One private socket per worker. Its bearer can authorize only the next
     // confirmed epoch. Revocation cannot be undone by reusing an old handle.
-    pub(super) fn channel(self:&Arc<Self>,id:&str,generation:i64,done:Arc<AtomicBool>) -> Result<Channel> {
+    pub(super) fn channel(self:&Arc<Self>,id:&str,generation:i64,done:Arc<AtomicBool>,child:Option<Arc<orchestration_queue::Mailbox>>) -> Result<Channel> {
         let scope=Scope{parent:id.into(),generation:format!("{}:{generation}",self.generation),epoch:self.authority.lock().unwrap().epoch(id)+1};
         let name=new_uuid()?;
         let socket=self.socket.with_file_name(&name[..12]);
@@ -142,9 +146,10 @@ impl Runner {
         listener.set_nonblocking(true)?;
         let mut bytes=[0u8;32];File::open("/dev/urandom")?.read_exact(&mut bytes)?;
         let credential=STANDARD.encode(bytes);
-        serde_json::to_writer(&mut file,&json!({"socket":channel.socket,"credential":credential}))?;
+        serde_json::to_writer(&mut file,&json!({"socket":channel.socket,"credential":credential,"child":child.is_some()}))?;
         let owner=Arc::downgrade(self);
         thread::Builder::new().name("jauria-sesiones".into()).spawn(move||{
+                let clients=Arc::new(AtomicUsize::new(0));
                 while !done.load(Ordering::Acquire) && owner.strong_count()>0 {
                     let mut stream=match listener.accept() {
                         Ok((s,_))=>s,
@@ -152,15 +157,23 @@ impl Runner {
                         Err(_)=>break
                     };
                     // Do not expose transport or provider errors to the agent.
+                    if clients.load(Ordering::Acquire)>=8 {continue}
                     if let Some(runner)=owner.upgrade() {
-                        let _=runner.serve_channel(&mut stream,&scope,&credential);
+                        // A wait must not monopolize the listener for other destinations.
+                        clients.fetch_add(1,Ordering::AcqRel);
+                        let permit=ClientPermit(clients.clone());
+                        let (scope,credential,child)=(scope.clone(),credential.clone(),child.clone());
+                        let _=thread::Builder::new().name("jauria-restricted".into()).spawn(move||{
+                            let _permit=permit;
+                            let _=runner.serve_channel(&mut stream,&scope,&credential,child.as_ref());
+                        });
                     }
                 }
             })?;
         Ok(channel)
     }
 
-    fn serve_channel(self:&Arc<Self>,stream:&mut UnixStream,scope:&Scope,credential:&str) -> Result<()> {
+    fn serve_channel(self:&Arc<Self>,stream:&mut UnixStream,scope:&Scope,credential:&str,child:Option<&Arc<orchestration_queue::Mailbox>>) -> Result<()> {
         stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -176,7 +189,12 @@ impl Runner {
             let job=jobs.get(&scope.parent).context("Canal cerrado")?;
             verify_peer(&stream,job.control.pid.load(Ordering::Acquire))?;
         }
-        let reply=self.restricted(scope,v["op"].as_str().unwrap_or_default(),&v["args"])?;
+        let op=v["op"].as_str().unwrap_or_default();
+        let reply=if let Some(mail)=child{
+            ensure!(op=="orchestration_report" && scope.parent==mail.id,"Operación no permitida");
+            crate::rpc_contract::restricted_args(op,&v["args"]).map_err(anyhow::Error::msg)?;
+            self.messaging(&mail.scope,op,&v["args"],Some(mail))?
+        }else{self.restricted(scope,op,&v["args"])?};
         writeln!(stream,"{reply}")?;
         Ok(())
     }

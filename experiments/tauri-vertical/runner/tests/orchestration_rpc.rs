@@ -89,13 +89,13 @@ fn v5_backup_no_implicit_grant_and_runner_restart()->Result<()>{
     let mut app=Instance::new();
     app.stop();
     let db=seed(&app)?;
-    db.execute_batch("DROP TABLE orchestration_launches; DROP TABLE orchestration_links; DROP TABLE orchestration_grants; PRAGMA user_version=5")?;
+    db.execute_batch("DROP TABLE orchestration_events; DROP TABLE orchestration_results; DROP TABLE orchestration_messages; DROP TABLE orchestration_launches; DROP TABLE orchestration_links; DROP TABLE orchestration_grants; PRAGMA user_version=5")?;
     drop(db);
     app.launch();
     let status=app.rpc("status",json!({}));
     assert_eq!(status["orchestrationVersion"],1);
     assert_eq!(status["orchestrationRevision"],0);
-    assert_eq!(status["retention"]["schemaVersion"],7);
+    assert_eq!(status["retention"]["schemaVersion"],8);
     assert_eq!(status["sessions"].as_array().unwrap().len(),3);
     assert_eq!(app.rpc("orchestration_tree",json!({})),json!({"revision":0,"roots":[],"children":[]}));
     let backup=fs::read_dir(app.path("data"))?.flatten().find(|p|p.file_name().to_string_lossy().starts_with(".storage-backup-")).unwrap();

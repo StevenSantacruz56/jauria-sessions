@@ -18,7 +18,7 @@ await server.listen();
 const url = server.resolvedUrls!.local[0];
 
 async function install(page: Page, options: { codex?: boolean; pending?: boolean; idle?: boolean } = {}) {
-  await installOrchestration(page);
+  await installOrchestration(page, { messagingVersion: 1 });
   await page.addInitScript(options => {
     const w = window as any;
     const sessions = [
@@ -33,7 +33,7 @@ async function install(page: Page, options: { codex?: boolean; pending?: boolean
     const items = [{ id: 'phase', projectId: 'plan', title: 'Validar la paleta sintética', note: '', status: 'doing', position: 0, revision: 2, archived: false, createdAt: '2026-11-14T10:00:00Z', updatedAt: '2026-11-14T10:00:00Z' }];
     const calls: any[] = []; const pulso: any[] = []; const resizes: any[] = []; const inputs: any[] = []; let rev = 3;
     let pending = !!options.pending;
-    const status = () => structuredClone({ pid: 7, generation: 'palette', pulsoVersion: 1, pulsoBoardVersion: 1, pulsoAvailable: true, normalTerminalVersion: 1,
+    const status = () => structuredClone({ ...(window as any).orchestrationFixture.status(), pid: 7, generation: 'palette', pulsoVersion: 1, pulsoBoardVersion: 1, pulsoAvailable: true, normalTerminalVersion: 1,
       sessionRenameVersion: 1, settingsVersion: 1, settings: { schemaVersion: 1, maxConcurrentSessions: options.codex ? 4 : 2, maxSupportedSessions: 8 }, sessions, lastSeq: 0 });
     w.paletteFixture = { calls, pulso, resizes, inputs, failMoves: false, setPending(value: boolean) { pending = value; } };
     w.__TAURI_INTERNALS__ = { metadata: { currentWindow: { label: 'main' } }, async invoke(cmd: string, a: any) {

@@ -124,7 +124,7 @@ fn launch_pinned_descriptor_survives_symlink_swap() -> Result<()> {
 fn launch_migration_validates_and_rolls_back() -> Result<()> {
     let (tmp,db,_)=fixture()?;
     let path=tmp.path().join("runner.sqlite");
-    db.0.execute_batch("DROP TABLE orchestration_launches; CREATE TABLE orchestration_launches(bad); PRAGMA user_version=6")?;
+    db.0.execute_batch("DROP TABLE orchestration_events; DROP TABLE orchestration_results; DROP TABLE orchestration_messages; DROP TABLE orchestration_launches; CREATE TABLE orchestration_launches(bad); PRAGMA user_version=6")?;
     drop(db);
     assert!(Store::open(&path).is_err());
     let db=rusqlite::Connection::open(&path)?;
@@ -132,7 +132,7 @@ fn launch_migration_validates_and_rolls_back() -> Result<()> {
     db.execute_batch("DROP TABLE orchestration_launches")?;
     drop(db);
     let db=Store::open(&path)?;
-    assert_eq!(db.retention()?["schemaVersion"],7);
+    assert_eq!(db.retention()?["schemaVersion"],8);
     assert_eq!(launches::history(&db.0)?.len(),1);
     let mut backups=0;
     for entry in fs::read_dir(tmp.path())?.flatten().filter(|e|e.file_name().to_string_lossy().starts_with(".storage-backup-")) {
@@ -179,7 +179,7 @@ fn launch_stdio_discovery_never_grants_access() -> Result<()> {
     let replies=serde_json::Deserializer::from_slice(&out.stdout).into_iter::<Value>().collect::<serde_json::Result<Vec<_>>>()?;
     assert_eq!(replies.len(),4);
     assert_eq!(replies[0]["result"]["serverInfo"]["name"],"jauria-sesiones");
-    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(),3);
+    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(),6);
     assert_eq!(replies[2]["result"]["isError"],true);
     assert_eq!(replies[3]["error"]["code"],-32601);
     Ok(())

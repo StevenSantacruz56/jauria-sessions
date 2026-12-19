@@ -195,7 +195,7 @@ fn process_end_closes_the_turn_and_unseen_alerts_survive_a_restart() {
     assert!(b["pending"].get("needs").is_none(), "a dead process no longer asks for the person");
     assert!(b["pending"].get("ended").is_none(), "the shutdown end is not news: {b}");
     let db = Connection::open(app.path("data/runner.sqlite")).unwrap();
-    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 7);
+    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 8);
 }
 
 /// Opt-in: 50 MB of PTY output with OSC/CSI noise while resize runs
@@ -289,7 +289,7 @@ fn rollback_to_previous_runner_keeps_rows_and_schema_version() {
     app.stop();
     assert_eq!(attention_rows(&app), before, "previous runner left agent_attention untouched");
     let db = Connection::open(app.path("data/runner.sqlite")).unwrap();
-    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 7);
+    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 8);
     drop(db);
     // Back to this runner: rows intact, unseen alerts still pending.
     app.binary = PathBuf::from(env!("CARGO_BIN_EXE_aw-runner"));
@@ -299,7 +299,7 @@ fn rollback_to_previous_runner_keeps_rows_and_schema_version() {
     assert!(agent("done1")["pending"]["ended"].is_object() && agent("done1")["pending"]["finished"].is_object());
     assert!(agent("live1")["pending"]["needs"].is_object());
     let db = Connection::open(app.path("data/runner.sqlite")).unwrap();
-    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 7);
+    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 8);
     assert_eq!(db.query_row("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name IN ('sessions','events')", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
     eprintln!("rollback: {} rows kept across the previous runner", before.len());
 }

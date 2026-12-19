@@ -19,7 +19,7 @@ await server.listen();
 const url = server.resolvedUrls!.local[0];
 
 async function install(page: Page, caps: boolean) {
-  await installOrchestration(page);
+  await installOrchestration(page, { messagingVersion: 1 });
   await page.addInitScript(caps => {
     const w = window as any;
     const sessions: any[] = [
@@ -59,7 +59,7 @@ async function install(page: Page, caps: boolean) {
       pulsoOps: () => calls.map((c: any) => c.op) };
     const status = () => {
       statusReads++; f.statusReads = statusReads;
-      return structuredClone({ pid: 9, generation: 'pulso-e', pulsoVersion: 1, pulsoBoardVersion: 1, pulsoAvailable: true, nativeResumeVersion: 1, normalTerminalVersion: 1,
+      return structuredClone({ ...(window as any).orchestrationFixture.status(), pid: 9, generation: 'pulso-e', pulsoVersion: 1, pulsoBoardVersion: 1, pulsoAvailable: true, nativeResumeVersion: 1, normalTerminalVersion: 1,
         sessionRenameVersion: 1, settingsVersion: 1, settings: { schemaVersion: 1, maxConcurrentSessions: 4, maxSupportedSessions: 8 }, sessions, lastSeq: events.length,
         ...(caps ? { pulsoRevision: rev, pulsoRevisionVersion: 1, pulsoSummaryVersion: 1, pulsoBoardCardsVersion: 1 } : {}) });
     };

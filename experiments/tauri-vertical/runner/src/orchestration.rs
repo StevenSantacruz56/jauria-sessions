@@ -304,7 +304,7 @@ impl Decision {
     }
 
     pub fn confirm(self, #[cfg(test)] dialog:&dyn Fn(&str)->Result<(bool,std::time::Duration)>)->Result<Confirmed>{
-        let message=format!("Sesión {}\nProveedor {}\nMáximo de hijas {}\nCarpeta y subcarpetas\n{}",self.id,self.provider,self.max,self.cwd);
+        let message=format!("Sesión {}\nProveedor {}\nPuede enviar instrucciones y leer resultados declarados.\nMáximo de hijas {}\nCarpeta y subcarpetas\n{}",self.id,self.provider,self.max,self.cwd);
         #[cfg(not(test))]
         let start=std::time::Instant::now();
         #[cfg(test)]

@@ -6,7 +6,7 @@ use std::path::Path;
 pub const PAGE_BYTES: usize = 256 * 1024;
 pub const PAGE_ROWS: usize = 256;
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 pub const SESSION_METADATA_BYTES: usize = 2 * 1024 * 1024;
 // Keep a global safety floor, plus transport-specific nonfinal growth reserves.
 // Native terminal detail is clamped to 32 KiB by the runtime; legacy/structured
@@ -241,6 +241,7 @@ fn validate_layout(db: &Connection, version: i64, existing: bool) -> Result<()> 
     }
     if version>=4 {crate::legacy_tasks::validate_verification_schema(db)?;}
     if version>=5 {crate::codex_store::validate_schema(db)?;}
+    if version>=8 {crate::orchestration_store::messages::validate(db)?;}
     if version>=7 {crate::orchestration_store::validate_launches(db)?;}
     if version>=6 {crate::orchestration_store::validate_schema(db)?;}
     Ok(())
@@ -354,7 +355,7 @@ impl Store {
             tx.execute("UPDATE task_artifacts SET payload=json_set(payload,'$.originalKind','legacy_pre_handoff') WHERE kind='purged' AND json_type(payload,'$.originalKind') IS NULL",[])?;
             tx.pragma_update(None,"user_version",5)?;
             tx.commit()?;
-        } else if version>=7 {
+        } else if version>=8 {
             crate::codex_store::init(&db)?;
         }
         if version < 6 {
@@ -370,9 +371,19 @@ impl Store {
             if version==6 {crate::codex_store::init(&tx)?;}
             tx.execute_batch(crate::orchestration_store::LAUNCH_SCHEMA)?;
             validate_layout(&tx,7,true)?;
+            tx.pragma_update(None,"user_version",7)?;
+            tx.commit()?;
+        }
+        if version<8 {
+            let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if version==7 {crate::codex_store::init(&tx)?;}
+            tx.execute_batch(crate::orchestration_store::messages::SCHEMA)?;
+            validate_layout(&tx,8,true)?;
             tx.pragma_update(None,"user_version",SCHEMA_VERSION)?;
             tx.commit()?;
         }
+        crate::orchestration_store::messages::expire(&db)?;
+        crate::orchestration_store::messages::suspend(&db,None,"restart")?;
         crate::orchestration_store::reconcile(&db,None,true)?;
         let store=Self(db);
         store.retention()?; // Over-quota profiles open: admission is blocked, recovery is not.
@@ -393,7 +404,7 @@ impl Store {
             let rejected: bool = r.get(5)?;
             let physical: i64 = r.get(6)?;
             let states: i64 = r.get(7)?;
-            Ok(json!({"schemaVersion":SCHEMA_VERSION,"outputEncodedBytes":bytes,"eventRows":rows,
+            Ok(json!({"schemaVersion":SCHEMA_VERSION,"messaging":{"contentTtlSeconds":86400,"maxPendingPerChild":16,"maxMessages":4096,"maxBodyBytes":8192,"maxResultsPerTurn":1},"outputEncodedBytes":bytes,"eventRows":rows,
                 "retainedEventRows":rows,"physicalEventRows":physical,"purgedMarkerRows":physical-rows,"stateRows":states,
                 "maxOutputEncodedBytes":max_bytes,"maxEventRows":max_rows,
                 "lifecycleReserveRows":reserve,"outputRowLimit":max_rows-reserve,
@@ -660,6 +671,7 @@ impl Store {
         let mut retained_rows_freed = 0i64;
         let mut markers = 0usize;
         for id in ids {
+            crate::orchestration_store::messages::purge(&tx,id)?;
             // Group by actual adjacent global seqs: never hide another session or lifecycle.
             let runs = tx.prepare("SELECT MIN(seq),MAX(seq),SUM(CASE WHEN kind IN ('output','provider') THEN length(CAST(data AS BLOB)) ELSE 0 END),COUNT(*) FROM
                 (SELECT seq,data,kind,seq-row_number() OVER (ORDER BY seq) AS run FROM events

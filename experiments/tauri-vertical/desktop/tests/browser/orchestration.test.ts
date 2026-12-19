@@ -51,7 +51,7 @@ for (const engine of [chromium, webkit]) {
     t.after(() => server.close());
     const browser = await engine.launch(engine === chromium ? { channel:'chrome' } : {});
     t.after(() => browser.close());
-    for (const capabilities of [{ version:1 }, { launchVersion:1 }, { version:1, launchVersion:1 }]) {
+    for (const capabilities of [{ version:1 }, { launchVersion:1 }, { version:1, launchVersion:1 }, { version:1, launchVersion:1, messagingVersion:1 }]) {
       const page = await browser.newPage();
       await installWorkbench(page, { open:0, closed:0, orchestration:{ ...capabilities, confirm:true, launchState:'unknown' } });
       await workbenchReady(page, server.resolvedUrls!.local[0]);
@@ -80,10 +80,30 @@ for (const engine of [chromium, webkit]) {
         assert.deepEqual(result[0],result[1]);
         assert.equal(result[0].state,'unknown');
         assert.equal(result[2],1);
+        const outcome = await page.evaluate(({sessionId,turnId}) => {
+          const w = window as any;
+          const parent = w.workbench.sessions[0].id;
+          const mcp = w.orchestrationMcp;
+          if (!w.orchestrationFixture.status().orchestrationMessagingVersion) {
+            try { mcp.rpc('orchestration_wait',{sessionId,afterEvent:0,timeoutMs:0},parent); }
+            catch { return 'unsupported'; }
+            return 'unexpected';
+          }
+          const send = (key:string) => mcp.rpc('orchestration_send',{sessionId,text:'Revisar',idempotencyKey:key},parent);
+          const ids = ['a','b','c','a'].map(k => send(k).messageId);
+          const wait = (afterEvent:number) => mcp.rpc('orchestration_wait',{sessionId,afterEvent,timeoutMs:0},parent);
+          const read = () => mcp.rpc('orchestration_results',{sessionId,after:0,maxBytes:8192},parent);
+          const empty = read().items.length;
+          mcp.rpc('orchestration_report',{turnId,status:'partial',result:'Avance',idempotencyKey:'r'},sessionId);
+          mcp.complete(sessionId,turnId);
+          mcp.complete(sessionId,turnId);
+          return [new Set(ids).size,empty,wait(0).outcome,wait(1).state,read().items[0].untrusted];
+        }, result[0]);
+        assert.deepEqual(outcome, capabilities.messagingVersion ? [3,0,'completed','timed_out',true] : 'unsupported');
       }
       const calls: string[] = await page.evaluate(() => (window as any).orchestrationFixture.calls);
       assert.equal(calls.includes('start_codex'),!!(capabilities.version && capabilities.launchVersion));
-      assert.deepEqual(calls.filter(op => ['start','input','codex_turn','codex_permission','confirm_codex_permission','orchestration_launch'].includes(op)),[]);
+      assert.deepEqual(calls.filter(op => ['start','input','codex_turn','codex_permission','confirm_codex_permission','interrupt','codex_interrupt','orchestration_launch','orchestration_send','orchestration_wait','orchestration_report','orchestration_results'].includes(op)),[]);
       await page.close();
     }
   });

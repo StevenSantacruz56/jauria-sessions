@@ -15,7 +15,7 @@ const url = server.resolvedUrls!.local[0];
 
 type Fixture = { sessions?: 'none' | 'two' };
 async function install(page: Page, options: Fixture = {}) {
-  await installOrchestration(page);
+  await installOrchestration(page, { messagingVersion: 1 });
   await page.addInitScript(options => {
     const w = window as any;
     const sessions = options.sessions === 'none' ? [] : [
@@ -24,7 +24,7 @@ async function install(page: Page, options: Fixture = {}) {
       { id: 'closed', title: 'Historial sintético', kind: 'terminal', cwd: '/synthetic/closed', status: 'exited', rows: 24, cols: 80 },
     ];
     const calls: any[] = []; const resizes: any[] = []; const inputs: any[] = [];
-    const status = () => structuredClone({ pid: 7, generation: 'chrome', pulsoVersion: 1, pulsoBoardVersion: 1, pulsoAvailable: true, normalTerminalVersion: 1,
+    const status = () => structuredClone({ ...(window as any).orchestrationFixture.status(), pid: 7, generation: 'chrome', pulsoVersion: 1, pulsoBoardVersion: 1, pulsoAvailable: true, normalTerminalVersion: 1,
       sessionRenameVersion: 1, sessions, lastSeq: 0 });
     w.chromeFixture = { calls, resizes, inputs, end(id: string) { sessions.find((s: any) => s.id === id)!.status = 'exited'; } };
     w.__TAURI_INTERNALS__ = { metadata: { currentWindow: { label: 'main' } }, async invoke(cmd: string, a: any) {

@@ -255,6 +255,13 @@ async fn runner_request(op: String, args: Value, state: tauri::State<'_, Bridge>
         if matches!(op.as_str(),"orchestration_set"|"start_codex"|"codex_resume"|"resume_native"|"stop") { rpc_timeout(&layout,&op,args,Duration::from_secs(60)) }
         else {
             let mut response=rpc(&layout,&op,args)?;
+            // Queue notices are carried by the tree. The bridge never forwards MCP calls.
+            if op=="status" && let Some(status)=response["result"].as_object_mut() {
+                if status.get("orchestrationVersion")!=Some(&json!(1)) || status.get("orchestrationLaunchVersion")!=Some(&json!(1))
+                    || status.get("orchestrationMessagingVersion")!=Some(&json!(rpc_contract::ORCHESTRATION_MESSAGING_VERSION)) {
+                    status.remove("orchestrationMessagingVersion");
+                }
+            }
             if let Some(mut metrics)=app_metrics {
                 let backend:std::collections::HashSet<u64>=response["result"]["resources"]["processes"].as_array().into_iter().flatten().filter_map(|r|r["pid"].as_u64()).collect();
                 // A runner started by this window is its child: drop its whole
@@ -868,7 +875,8 @@ mod rpc_contract_tests {
         }
         let table=contract();
         let restricted=table["restricted"].as_array().unwrap();
-        assert_eq!(restricted.len(),3);
+        assert_eq!(table["orchestrationMessagingVersion"],1);
+        assert_eq!(restricted.len(),7);
         for entry in restricted {
             let op=entry["op"].as_str().unwrap();
             rpc_contract::restricted_args(op,&entry["args"]).unwrap();

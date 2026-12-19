@@ -3,6 +3,8 @@ use crate::{orchestration::Decision,orchestration_store as store};
 
 impl Runner {
     pub(super) fn expire_orchestration(&self,id:&str) {
+        // Also called before PTY stop acknowledges exit. Queue consumers
+        // reconcile lost custody outside this path (wait polls at most 500 ms).
         if self.authority.lock().unwrap().revoke(id) {
             self.admissions.lock().unwrap().revision+=1;
         }
@@ -27,6 +29,7 @@ impl Runner {
                 ensure!(session["kind"]=="codex" && job.control.generation==n && job.live()
                     && job.control.thread.get().is_some_and(|thread|session["codex"]["nativeThreadId"]==*thread)
                     && job.root.to_str()==session["cwd"].as_str()
+                    && job.control.stop_cause.load(Ordering::Acquire)==crate::codex_runtime::STOP_NONE
                     && !job.control.stop.load(Ordering::Acquire),"Codex cambió de generación o terminó");
                 Ok(())
             };
@@ -50,9 +53,14 @@ impl Runner {
 
     pub(super) fn orchestration_tree(&self)->Result<Value>{
         let _gate=self.mutations.lock().unwrap();
-        let (mut roots,children,mut revision,sessions)={
+        let (mut roots,mut children,mut revision,sessions)={
             let db=self.db.lock().unwrap();
-            let (roots,children,revision)=self.admissions.lock().unwrap().tree(&db.0,&self.data_dir)?;
+            let (roots,mut children,revision)=self.admissions.lock().unwrap().tree(&db.0,&self.data_dir)?;
+            for row in &mut children {
+                if let Some(reason)=store::messages::notice(&db.0,row["id"].as_str().unwrap())? {
+                    row["queue"]=json!(reason);
+                }
+            }
             (roots,children,revision,db.sessions()?)
         };
         let mut authority=self.authority.lock().unwrap();
@@ -81,11 +89,39 @@ impl Runner {
             if let Some(enabled)=keep {
                 *row=enabled;
             } else if authority.is_active(id) && authority.revoke(id) {
+                store::messages::suspend(&self.db.lock().unwrap().0,Some(id),"revoked")?;
+                self.notify_family(id);
+                for child in children.iter_mut().filter(|c|c["parentId"]==id && c["queue"].is_string()) {
+                    child["queue"]=json!("revoked");
+                }
                 // Restoring evidence later cannot revive a grant lost with custody.
                 let mut admitted=self.admissions.lock().unwrap();
                 admitted.revision+=1;
                 revision=admitted.revision;
             }
+        }
+        // A closed parent may already have lost its grant before this read.
+        // Reconcile only outstanding messages, preserving terminal receipts.
+        let mut closed=Vec::new();
+        for row in children.iter_mut().filter(|row|matches!(row["queue"].as_str(),Some("queued"|"permission_pending"))){
+            let id=row["id"].as_str().unwrap();
+            let parent=row["parentId"].as_str().unwrap();
+            let active=self.codex_jobs.lock().unwrap().get(id).is_some_and(|job|{
+                job.live() && job.control.mailbox.as_ref().is_some_and(|m|{
+                    m.scope.parent==parent && m.scope.epoch==authority.epoch(parent)
+                    && authority.current(parent,&m.scope.generation).is_ok()
+                    && sessions.iter().any(|s|s["id"]==id && m.live(&job.control,s))
+                })
+            });
+            if !active {
+                closed.push(id.to_owned());
+                row["queue"]=json!("closed");
+            }
+        }
+        drop(authority);
+        if !closed.is_empty(){
+            let db=self.db.lock().unwrap();
+            for id in closed {store::messages::suspend(&db.0,Some(&id),"closed")?;}
         }
         roots.retain(|row|row["maxChildren"].is_number());
         Ok(json!({"revision":revision,"roots":roots,"children":children}))
@@ -113,9 +149,11 @@ impl Runner {
             let quota=authority.current(id,generation).ok().map(|g|g.scope().2);
             if authority.revoke(id){self.admissions.lock().unwrap().revision+=1;}
             drop(authority);
+            self.notify_family(id);
             let mut db=self.db.lock().unwrap();
             let tx=db.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             store::revoke(&tx,id)?;
+            store::messages::suspend(&tx,Some(id),"revoked")?;
             tx.execute("UPDATE orchestration_launches SET state='failed',updated_at=unixepoch() WHERE parent_id=? AND state IN ('reserved','starting')",[id])?;
             let stored=tx.query_row("SELECT coalesce((SELECT max_children FROM orchestration_grants WHERE session_id=?1),?2)",
                 rusqlite::params![id,max as i64],|r|r.get::<_,i64>(0))?;
@@ -619,6 +657,148 @@ mod tests {
         Ok(())
     }
 
+    fn with_busy_child(test:impl FnOnce(&Arc<Runner>,&runner_launch::Scope,&str,&crate::codex_runtime::Control,
+        &Arc<orchestration_queue::Mailbox>,crate::codex_runtime::Intent)->Result<()>)->Result<()>{
+        let (_tmp,r)=fixture()?;
+        let _parent=codex(&r,"parent")?;
+        *r.test_dialog.lock().unwrap()=Box::new(|_|Ok((true,Duration::ZERO)));
+        rpc(&r,"orchestration_set",args(&r,"parent",true))?;
+        let scope=runner_launch::Scope{parent:"parent".into(),generation:format!("{}:1",r.generation),epoch:1};
+        let receipt=r.restricted(&scope,"orchestration_launch",&json!({"provider":"codex","cwd":".","title":"T","prompt":"fixture","idempotencyKey":"launch"}))?;
+        let id=receipt["sessionId"].as_str().unwrap();
+        let initial=r.pending_launches.lock().unwrap().pop().unwrap();
+        let (mut c,_rx)=crate::codex_runtime::channel(1);
+        c.orchestrated_child=true;
+        let mail=orchestration_queue::Mailbox::new(&r,id,scope.clone());
+        c.mailbox=Some(mail.clone());
+        c.thread.set("thread".into()).unwrap();
+        {
+            let mut db=r.db.lock().unwrap();
+            crate::codex_store::bind_thread(&db.0,id,1,"thread")?;
+            db.activate(id,77)?;
+        }
+        let (_child,end)=channel::<()>();
+        let worker=thread::spawn(move||{let _=end.recv();});
+        r.codex_jobs.lock().unwrap().insert(id.into(),CodexJob{root:r.data_dir.clone(),control:c.clone(),worker,done:Default::default()});
+        let mut pending=None;
+        initial.submit(&c,|intent|{pending=Some(intent);Ok(())})?;
+        test(&r,&scope,id,&c,&mail,pending.unwrap())
+    }
+
+    #[test]
+    fn messaging_expiry_does_not_wait_for_storage()->Result<()>{
+        let (_tmp,r)=fixture()?;
+        let db=r.db.lock().unwrap();
+        let jobs=r.codex_jobs.lock().unwrap();
+        let owner=r.clone();
+        let (tx,rx)=channel();
+        let worker=thread::spawn(move||{
+            owner.expire_orchestration("pty");
+            let _=tx.send(());
+        });
+        let result=rx.recv_timeout(Duration::from_secs(2));
+        drop(jobs);
+        drop(db);
+        worker.join().unwrap();
+        result?;
+        Ok(())
+    }
+
+    #[test]
+    fn messaging_closed_parent_never_delivers_queued_messages()->Result<()>{
+        with_busy_child(|r,scope,id,c,mail,initial|{
+            let receipt=r.restricted(scope,"orchestration_send",&json!({"sessionId":id,"text":"queued","idempotencyKey":"late"}))?;
+            assert_eq!(receipt["state"],"queued");
+            let tid=crate::codex_runtime::simulated_completion(&r.db,c,initial,"native")?;
+            r.codex_jobs.lock().unwrap()["parent"].done.store(true,Ordering::Release);
+            r.expire_orchestration("parent");
+            mail.dispatch(c,&tid,|_,_|Ok(()),|_|panic!("delivery after parent close"))?;
+            assert_eq!(r.orchestration_tree()?["children"][0]["queue"],"closed");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn messaging_closed_child_never_delivers_queued_messages()->Result<()>{
+        with_busy_child(|r,scope,id,c,mail,initial|{
+            for n in 1..=2 {
+                let receipt=r.restricted(scope,"orchestration_send",&json!({"sessionId":id,"text":"queued","idempotencyKey":n.to_string()}))?;
+                assert_eq!(receipt["state"],"queued");
+            }
+            let tid=crate::codex_runtime::simulated_completion(&r.db,c,initial,"native")?;
+            let cursor=r.restricted(scope,"orchestration_wait",&json!({"sessionId":id,"afterEvent":0,"timeoutMs":0}))?["cursor"].clone();
+            // The worker ended before its final session snapshot is visible.
+            r.codex_jobs.lock().unwrap()[id].done.store(true,Ordering::Release);
+            r.expire_orchestration(id);
+            mail.dispatch(c,&tid,|_,_|Ok(()),|_|panic!("delivery after close"))?;
+            assert_eq!(r.orchestration_tree()?["children"][0]["queue"],"closed");
+            let wait=r.restricted(scope,"orchestration_wait",&json!({"sessionId":id,"afterEvent":cursor,"timeoutMs":0}))?;
+            assert_eq!(wait["reason"],"closed");
+            assert_eq!(r.db.lock().unwrap().0.query_row("SELECT count(*) FROM orchestration_messages WHERE child=? AND reason='closed' AND state='suspended' AND body IS NULL AND turn IS NULL",[id],|row|row.get::<_,i64>(0))?,2);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn messaging_three_turns_fifo_duplicate_completion_and_revoke_wait()->Result<()>{
+        use crate::codex_runtime::{Intent,simulated_completion};
+        with_busy_child(|r,scope,id,c,mail,initial|{
+            let mut pending=Some(initial);
+            let send=|n|r.restricted(scope,"orchestration_send",&json!({"sessionId":id,"text":format!("step-{n}"),"idempotencyKey":format!("k{n}")}));
+            for n in 1..=3 {
+                let msg=send(n)?;
+                assert_eq!(msg["state"],"queued");
+                assert_eq!(send(n)?,msg);
+            }
+            let wait=|after|r.restricted(scope,"orchestration_wait",&json!({"sessionId":id,"afterEvent":after,"timeoutMs":0}));
+            {
+                let db=r.db.lock().unwrap();
+                db.0.execute("INSERT INTO provider_requests SELECT 'approval',session_id,id,(SELECT id FROM model_attempts WHERE turn_id=t.id),1,'1','command','{}','pending',NULL FROM model_turns t WHERE session_id=?",[id])?;
+            }
+            assert_eq!(wait(0)?["state"],"permission_pending");
+            assert_eq!(send(1)?["state"],"permission_pending");
+            assert_eq!(r.orchestration_tree()?["children"][0]["queue"],"permission_pending");
+            r.db.lock().unwrap().0.execute_batch("UPDATE provider_requests SET status='invalidated'")?;
+            assert_eq!(wait(0)?["state"],"timed_out");
+            let mut cursor=0;
+            for n in 1..=4 {
+                mail.dispatch(c,"unconfirmed",|_,_|Ok(()),|_|panic!("overlap"))?;
+                let tid=simulated_completion(&r.db,c,pending.take().unwrap(),&format!("native-{n}"))?;
+                let event=wait(cursor)?;
+                assert_eq!(event["turnId"],tid);
+                cursor=event["cursor"].as_i64().unwrap();
+                assert_eq!(wait(cursor)?["state"],"timed_out");
+                let report=json!({"turnId":tid,"status":"partial","result":"ok","idempotencyKey":tid});
+                assert!(r.restricted(scope,"orchestration_report",&report).is_err());
+                assert_eq!(r.messaging(scope,"orchestration_report",&report,Some(mail))?["accepted"],true);
+                mail.dispatch(c,&tid,|_,_|Ok(()),|intent|{
+                    let Intent::Start{ref prompt,..}=intent else{panic!("unauthorized operation")};
+                    assert!(prompt==&format!("step-{n}"));
+                    pending=Some(intent);Ok(())
+                })?;
+                assert_eq!(pending.is_some(),n<4);
+            }
+            for n in 1..=3{assert_eq!(send(n)?["state"],"delivered");}
+            let results=r.restricted(scope,"orchestration_results",&json!({"sessionId":id,"after":0,"maxBytes":8192}))?;
+            assert_eq!(results["items"].as_array().unwrap().len(),4);
+            assert!(!results.to_string().contains("step-"));
+            assert_eq!(r.db.lock().unwrap().0.query_row("SELECT count(*) FROM events WHERE data LIKE '%step-%'",[],|r|r.get::<_,i64>(0))?,0);
+            send(4)?;
+            let (owner,token,child)=(r.clone(),scope.clone(),id.to_owned());
+            let task=thread::spawn(move||owner.restricted(&token,"orchestration_wait",&json!({"sessionId":child,"afterEvent":cursor,"timeoutMs":30000})));
+            thread::sleep(Duration::from_millis(60));
+            assert!(!task.is_finished());
+            let start=Instant::now();
+            rpc(r,"orchestration_set",args(r,"parent",false))?;
+            assert!(task.join().unwrap().is_err());
+            assert!(start.elapsed()<Duration::from_secs(2));
+            mail.dispatch(c,"revoked",|_,_|Ok(()),|_|panic!("revoked delivery"))?;
+            assert!(send(5).is_err());
+            assert_eq!(r.orchestration_tree()?["children"][0]["queue"],"revoked");
+            Ok(())
+        })
+    }
+
     #[cfg(target_os="macos")]
     mod transport {
         use super::*;
@@ -665,6 +845,7 @@ mod tests {
             if h.stub_parent.is_some(){
                 let scope=runner_launch::Scope{parent:"parent".into(),generation:format!("{}:1",h.runner.generation),epoch:1};
                 let receipt=h.runner.restricted(&scope,"orchestration_launch",&json!({"provider":"codex","cwd":name,"title":name,"prompt":"fixture","idempotencyKey":name}))?;
+                ensure!(receipt["state"]!="failed","No se inició el proveedor simulado");
                 return Ok(receipt["sessionId"].as_str().unwrap().into())
             }
             let home=h.tmp.path();

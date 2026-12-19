@@ -4,6 +4,11 @@ Los cambios de cada versión de Jauria se registran aquí. El trabajo pendiente 
 
 ## [Unreleased]
 
+### Orquestación: mensajes y resultados
+
+- El orquestador puede encolar hasta 16 instrucciones por hija y esperar hasta 30 segundos por el fin confirmado de un turno. Los permisos pendientes detienen la cola. El cierre o la revocación suspenden las entregas sin reintentos.
+- Cada hija puede declarar un resultado por turno. El padre recibe el estado y el resultado marcado como no confiable. Los mensajes y resultados admiten hasta 8 KiB cada uno y su contenido caduca en 24 horas.
+
 ### Orquestación: lanzar sesiones hijas
 
 - Riesgo preexistente pendiente de aislamiento. Los procesos del mismo usuario pueden leer el archivo del token general del runner.

@@ -204,19 +204,20 @@ impl Runner {
         let done=Arc::new(AtomicBool::new(false));
         let (mut control,rx)=codex_runtime::channel(generation);
         control.orchestrated_child=child;
-        let channel=if child{None}else{
-            let c=match self.channel(id,generation,done.clone()){
+        control.mailbox=initial.as_ref().map(|i|orchestration_queue::Mailbox::new(self,id,i.scope.clone()));
+        #[cfg(test)]
+        if self.test_provider.is_none() && let Some(i)=initial {
+            ensure!(pulso_mcp.is_none(),"La hija heredó un canal");
+            self.pending_launches.lock().unwrap().push(i);
+            return self.db.lock().unwrap().session(id)?.context("Hija ausente")
+        }
+        let channel=if child && control.mailbox.is_none(){None}else{
+            let c=match self.channel(id,generation,done.clone(),control.mailbox.clone()){
                 Ok(c)=>c,Err(e)=>{self.db.lock().unwrap().state(id,"failed",json!({"reason":"Canal MCP no disponible"}))?;return Err(e)}
             };
             control.channel_epoch=Some(self.authority.lock().unwrap().epoch(id)+1);
             Some(c)
         };
-        #[cfg(test)]
-        if self.test_provider.is_none() && let Some(i)=initial {
-            ensure!(channel.is_none() && pulso_mcp.is_none(),"La hija heredó un canal");
-            self.pending_launches.lock().unwrap().push(i);
-            return self.db.lock().unwrap().session(id)?.context("Hija ausente")
-        }
         if let Some(thread)=attached["nativeThreadId"].as_str().filter(|s|!s.is_empty()){
             control.thread.get_or_init(||thread.to_owned());
         }
