@@ -72,3 +72,11 @@ test('local excerpt bounds rows scanned and displayed, preserves order and strip
   function *empty() { for (let i = 0; i < 256; i++) yield ''; throw Error('unbounded scan'); }
   assert.equal(historyExcerpt(empty()), '');
 });
+
+test('excerpt counts Unicode separators, lone CR and CRLF as individual line breaks', () => {
+  const rows = Array.from({ length: 20 }, (_, i) => 'fila ' + i);
+  for (const separator of ['\u2028', '\u2029', '\r', '\r\n']) {
+    assert.equal(historyExcerpt([rows.join(separator)]), rows.slice(-12).join('\n'));
+    assert.equal(historyExcerpt(['última', rows.join(separator)]), [...rows.slice(-11), 'última'].join('\n'));
+  }
+});

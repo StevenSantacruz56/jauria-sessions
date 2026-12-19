@@ -154,8 +154,73 @@ try {
         assert.deepEqual(result, [[id, id], 1, [], []]);
       });
 
+      await t.test('a rejected Claude binding is retried once on the next selection', async () => {
+        const page = await open({ ...lifecycle, failFirstBinding: 'crash-claude' });
+        const row = page.locator('#session-list .session-item[data-session-id="crash-claude"]');
+        const card = page.locator('.pane-recovery:visible');
+        await row.click();
+        await card.getByText('Identidad o continuación sin confirmar.').waitFor();
+        await page.locator('#session-list .session-item[data-session-id="open-0"]').click();
+        assert.equal(await page.evaluate(() => (window as any).workbench.calls.filter((op: string) => op === 'native_binding').length), 1);
+        await row.click();
+        await card.getByRole('button', { name: 'Continuar conversación' }).waitFor();
+        assert.deepEqual(await page.evaluate(() => {
+          const w = (window as any).workbench;
+          return [w.calls.filter((op: string) => ['native_binding', 'resume_native', 'input', 'start'].includes(op)), w.unexpected];
+        }), [['native_binding', 'native_binding'], []]);
+      });
+
+      await t.test('internal Codex resume rejects native turns without a thread', async () => {
+        const page = await open({ open: 1, closed: 0, nativeTurns: ['missing'], sessions: [{
+          id: 'missing', title: 'Sin hilo', cwd: '/synthetic/app', kind: 'codex', transport: 'app-server', status: 'running',
+          codex: { generation: 4, nativeThreadId: null, status: 'interrupted' },
+        }] });
+        await page.locator('#session-list .session-item[data-session-id="missing"]').click();
+        const chat = page.locator('.codex-conversation:visible');
+        await chat.getByText('Runner conectado · Interrumpido').waitFor();
+        const button = chat.getByRole('button', { name: 'Continuar conversación' });
+        await button.waitFor();
+        assert.equal(await button.isDisabled(), true);
+        await button.dispatchEvent('click');
+        assert.deepEqual(await page.evaluate(() => {
+          const w = (window as any).workbench;
+          return [w.calls.includes('codex_resume'), w.unexpected];
+        }), [false, []]);
+      });
+
+      await t.test('Codex keeps the composer after failed history and rereads the same pane without resuming twice', async () => {
+        const page = await open({ open: 1, closed: 0, nativeTurns: ['retry'], archive: 'pages', failHistory: 'retry', sessions: [{
+          id: 'retry', title: 'Reintento', cwd: '/synthetic/app', kind: 'codex', transport: 'app-server', status: 'interrupted',
+          codex: { generation: 4, nativeThreadId: 'thread', status: 'interrupted' },
+        }], history: [{ sessionId: 'retry', kind: 'provider', data: JSON.stringify({ method: 'notice', params: { text: 'texto recuperado' } }) }] });
+        const row = page.locator('#session-list .session-item[data-session-id="retry"]');
+        const reads = () => page.evaluate(() => (window as any).workbench.reads.filter(([, id]: string[]) => id === 'retry').length);
+        await row.click();
+        const resume = page.locator('.pane-recovery:visible').getByRole('button', { name: 'Continuar conversación' });
+        await resume.waitFor();
+        assert.equal(await reads(), 0);
+        await resume.click();
+        await page.locator('#notice-text').filter({ hasText: 'Lectura rechazada' }).waitFor();
+        await page.locator('.pane-recovery:visible').waitFor({ state: 'hidden' });
+        const composer = page.locator('.codex-conversation:visible textarea');
+        await composer.fill('borrador local');
+        const before = await reads();
+        assert.ok(before >= 1);
+        await page.evaluate(() => (window as any).workbench.restoreHistory());
+        await row.click();
+        await page.locator('.codex-conversation-entry pre').filter({ hasText: 'texto recuperado' }).waitFor();
+        assert.equal(await composer.inputValue(), 'borrador local');
+        assert.equal(await reads(), before + 1);
+        assert.deepEqual(await page.evaluate(() => {
+          const w = (window as any).workbench;
+          return [w.calls.filter((op: string) => ['codex_resume', 'codex_turn', 'codex_permission', 'input', 'mark_seen'].includes(op)), w.unexpected];
+        }), [['codex_resume'], []]);
+      });
+
       await t.test('Codex requires a native turn and continues only the verified generation', async () => {
-        const page = await open({ open: 1, closed: 0, nativeTurns: ['yes'], sessions: ['yes', 'no'].map(id => ({
+        const page = await open({ open: 1, closed: 0, nativeTurns: ['yes'],
+          history: [{ sessionId: 'no', kind: 'provider', data: JSON.stringify({ method: 'notice', params: { text: 'fila\u2028'.repeat(20) } }) }],
+          sessions: ['yes', 'no'].map(id => ({
           id, title: id, cwd: '/synthetic/app', kind: 'codex', transport: 'app-server', status: 'interrupted',
           codex: { generation: 4, nativeThreadId: 'thread-' + id, status: 'interrupted' },
         })) });
@@ -163,6 +228,9 @@ try {
         await page.locator('#session-list .session-item[data-session-id="no"]').click();
         await card.getByRole('button', { name: 'Empezar de nuevo aquí' }).waitFor();
         assert.match(await card.innerText(), /turnos nativos/);
+        await card.locator('summary').click();
+        await card.locator('pre').filter({ hasText: 'fila' }).waitFor();
+        assert.equal(await card.locator('pre').textContent(), Array(12).fill('fila').join('\n'));
         await page.locator('#session-list .session-item[data-session-id="yes"]').click();
         const resume = card.getByRole('button', { name: 'Continuar conversación' });
         await resume.waitFor();

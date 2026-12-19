@@ -87,7 +87,7 @@ function fixture(t: TestContext) {
       // Explicitly drive form submission; this mock has no browser default actions.
       if (b.type === 'submit') f.nodes('form')[0].dispatch('submit'); else b.dispatch('click');
       await settle(); },
-    selected: async (id = 'a') => { f.view.select({ id, status: 'running' }); await settle(); },
+    selected: async (id = 'a') => { f.view.select({ id, status: 'running', codex: { generation: 1, nativeThreadId: 'native-thread' } }); await settle(); },
     poll: async () => { assert.equal(timers.size, 1); const [id, callback] = [...timers][0]; timers.delete(id); callback(); await settle(); },
     sent: (op: string) => calls.filter(c => c.op === op),
     emit: (method: string, params: Data, kind = 'provider.data') => {
@@ -383,4 +383,30 @@ test('recovery only trusts the selected closed generation and reads retained ent
   await f.poll();
   assert.equal(check(), 'none');
   assert.deepEqual(f.calls.map(c => c.op), ['codex_state', 'codex_state']);
+});
+
+test('internal resume rechecks the selected thread, generation and outstanding requests on click', async t => {
+  const f = fixture(t);
+  const interrupted = { status: 'interrupted', hasNativeTurns: true };
+  f.snapshot = ready('a', interrupted);
+  await f.selected();
+  const button = f.button('Continuar conversación');
+  assert.equal(button.disabled, false);
+  for (const codex of [{ generation: 2, nativeThreadId: 'native-thread' }, { generation: 1, nativeThreadId: 'other' }, undefined]) {
+    f.view.select({ id: 'a', status: 'running', codex });
+    assert.equal(button.disabled, true);
+    button.dispatch('click');
+  }
+  await f.selected();
+  assert.equal(button.disabled, false);
+  for (const invalid of [{ nativeThreadId: null }, { requests: [permission()] }, { hasMoreRequests: true }, { hasNativeTurns: false }]) {
+    f.snapshot = ready('a', { ...interrupted, ...invalid });
+    await f.poll();
+    assert.equal(button.hidden, false);
+    assert.equal(button.disabled, true);
+    button.dispatch('click');
+    await settle();
+    assert.equal(f.sent('codex_resume').length, 0);
+  }
+  assert.ok(f.calls.every(call => call.op === 'codex_state'));
 });

@@ -18,6 +18,8 @@ export type WorkbenchOptions = {
   /** nativeResumeVersion 1 with native_binding/resume_native; ids with a registered Claude identity. */
   nativeResume?: boolean;
   bindings?: string[];
+  failFirstBinding?: string;
+  failHistory?: string;
   archive?: 'pages' | 'tail';
   nativeTurns?: string[];
   limit?: number;
@@ -73,7 +75,7 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
     const heldTrust = new Set<string>();
     const trustReleases = new Map<string, () => void>();
     let tools: any[] = [{ tool: 'claude', available: true, version: '2.1.325 (Claude Code)', path: '/synthetic/bin/claude' }, { tool: 'codex', available: false }];
-    w.workbench = { reads: [], unexpected: [], out, resizes, inputs, calls, native, sessions, links, linkCalls, resumeMode(mode: typeof resumeMode) { resumeMode = mode; },
+    w.workbench = { restoreHistory() { options.failHistory = undefined; }, reads: [], unexpected: [], out, resizes, inputs, calls, native, sessions, links, linkCalls, resumeMode(mode: typeof resumeMode) { resumeMode = mode; },
       setTelemetry(value: any) { telemetry = value; }, setRetention(value: any) { retention = value; }, get retention() { return retention; },
       remove(id: string) { const index = sessions.findIndex(s => s.id === id); if (index >= 0) sessions.splice(index, 1); }, get settings() { return settings; },
       setStatus(id: string, value: string) { sessions.find(s => s.id === id).status = value; }, setTitle(id: string, value: string) { sessions.find(s => s.id === id).title = value; }, failStart(error = 'No se pudo abrir la carpeta sintética.', blockingSessionId?: string) { failNextStart = { error, blockingSessionId }; },
@@ -136,6 +138,7 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
         calls.push(a.op);
         if (options.archive && (a.op === 'session_events' || (a.op === 'session_tail_start' && options.archive === 'tail'))) {
           w.workbench.reads.push([a.op, a.args.id]);
+          if (a.op === 'session_events' && options.failHistory === a.args.id) return { ok: false, error: 'Lectura rechazada' };
           const rows = events.filter(e => e.sessionId === a.args.id && e.seq > (a.args.after ?? 0));
           return { ok: true, result: a.op === 'session_tail_start'
             ? { after: 0, skippedBytes: 0, skippedFrames: 0, totalBytes: rows.reduce((sum, e) => sum + e.data.length, 0) }
@@ -163,6 +166,10 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
         if (a.op === 'set_settings') { native.push(['set_settings', structuredClone(a.args)]); settings = { ...settings, ...a.args }; return { ok: true, result: structuredClone(settings) }; }
         if (a.op === 'resize') { resizes.push(structuredClone(a.args)); const s = sessions.find(s => s.id === a.args.id); if (s) { s.cols = a.args.cols; s.rows = a.args.rows; } return { ok: true, result: { cols: a.args.cols, rows: a.args.rows } }; }
         if (a.op === 'input') { inputs.push(structuredClone(a.args)); return { ok: true, result: {} }; }
+        if (a.op === 'native_binding' && options.failFirstBinding === a.args.id) {
+          options.failFirstBinding = undefined;
+          return { ok: false, error: 'Identidad sin respuesta' };
+        }
         if (a.op === 'native_binding') return { ok: true, result: { binding: (options.bindings ?? []).includes(a.args.id) ? { provider: 'claude', conversationId: `conv-${a.args.id}`, source: 'reserved', resumedFrom: null } : null, activeSessionId: null } };
         if (a.op === 'resume_native') {
           native.push(['resume_native', a.args.sourceId, a.args.id]);

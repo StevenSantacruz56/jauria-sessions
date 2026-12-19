@@ -407,7 +407,7 @@ function continuationOf(session: Session) {
     : bindingKnown.get(session.id);
   return continuation(session, { nativeResume: runner?.nativeResumeVersion === 1, codex: runner?.codexVersion === 1 }, identity);
 }
-/** Reads once per connection whether a closed Claude session has a registered identity (never starts anything). */
+/** Cache confirmed answers across selections. A failed lookup suppresses only repaint-driven retries. */
 function learnBinding(session: Session) {
   if (session.kind !== 'claude' || continuationOf(session).action !== 'check') return;
   if (bindingKnown.has(session.id) || bindingReads.has(session.id) || !connected) return;
@@ -432,6 +432,7 @@ function acknowledgeSession(id: string) {
 }
 function selectSession(id: string, markSeen = true) {
   const chosen = views.get(id)?.session; if (!chosen) return;
+  if (bindingKnown.get(id) === 'unverified') bindingKnown.delete(id);
   if (!markSeen) { navigationVisits.add(id); navigationVisitGeneration++; }
   if (chosen.kind === 'claude' && chosen.cwd) claudeTrust.show(chosen.cwd);
   const onScreen = panes.find((pane, index) => pane.id === id && (index === 0 || split));
@@ -443,7 +444,7 @@ function selectSession(id: string, markSeen = true) {
   stageView = 'terminal';
   const target = panes[focusedPane];
   const other = panes.find(p => p !== target && p.id === id);
-  if (other && split) { focusedPane = panes.indexOf(other); }
+  if (other && split) { focusedPane = panes.indexOf(other); assign(other, id); }
   else if (other) { assign(other, null); assign(target, id); }
   else assign(target, id);
   closeSidebar(); refresh(); focusView(activeView());
@@ -773,7 +774,12 @@ function openStopConfirmation(view: View) {
 }
 function streamMetadata(session: Session) { return session.terminalStream ?? session.detail?.terminalStream; }
 /** Per-session history (sessionEventsVersion 1): a live session that only shows what the archive holds waits for its own read, not for anyone else's. */
-function historyPending(session: Session) { return lazyHistory && isLive(session) && needsArchive(session) && archives.has(session.id) && archives.get(session.id)!.state !== 'done'; }
+function historyPending(session: Session) {
+  const archive = archives.get(session.id);
+  if (!lazyHistory || !isLive(session) || !needsArchive(session) || !archive) return false;
+  // Codex can still read its current state independently of the saved transcript.
+  return archive.state !== 'done' && !(session.transport === 'app-server' && archive.failed);
+}
 function streamReplaying(view?: View) { return !!view && (!!view.streamReplay || !!view.rebuilding || !!view.catchup || historyPending(view.session) || (runner?.terminalStreamVersion === 1 && view.session.terminalStream?.generation === runner.generation && !view.liveReady)); }
 function historySuffix(view: View) {
   return view.rebuilding ? 'Reconstruyendo vista…' : view.catchup ? 'Recuperando salida guardada…' : view.stream?.desynchronized ? terminalGapLabel : isQuietHistory(streamMetadata(view.session)?.history) ? '' : historyLabel(streamMetadata(view.session)?.history);
@@ -1255,7 +1261,11 @@ function setTerminalRenderer(value: TerminalRenderer) {
   renderers.setEnabled(value === 'webgl'); syncRenderers();
 }
 function assign(pane: Pane, id: string | null) {
-  if (pane.id === id) return;
+  if (pane.id === id) {
+    const view = id ? views.get(id) : undefined;
+    if (view && isLive(view.session) && view.chat) openTerminal(view);
+    return;
+  }
   // One terminal host may belong to exactly one pane.
   if (id) for (const other of panes) if (other !== pane && other.id === id) assign(other, null);
   if (pane.id) views.get(pane.id)?.host.remove();
@@ -1482,7 +1492,7 @@ async function evidence(force = false) {
 // without a terminal ring, a catch-up, or a closed one being shown). A session without an entry
 // takes every new row from the global cursor.
 let lazyHistory = false;
-type SessionArchive = { state: 'idle' | 'loading' | 'done'; seq: number; missed: boolean; promise?: Promise<void> };
+type SessionArchive = { failed?: boolean; state: 'idle' | 'loading' | 'done'; seq: number; missed: boolean; promise?: Promise<void> };
 const archives = new Map<string, SessionArchive>();
 const deferredOpen = new Map<string, () => void>();
 let terminalsOpened = 0;
@@ -1661,6 +1671,7 @@ function loadSessionHistory(id: string): Promise<void> {
   const title = views.get(id)?.session.title ?? id;
   const progress = `Recuperando el historial de «${title}»…`;
   let shown = false;
+  archive.failed = false;
   archive.state = 'loading';
   const failure = `No se pudo recuperar el historial de «${title}»: `;
   const stale = () => version !== loopVersion || disposed || !views.has(id);
@@ -1740,10 +1751,11 @@ function loadSessionHistory(id: string): Promise<void> {
       refresh();
     } catch (e) {
       if (version !== loopVersion) return;
-      archive.state = 'idle';
+      archive.state = 'idle'; archive.failed = true;
       // Only this session: the others keep their own reads and their input. Reached
       // once the retries are spent, at once for an answer of the runner, or for an invalid page (never retried).
-      archiveUnavailable = true; notice(`${failure}${message(e)}`, true); refresh();
+      const retry = view?.chat ? ' Vuelve a seleccionar la sesión para reintentar.' : '';
+      archiveUnavailable = true; notice(`${failure}${message(e)}${retry}`, true); refresh();
     } finally {
       archive.promise = undefined;
       // What was read stays visible after a failure; a finished read goes to its last line.

@@ -68,10 +68,12 @@ export function historyProgress(start: number, current: number, end: number): nu
 /** Only rendered text, newest rows first at the source. Never scan the entire scrollback. */
 export function historyExcerpt(rows: Iterable<string>): string {
   let tail = '', scanned = 0;
-  for (const row of rows) {
-    const line = row.slice(-1200).replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, '').trimEnd();
-    if (line || tail) tail = line + (tail ? '\n' + tail : '');
-    if (++scanned >= 256 || tail.length >= 1200 || tail.split('\n').length >= 12) break;
+  scan: for (const row of rows) {
+    for (const part of row.slice(-1200).split(/\r\n|[\r\n\u2028\u2029]/).reverse()) {
+      const line = part.replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, '').trimEnd();
+      if (line || tail) tail = line + (tail ? '\n' + tail : '');
+      if (++scanned >= 256 || tail.length >= 1200 || tail.split('\n').length >= 12) break scan;
+    }
   }
   return tail.slice(-1200).replace(/^[\uDC00-\uDFFF]/, '');
 }
