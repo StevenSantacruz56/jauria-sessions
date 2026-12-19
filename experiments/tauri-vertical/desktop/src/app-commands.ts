@@ -103,7 +103,7 @@ export function appCommands(c: AppCommandContext): AppCommand[] {
       unavailable: () => newSessionUnavailable(c), run: a.newSession },
     { id: 'open-needs', label: c.needsTarget ? `Abrir la sesión que más te necesita: ${c.needsTarget.title}` : 'Abrir la sesión que más te necesita', keywords: 'aviso atención prioridad',
       unavailable: () => c.needsTarget ? null : 'Ninguna sesión te necesita', run: () => { if (c.needsTarget) a.openSession(c.needsTarget.id); } },
-    { id: 'next-needs', label: 'Ir a la siguiente sesión que me necesita', keywords: 'aviso atención permiso pregunta bloqueo error', shortcut: 'next-needs',
+    { id: 'next-needs', label: 'Ir a la siguiente sesión que me necesita', keywords: 'decisión atención permiso pregunta bloqueo error', shortcut: 'next-needs',
       unavailable: () => null, run: () => a.nextNeeds() },
     { id: 'mark-seen', label: 'Marcar avisos como vistos', keywords: 'avisos campana leídos',
       unavailable: () => c.unseenAlerts > 0 ? null : 'No hay avisos sin ver', run: a.markAlertsSeen },

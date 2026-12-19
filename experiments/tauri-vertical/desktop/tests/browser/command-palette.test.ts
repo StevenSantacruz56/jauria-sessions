@@ -16,7 +16,7 @@ const server = await createServer({ configFile: false, logLevel: 'error', server
 await server.listen();
 const url = server.resolvedUrls!.local[0];
 
-async function install(page: Page, options: { codex?: boolean; pending?: boolean } = {}) {
+async function install(page: Page, options: { codex?: boolean; pending?: boolean; idle?: boolean } = {}) {
   await page.addInitScript(options => {
     const w = window as any;
     const sessions = [
@@ -26,7 +26,7 @@ async function install(page: Page, options: { codex?: boolean; pending?: boolean
     ];
     // A structured Codex conversation (its own text field instead of a PTY).
     if (options.codex) sessions.push({ id: 'chat', title: 'Conversación Codex sintética', kind: 'codex', transport: 'app-server', cwd: '/synthetic/chat', status: 'running', rows: 24, cols: 80,
-      codex: { generation: 1, status: 'running', nativeThreadId: 'synthetic' } } as any);
+      codex: { generation: 1, status: options.idle ? 'idle' : 'running', nativeThreadId: 'synthetic' } } as any);
     const projects = [{ id: 'plan', title: 'Integrar Pulso en Jauría', plan: '', mainSessionId: 'live', revision: 1, archived: false, createdAt: '2026-11-14T10:00:00Z', updatedAt: '2026-11-14T10:00:00Z' }];
     const items = [{ id: 'phase', projectId: 'plan', title: 'Validar la paleta sintética', note: '', status: 'doing', position: 0, revision: 2, archived: false, createdAt: '2026-11-14T10:00:00Z', updatedAt: '2026-11-14T10:00:00Z' }];
     const calls: any[] = []; const pulso: any[] = []; const resizes: any[] = []; const inputs: any[] = []; let rev = 3;
@@ -64,7 +64,13 @@ async function install(page: Page, options: { codex?: boolean; pending?: boolean
         if (a.op === 'events') return { ok: true, result: { events: [], lastSeq: 0, hasMore: false } };
         if (a.op === 'resize') { resizes.push(structuredClone(a.args)); return { ok: true, result: { cols: a.args.cols, rows: a.args.rows } }; }
         if (a.op === 'input') { inputs.push(structuredClone(a.args)); return { ok: true, result: {} }; }
-        if (a.op === 'codex_state') return { ok: true, result: { sessionId: a.args.id, generation: 1, status: 'running', nativeThreadId: 'synthetic', turns: [], pendingRequestCount: pending ? 1 : 0,
+        if (a.op === 'codex_turn' && options.idle) {
+          const { id, turnId, attemptId, generation } = a.args;
+          return { ok: true, result: { sessionId: id, turnId, attemptId, generation, shouldSend: false } };
+        }
+        if (a.op === 'codex_request') return { ok: true, result: { sessionId: a.args.id, id: a.args.requestId, generation: 1,
+          method: 'item/tool/requestUserInput', turnId: 't', attemptId: 'a', status: 'pending', payload: { command: 'echo synthetic' } } };
+        if (a.op === 'codex_state') return { ok: true, result: { sessionId: a.args.id, generation: 1, status: options.idle ? 'idle' : 'running', nativeThreadId: 'synthetic', turns: [], pendingRequestCount: pending ? 1 : 0,
           requests: pending ? [{ id: 'question', method: 'item/tool/requestUserInput', turnId: 't', attemptId: 'a', generation: 1, status: 'pending' }] : [] } };
       }
       throw new Error(`Unexpected synthetic RPC ${cmd}:${a?.op ?? ''}`);
@@ -337,6 +343,51 @@ try {
           await page.waitForFunction(() => (document.querySelector('#pulso-panel-host') as HTMLElement).hidden);
           await page.waitForFunction(() => !!document.activeElement?.closest('.pane:nth-child(1) .terminal-view'), undefined, { timeout: 2000 });
           assert.equal((await fixture(page)).inputs, inputs, 'navigating Pulso from the palette sent nothing to the PTY');
+        });
+
+        const visitQuestion = async (codex: Page) => {
+          await install(codex, { codex: true, idle: true }); await ready(codex);
+          // Window attention treats the first codex_state of each generation as a quiet baseline.
+          await codex.waitForFunction(() => (window as any).paletteFixture.calls.includes('codex_state'));
+          await codex.evaluate(() => (window as any).paletteFixture.setPending(true));
+          const chat = codex.locator('#session-list .session-item[data-session-id="chat"]');
+          await chat.filter({ hasText: 'Permiso pendiente' }).waitFor();
+          assert.equal(await chat.getAttribute('data-unseen'), 'true', 'new question before navigation');
+          await codex.keyboard.press('Meta+Shift+j');
+          await codex.locator('.pane:nth-child(1) .codex-conversation-permission').waitFor();
+          assert.equal(await chat.getAttribute('data-unseen'), 'true', 'navigation alone leaves the question unseen');
+          return chat;
+        };
+
+        await t.test('first click on Ver comando after ⌘⇧J loads the permission details', async () => {
+          const codex = await browser.newPage();
+          try {
+            const chat = await visitQuestion(codex);
+            const permission = codex.locator('.pane:nth-child(1) .codex-conversation-permission');
+            await permission.getByRole('button', { name: 'Ver comando' }).click();
+            await permission.getByText('echo synthetic', { exact: false }).waitFor();
+            assert.equal((await fixture(codex)).calls.filter(op => op === 'codex_request').length, 1);
+            // The visit ends right after the click has run, so the acknowledgement follows it.
+            await codex.waitForFunction(() => document.querySelector('#session-list .session-item[data-session-id="chat"]')?.getAttribute('data-unseen') === 'false');
+          } finally { await codex.close(); }
+        });
+
+        await t.test('typing and sending in Codex after ⌘⇧J acknowledges the visible question without a click', async () => {
+          const codex = await browser.newPage();
+          try {
+            const chat = await visitQuestion(codex);
+            const field = codex.locator('.pane:nth-child(1) .codex-host textarea');
+            await field.waitFor();
+            assert.equal(await field.evaluate(node => node === document.activeElement), true);
+            assert.equal(await chat.getAttribute('data-unseen'), 'true');
+            await codex.keyboard.type('Hola');
+            assert.equal(await field.inputValue(), 'Hola');
+            await codex.locator('.codex-conversation-permission').getByText('Vista, sigue pendiente').waitFor();
+            assert.equal(await chat.getAttribute('data-unseen'), 'false');
+            await codex.keyboard.press('Meta+Enter');
+            await codex.waitForFunction(() => (window as any).paletteFixture.calls.includes('codex_turn'));
+            assert.equal((await fixture(codex)).inputs, 0);
+          } finally { await codex.close(); }
         });
 
         await t.test('opening a Codex question keeps it pending in the conversation and bell', async () => {

@@ -71,6 +71,16 @@ export type ShortcutHandlerOptions = {
 /** IME composition in progress (WebKit also reports keyCode 229): shortcuts never act on it. */
 export const composingKey = (event: Pick<KeyboardEvent, 'isComposing' | 'keyCode'>) => !!event.isComposing || event.keyCode === 229;
 
+const modifierKeys = new Set([
+  'Alt', 'AltGraph', 'CapsLock', 'Control', 'Fn', 'FnLock', 'Hyper', 'Meta', 'NumLock',
+  'ScrollLock', 'Shift', 'Super', 'Symbol', 'SymbolLock',
+]);
+
+/** Only modifiers and registered app shortcuts leave a navigation visit untouched. */
+export function isPaneInputKey(event: KeyboardEvent, mac: boolean): boolean {
+  return !modifierKeys.has(event.key) && matchShortcut(event, mac) === null;
+}
+
 /**
  * Returns true when the event belongs to an app shortcut (so xterm must not
  * process it). Only a first keydown runs the command: keypress/keyup and

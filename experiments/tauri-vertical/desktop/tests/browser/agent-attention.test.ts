@@ -137,6 +137,7 @@ async function install(page: Page, options: Options) {
         }
         if (cmd === 'runner_request') {
           const { op, args } = request; calls.push(op);
+          if (op === 'input') return { ok: true, result: { written: String(args?.data ?? '').length } };
           if (op === 'status') return { ok: true, result: status() };
           if (op === 'events') return { ok: true, result: { events: [], lastSeq: 0, hasMore: false } };
           if (op === 'telemetry') return { ok: true, result: {} };
@@ -564,17 +565,113 @@ try {
         });
       });
 
-      await t.test('first ⌘⇧J visits the focused needs alert before a lower priority notice', async () => {
+      await t.test('⌘⇧J visits a decision and skips a notice', async () => {
         await fixture({ runner: true }, async page => {
           await open(page);
           const terminal = page.locator('.pane:nth-child(1) .xterm-helper-textarea');
-          await fx(page, "f.agent('foreground',{state:'blocked'}); f.raise('foreground','needs',null); f.agent('background',{state:'idle',finishedUnseen:false,pending:{bell:{seq:1,frame:null}}});");
+          await fx(page, "f.agent('background',{state:'blocked'}); f.raise('background','needs',null); f.agent('foreground',{state:'idle',turnOpen:false}); f.raise('foreground','bell',null);");
           await page.waitForFunction(() => document.querySelector('#status-needs-text')?.textContent === '2 te necesitan');
           await terminal.focus();
           await page.keyboard.press('Meta+Shift+j');
-          assert.equal(await page.locator('.pane:nth-child(1) .pane-session-button').getAttribute('data-session-id'), 'foreground');
-          await page.keyboard.press('Meta+Shift+j');
           assert.equal(await page.locator('.pane:nth-child(1) .pane-session-button').getAttribute('data-session-id'), 'background');
+          await page.keyboard.press('Meta+Shift+j');
+          assert.equal(await page.locator('.pane:nth-child(1) .pane-session-button').getAttribute('data-session-id'), 'background', 'a notice does not require a decision');
+        });
+      });
+
+      await t.test('⌘⇧J opens a hidden decision without marking it seen or sending input', async () => {
+        await fixture({ runner: true }, async page => {
+          await open(page);
+          await fx(page, "f.agent('background',{state:'blocked'}); f.raise('background','needs',f.output('background','Decisión pendiente\\r\\n'));");
+          await page.waitForFunction(() => document.querySelector('#status-needs-text')?.textContent === '1 te necesita');
+          const marks = await fx(page, 'return f.marks.length;');
+          const markCalls = await fx(page, "return f.calls.filter(op => op === 'mark_seen').length;");
+          await page.keyboard.press('Meta+Shift+j');
+          await page.waitForFunction(() => document.querySelector('#session-0')?.getAttribute('data-session-id') === 'background');
+          await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+          assert.equal(await row(page, 'background').getAttribute('data-unseen'), 'true', 'the decision remains unseen after paint');
+          assert.equal(await fx(page, 'return f.marks.length;'), marks, 'navigation did not mark seen');
+          assert.equal(await fx(page, "return f.calls.filter(op => op === 'mark_seen').length;"), markCalls, 'no mark_seen RPC after paint');
+          assert.equal(await fx(page, "return f.calls.includes('input');"), false);
+          // The list is rendered even while closed; what must stay closed is the tray itself.
+          assert.equal(await page.locator('#attention-banner').isHidden(), true, 'the tray stays closed');
+          await page.locator('#session-alerts').click();
+          await page.locator('#attention-banner #attention-list [data-alert-id="background:needs"]').waitFor({ state: 'visible' });
+          assert.equal(await row(page, 'background').getAttribute('data-unseen'), 'true');
+          assert.equal(await fx(page, 'return f.marks.length;'), marks, 'opening the tray did not acknowledge navigation');
+        });
+      });
+
+      const visitDecision = async (page: Page) => {
+        await open(page);
+        await fx(page, "f.agent('background',{state:'blocked'}); f.raise('background','needs',f.output('background','Decisión pendiente\\r\\n'));");
+        await page.waitForFunction(() => document.querySelector('#status-needs-text')?.textContent === '1 te necesita');
+        await page.keyboard.press('Meta+Shift+j');
+        const input = page.locator('.pane:nth-child(1) .xterm-helper-textarea');
+        await input.waitFor({ state: 'visible' });
+        assert.equal(await input.evaluate(node => node === document.activeElement), true);
+        await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+        assert.equal(await row(page, 'background').getAttribute('data-unseen'), 'true');
+      };
+
+      await t.test('automatic xterm DSR reply leaves a navigation visit unseen', async () => {
+        await fixture({ runner: true }, async page => {
+          await visitDecision(page);
+          const markCalls = await fx(page, "return f.calls.filter(op => op === 'mark_seen').length;");
+          assert.equal(await fx(page, "return f.calls.includes('input');"), false);
+          await fx(page, "f.output('background','\\x1b[6n');");
+          await page.waitForFunction(() => (window as any).agentFixture.calls.includes('input'));
+          await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+          assert.equal(await row(page, 'background').getAttribute('data-unseen'), 'true');
+          assert.equal(await fx(page, "return f.calls.filter(op => op === 'mark_seen').length;"), markCalls);
+        });
+      });
+
+      await t.test('degraded: OSC 7501 stays unseen through ⌘⇧J until the first interaction', async () => {
+        await fixture({ runner: false }, async page => {
+          await open(page);
+          await page.evaluate(() => (window as any).agentFixture.output('background', '\x1b]7501;state=blocked\x07'));
+          const unseen = page.locator('#session-list [data-session-id="background"][data-unseen="true"]');
+          await unseen.waitFor();
+          await page.keyboard.press('Meta+Shift+j');
+          await page.locator('#session-0[data-session-id="background"]').waitFor();
+          assert.equal(await row(page, 'background').getAttribute('data-unseen'), 'true');
+          await page.keyboard.type('x');
+          await page.locator('#session-list [data-session-id="background"][data-unseen="false"]').waitFor();
+          assert.equal(await row(page, 'background').getAttribute('data-activity'), 'needs');
+        });
+      });
+
+      for (const method of ['type', 'insertText', '⌘Backspace'] as const) {
+        await t.test(`terminal ${method} ends a navigation visit`, async () => {
+          await fixture({ runner: true }, async page => {
+            await visitDecision(page);
+            const marks = await fx(page, 'return f.marks.length;');
+            if (method === 'type') await page.keyboard.type('x');
+            else if (method === '⌘Backspace') await page.keyboard.press('Meta+Backspace');
+            else await page.keyboard.insertText('texto pegado');
+            await page.waitForFunction(() => (window as any).agentFixture.calls.includes('input'));
+            await page.waitForFunction(count => (window as any).agentFixture.marks.length > count, marks);
+            assert.equal(await row(page, 'background').getAttribute('data-unseen'), 'false', 'input from xterm makes the visited pane attended');
+          });
+        });
+      }
+
+      await t.test('⌘⇧J opens a closed decision in Historial without marking it seen', async () => {
+        await fixture({ runner: true, closed: 1 }, async page => {
+          await open(page);
+          await fx(page, "f.agent('closed-0',{state:'blocked',pending:{needs:{seq:1,frame:null}}}); document.querySelector('#connect').click();");
+          await page.waitForFunction(() => (window as any).agentFixture.connectCount === 2);
+          await page.waitForFunction(() => document.querySelector('#status-needs-text')?.textContent === '1 te necesita');
+          const marks = await fx(page, 'return f.marks.length;');
+          await page.keyboard.press('Meta+Shift+j');
+          await page.locator('#history-view:visible').waitFor();
+          assert.equal(await page.locator('#history-title').textContent(), 'Cerrada 0');
+          await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+          // Historial hides the sidebar row; the runner's own cursor is the proof that nothing was acknowledged.
+          assert.equal(await fx(page, "return f.agentOf('closed-0').seenSeq;"), 0);
+          assert.equal(await fx(page, 'return f.marks.length;'), marks);
+          assert.equal(await fx(page, "return f.calls.includes('mark_seen');"), false);
         });
       });
 
