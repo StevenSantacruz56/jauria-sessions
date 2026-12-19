@@ -137,12 +137,14 @@ test('árbol, bandeja, revisión de texto y cancelación exclusivamente humana',
   const result = '<a href="https://example.invalid">texto</a><button>Enviar</button>';
   for (const uiVersion of [undefined, 2, 1]) {
     const page = await browser.newPage({viewport:{width:1220,height:800}});
-    await installWorkbench(page,{open:2,closed:0,kinds:['codex'],orchestration:{
+    await installWorkbench(page,{open:1,closed:0,kinds:['codex'],persistentAttention:'open-1',pendingApproval:true,
+      sessions:[{id:'open-1',title:'Hija',kind:'codex',cwd:'/synthetic/open-1',status:'running',transport:'app-server',
+        codex:{generation:1,nativeThreadId:'thread',status:'running'}}],orchestration:{
       version:1,launchVersion:1,messagingVersion:1,uiVersion,
       roots:[{id:'open-0',rootCwd:'/synthetic',enabled:true,maxChildren:2}],
-      children:[{id:'open-1',rootId:'open-0',parentId:'open-0',provider:'codex',canonicalCwd:'/synthetic/open-1',queue:'permission_pending',withheld:1}],
+      children:[{id:'open-1',rootId:'open-0',parentId:'open-0',provider:'codex',canonicalCwd:'/synthetic/open-1',queue:'permission_pending',withheld:1,latestResult:2}],
       details:{'open-1':[{kind:'message',id:'m',state:'queued'},{kind:'message',id:'old',state:'uncertain'},
-        {kind:'result',id:'r',state:'partial',untrusted:true,result}]}
+        {kind:'result',id:'r',state:'partial',untrusted:true,resultCursor:2,result}]}
     }});
     await workbenchReady(page,server.resolvedUrls!.local[0]);
     const tree = page.locator('#orchestration-tree');
@@ -154,6 +156,27 @@ test('árbol, bandeja, revisión de texto y cancelación exclusivamente humana',
       continue;
     }
     await tree.locator('summary').press('Enter');
+    const pending = tree.getByText(/Resultado pendiente de revisión/);
+    await pending.waitFor();
+    const parent = page.locator('#session-tabs .session-tab[data-session-id="open-0"]');
+    const child = page.locator('#session-tabs .session-tab[data-session-id="open-1"][data-current="true"]');
+    const permission = page.locator('#attention-list .alerts-row[data-unseen="true"]').filter({hasText:/solicitud estructurada de Codex/});
+    const checkVisit = async () => {
+      await child.waitFor();
+      await page.locator('.codex-conversation-permission:visible').getByRole('button',{name:/Aceptar comando/}).waitFor();
+      assert.ok((await calls()).includes('codex_state'));
+      assert.deepEqual((await calls()).filter(op => ['mark_seen','codex_permission','confirm_codex_permission','orchestration_review_result'].includes(op)),[]);
+      await parent.locator('.session-tab-select').click();
+      await page.locator('#session-tabs .session-tab[data-session-id="open-0"][data-current="true"]').waitFor();
+    };
+    await page.locator('#session-alerts').click();
+    await page.locator('#attention-list .alerts-row').filter({hasText:/Resultado pendiente de revisión/}).waitFor();
+    await permission.locator('.alerts-row-open').click();
+    await checkVisit();
+    await tree.getByRole('button',{name:'Abrir Hija',exact:true}).click();
+    await checkVisit();
+    await page.keyboard.press('Meta+Shift+j');
+    await checkVisit();
     const review = tree.getByRole('button',{name:/Revisar resultados/});
     await review.press('Enter');
     const dialog = page.locator('.orchestration-detail');
@@ -170,12 +193,13 @@ test('árbol, bandeja, revisión de texto y cancelación exclusivamente humana',
     assert.ok(await review.evaluate(node => document.activeElement === node));
     await page.locator('#session-alerts').click();
     await page.locator('#attention-list .alerts-row').filter({hasText:/posible secreto/}).waitFor();
+    await permission.waitFor();
+    await pending.waitFor({state:'hidden'});
     await page.keyboard.press('Escape');
-    await page.keyboard.press('Meta+Shift+j');
-    await page.locator('#session-tabs [data-session-id="open-1"][data-current="true"]').waitFor();
     await tree.getByRole('button',{name:'Revocar autorización'}).click();
     await tree.getByText(/Cola suspendida/).first().waitFor();
     const log = await calls();
+    assert.equal(log.filter(op => op === 'orchestration_review_result').length,1);
     assert.equal(log.filter(op => op === 'orchestration_cancel_pending').length,1);
     assert.deepEqual(log.filter(op => ['input','codex_turn','codex_command','codex_permission','confirm_codex_permission','mark_seen','orchestration_send'].includes(op)),[]);
     await page.close();

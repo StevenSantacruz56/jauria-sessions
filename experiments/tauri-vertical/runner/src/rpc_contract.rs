@@ -14,6 +14,7 @@ pub fn allowed_args(op: &str) -> Option<&'static [&'static str]> {
         "status" => &["workspaceAfter"],
         "orchestration_tree" => &[],
         "orchestration_detail" => &["id","after","limit"],
+        "orchestration_review_result" => &["id","generation","cursor"],
         "orchestration_cancel_pending" => &["id","messageId","generation"],
         "orchestration_set" => &["id","generation","enabled","maxChildren"],
         "get_settings" => &[],
@@ -178,6 +179,8 @@ pub fn ui_args<'a>(op:&str,args:&'a Value)->Result<&'a str,&'static str>{
     match op {
         "orchestration_detail" if args["after"].as_u64().is_some_and(|n|n<=9007199254740991)
             && args["limit"].as_u64().is_some_and(|n|(1..=32).contains(&n))=>Ok(id),
+        "orchestration_review_result" if args["cursor"].as_u64().is_some_and(|n|(1..=9007199254740991).contains(&n))
+            && args["generation"].as_str().is_some_and(|s|!s.trim().is_empty() && s.len()<=128 && !s.chars().any(char::is_control))=>Ok(id),
         "orchestration_cancel_pending" if ["messageId","generation"].iter().all(|&k|
             args[k].as_str().is_some_and(|s|!s.trim().is_empty() && s.len()<=128 && !s.chars().any(char::is_control)))=>Ok(id),
         _=>Err("Argumentos de orquestación inválidos"),

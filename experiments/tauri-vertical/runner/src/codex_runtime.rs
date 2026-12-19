@@ -231,9 +231,9 @@ impl Actor<'_> {
         let db=lock(self.db)?;
         ledger::bind_turn(&db.0, &binding)?;
         if self.control.orchestrated_child {
-            crate::orchestration_store::reconcile(&db.0,Some(self.sid),false)?;
+            let changed=crate::orchestration_store::reconcile(&db.0,Some(self.sid),false)?;
             let delivered=db.0.execute("UPDATE orchestration_messages SET state='delivered',reason=NULL,updated=unixepoch() WHERE child=? AND turn=? AND state='uncertain'",rusqlite::params![self.sid,t.identity["turnId"].as_str()])?;
-            if delivered>0 && let Some(m)=&self.control.mailbox {m.notify();}
+            if (changed || delivered>0) && let Some(m)=&self.control.mailbox {m.notify();}
         }
         t.native = Some(native.to_owned()); Ok(())
     }
@@ -611,6 +611,11 @@ pub(crate) fn finish(db: &Mutex<Store>, control: &Control, session_id: &str, fau
 
 #[cfg(test)]
 pub(crate) fn simulated_completion(db:&Mutex<Store>,control:&Control,intent:Intent,native:&str)->Result<String>{
+    simulated_turn(db,control,intent,native,||Ok(()))
+}
+
+#[cfg(test)]
+pub(crate) fn simulated_turn(db:&Mutex<Store>,control:&Control,intent:Intent,native:&str,bound:impl FnOnce()->Result<()>)->Result<String>{
     let Intent::Start{claim,command_id,..}=intent else{bail!("Unexpected actor operation")};
     let id=identity(&claim)?;
     let mut a=Actor{db,control,sid:text(&id,"sessionId")?,thread:"thread".into(),next:5,approvals:HashMap::new(),
@@ -618,6 +623,7 @@ pub(crate) fn simulated_completion(db:&Mutex<Store>,control:&Control,intent:Inte
         turn:Some(Turn{identity:id.clone(),command:command_id,native:None,terminal:false,acked:false,
             cancelled:false,interrupt_sent:false,native_started:false,ready_notified:false}),rows:0,deltas_dropped:false};
     a.response(RpcId::Number(5),Some(json!({"turn":{"id":native}})))?;
+    bound()?;
     let end=json!({"threadId":"thread","turn":{"id":native,"status":"completed"}});
     assert!(a.notification("turn/completed",&json!({"threadId":"wrong","turn":end["turn"]})).is_err());
     assert!(a.notification("turn/completed",&json!({"threadId":"thread","turn":{"id":"wrong","status":"completed"}})).is_err());

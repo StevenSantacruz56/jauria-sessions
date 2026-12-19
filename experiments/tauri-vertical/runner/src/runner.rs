@@ -523,7 +523,7 @@ impl Runner {
         let allowed = crate::rpc_contract::allowed_args(op).context("unknown operation")?;
         ensure!(args.keys().all(|k| allowed.contains(&k.as_str())), "unexpected argument");
         let args = &request["args"];
-        if matches!(op,"orchestration_detail"|"orchestration_cancel_pending"){return self.orchestration_ui(op,args);}
+        if matches!(op,"orchestration_detail"|"orchestration_review_result"|"orchestration_cancel_pending"){return self.orchestration_ui(op,args);}
         if op=="orchestration_tree" {return self.orchestration_tree();}
         if op=="orchestration_set" {return self.set_orchestration(args);}
         if op == "get_settings" { return Ok(self.settings.snapshot()); }

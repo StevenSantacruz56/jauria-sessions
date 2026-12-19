@@ -72,7 +72,7 @@ for (const [file, text] of sources) {
 
 test('the scan finds the client calls (sanity)', () => {
   const ops = new Set(found.map(f => f.op));
-  for (const op of ['status', 'orchestration_detail', 'orchestration_cancel_pending', 'orchestration_tree', 'orchestration_set', 'set_settings', 'mark_seen', 'terminal_live', 'sidebar_summary', 'board', 'item_create', 'codex_interrupt']) assert.ok(ops.has(op), op);
+  for (const op of ['status', 'orchestration_detail', 'orchestration_review_result', 'orchestration_cancel_pending', 'orchestration_tree', 'orchestration_set', 'set_settings', 'mark_seen', 'terminal_live', 'sidebar_summary', 'board', 'item_create', 'codex_interrupt']) assert.ok(ops.has(op), op);
   // The extractor itself, on the shapes the client uses.
   assert.deepEqual(keys("{ id, kind, title, rows: 24, cols: 80, ...(cwd ? { cwd } : {}) }"), ['id', 'kind', 'title', 'rows', 'cols', 'cwd']);
   assert.deepEqual(keys("{id:s.id,data:`x,${y}`,...p}"), ['id', 'data']);

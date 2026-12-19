@@ -27,7 +27,7 @@ export async function installOrchestration(page: Page, options: OrchestrationOpt
           ...structured.get(args.id).codex, sessionId: args.id, acceptingTurns: true, requests: [], turns: [], connectionStatus: 'running' } };
         if (!op.startsWith('orchestration_')) return;
         if (op === 'orchestration_tree') return { ok: true, result: structuredClone(tree) };
-        if (op === 'orchestration_detail' || op === 'orchestration_cancel_pending') {
+        if (op === 'orchestration_detail' || op === 'orchestration_review_result' || op === 'orchestration_cancel_pending') {
           const child = tree.children.find(c => c.id === args.id);
           if (!child || options.uiVersion !== 1 || options.version !== 1 || options.launchVersion !== 1 ||
               options.messagingVersion !== 1 || options.omitRevision) throw new Error('Unsupported UI');
@@ -41,6 +41,16 @@ export async function installOrchestration(page: Page, options: OrchestrationOpt
             const page = items.slice(args.after, args.after + args.limit);
             const nextCursor = args.after + page.length;
             return { ok: true, result: { id: child.id, generation, items: structuredClone(page), nextCursor, hasMore: nextCursor < items.length } };
+          }
+          if (op === 'orchestration_review_result') {
+            if (generation !== args.generation || !Number.isSafeInteger(args.cursor) || args.cursor < 1 ||
+                !items.some(i => i.kind === 'result' && i.resultCursor === args.cursor && i.result && i.reason !== 'withheld'))
+              return { ok: false, error: 'Invalid review' };
+            if (args.cursor > (child.reviewedResult ?? 0)) {
+              child.reviewedResult = args.cursor;
+              tree.revision++;
+            }
+            return { ok: true, result: { id: child.id, cursor: args.cursor } };
           }
           const item = items.find(i => i.kind === 'message' && i.id === args.messageId);
           if (generation !== args.generation || item?.state !== 'queued') return { ok: false, error: 'Not queued' };
@@ -140,7 +150,8 @@ export async function installOrchestration(page: Page, options: OrchestrationOpt
             const payload = JSON.stringify(args);
             if (results.has(id) && reports.get(key) !== payload) throw new Error('Conflict');
             if (!reports.has(key)) {
-              (details[id] ??= []).push({ id: 'result-' + id, kind: 'result', state: args.status, untrusted: true, result: args.result });
+              child.latestResult = (child.latestResult ?? 0) + 1;
+              (details[id] ??= []).push({ id: 'result-' + id, resultCursor: child.latestResult, kind: 'result', state: args.status, untrusted: true, result: args.result });
               tree.revision++;
             }
             reports.set(key, payload);

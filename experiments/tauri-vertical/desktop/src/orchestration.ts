@@ -3,7 +3,7 @@ type Session = { id: string; kind: string; cwd: string | null; status: string; c
 export type Tree = {
   revision: number;
   roots: { id: string; enabled: boolean; requiresConfirmation?: boolean; maxChildren: number; rootCwd: string }[];
-  children: { id: string; parentId: string; rootId: string; provider: string; canonicalCwd: string; queue?: string; pending?: number; permissionPending?: boolean; launchUnknown?: boolean; withheld?: number }[];
+  children: { id: string; parentId: string; rootId: string; provider: string; canonicalCwd: string; queue?: string; pending?: number; permissionPending?: boolean; launchUnknown?: boolean; withheld?: number; latestResult?: number; reviewedResult?: number }[];
 };
 export type Request = <T>(op: string, args: object) => Promise<T>;
 
@@ -104,16 +104,23 @@ export function childCauses(child: Child) {
   if (child.queue === 'uncertain') causes.push({ key: 'delivery', reason: 'Entrega incierta' });
   if (child.launchUnknown) causes.push({ key: 'launch', reason: 'Lanzamiento incierto' });
   if (child.withheld) causes.push({ key: 'withheld:' + child.withheld, reason: 'Resultado retenido por posible secreto' });
+  if (child.latestResult && child.latestResult > (child.reviewedResult ?? 0))
+    causes.push({ key: 'result:' + child.latestResult, reason: 'Resultado pendiente de revisión' });
   return causes;
 }
 
-export type Receipt = { id: string; kind: 'message' | 'result'; state: string; reason?: string; result?: string; untrusted?: boolean };
+export type Receipt = { id: string; kind: 'message' | 'result'; state: string; reason?: string; result?: string; resultCursor?: number; untrusted?: boolean };
 type Detail = { id: string; generation: string; items: Receipt[]; nextCursor: number; hasMore: boolean };
 export async function readDetail(request: Request, id: string, after: number) {
   const page = await request<Detail>('orchestration_detail', { id, after, limit: 16 });
   if (page.id !== id || !page.generation || !Array.isArray(page.items) ||
     (page.hasMore && (!Number.isSafeInteger(page.nextCursor) || page.nextCursor <= after))) throw new Error('Detalle inválido');
   return page;
+}
+
+export async function reviewResult(request: Request, id: string, generation: string, cursor: number) {
+  const reply = await request<{ id: string; cursor: number }>('orchestration_review_result', { id, generation, cursor });
+  if (reply.id !== id || reply.cursor !== cursor) throw new Error('Revisión sin confirmar');
 }
 
 export async function cancelPending(request: Request, id: string, generation: string, item: Receipt) {

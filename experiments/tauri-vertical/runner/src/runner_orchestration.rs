@@ -153,12 +153,34 @@ impl Runner {
             return store::messages::detail(&db.0,id,&generation,args["after"].as_i64().unwrap(),args["limit"].as_i64().unwrap())
         }
         ensure!(args["generation"]==generation,"Generación caducada");
+        if op=="orchestration_review_result" {
+            let cursor=args["cursor"].as_i64().unwrap();
+            if store::messages::review(&db.0,id,cursor)? {self.admissions.lock().unwrap().revision+=1;}
+            return Ok(json!({"id":id,"cursor":cursor}))
+        }
+        drop(db);
         let message=args["messageId"].as_str().unwrap();
-        ensure!(db.0.execute("UPDATE orchestration_messages SET body=NULL,state='suspended',reason='cancelled',updated=unixepoch()
-            WHERE child=? AND id=? AND generation=? AND state='queued' AND created>unixepoch()-86400",
-            rusqlite::params![id,message,session["codex"]["generation"].as_i64()])?==1,"El mensaje ya no está en cola");
-        self.admissions.lock().unwrap().revision+=1;
-        Ok(json!({"id":id,"messageId":message,"state":"suspended","reason":"cancelled"}))
+        let mail=self.codex_jobs.lock().unwrap().get(id).and_then(|j|j.control.mailbox.clone()).context("Canal ausente")?;
+        let live=||->Result<()>{
+            let jobs=self.codex_jobs.lock().unwrap();
+            ensure!(jobs.get(id).is_some_and(|j|j.live() && mail.live(&j.control,&session)
+                && j.control.mailbox.as_ref().is_some_and(|m|Arc::ptr_eq(m,&mail))),"Canal caducado");
+            Ok(())
+        };
+        live()?;
+        self.authorized(&mail.scope,|_,check|{
+            let db=self.db.lock().unwrap();
+            let tx=db.0.unchecked_transaction()?;
+            ensure!(tx.execute("UPDATE orchestration_messages SET body=NULL,state='suspended',reason='cancelled',updated=unixepoch()
+                WHERE child=?1 AND id=?2 AND generation=?3 AND sender=?4 AND epoch=?5 AND state='queued' AND created>unixepoch()-86400
+                AND EXISTS(SELECT 1 FROM orchestration_links WHERE child_id=?1 AND parent_id=?4 AND provider='codex')",
+                rusqlite::params![id,message,session["codex"]["generation"].as_i64(),mail.scope.parent,i64::try_from(mail.scope.epoch)?])?==1,"El mensaje ya no está en cola");
+            live()?;
+            check()?;
+            tx.commit()?;
+            mail.notify();
+            Ok(json!({"id":id,"messageId":message,"state":"suspended","reason":"cancelled"}))
+        })
     }
 
     pub(super) fn set_orchestration(&self,args:&Value)->Result<Value>{
@@ -750,6 +772,100 @@ mod tests {
             mail.dispatch(c,&tid,|_,_|Ok(()),|_|Ok(()))?;
             assert!(cancel(id,&first,g).is_err());
             assert_eq!(detail(0)?["items"][0]["state"],"uncertain");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ui_cancel_loses_authority_after_detail()->Result<()>{
+        with_busy_child(|r,scope,id,_,_,_|{
+            let msg=r.restricted(scope,"orchestration_send",&json!({"sessionId":id,"text":"queued","idempotencyKey":"one"}))?;
+            let page=rpc(r,"orchestration_detail",json!({"id":id,"after":0,"limit":16}))?;
+            r.expire_orchestration("parent");
+            assert!(rpc(r,"orchestration_cancel_pending",json!({"id":id,"messageId":msg["messageId"],"generation":page["generation"]})).is_err());
+            assert!(r.db.lock().unwrap().0.query_row("SELECT state='queued' AND body IS NOT NULL FROM orchestration_messages WHERE child=?",[id],|row|row.get::<_,bool>(0))?);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ui_cancel_rolls_back_when_authority_expires_during_write()->Result<()>{
+        static BUSY:AtomicBool=AtomicBool::new(false);
+        with_busy_child(|r,scope,id,_,_,_|{
+            let msg=r.restricted(scope,"orchestration_send",&json!({"sessionId":id,"text":"queued","idempotencyKey":"one"}))?;
+            let page=rpc(r,"orchestration_detail",json!({"id":id,"after":0,"limit":16}))?;
+            let args=json!({"id":id,"messageId":msg["messageId"],"generation":page["generation"]});
+            let external=rusqlite::Connection::open(r.data_dir.join("runner.sqlite"))?;
+            external.execute_batch("BEGIN IMMEDIATE")?;
+            r.db.lock().unwrap().0.busy_handler(Some(|count|{
+                BUSY.store(true,Ordering::Release);
+                thread::sleep(Duration::from_millis(5));
+                count<600
+            }))?;
+            let owner=r.clone();
+            let writer=thread::spawn(move||rpc(&owner,"orchestration_cancel_pending",args));
+            let deadline=Instant::now()+Duration::from_secs(2);
+            while !BUSY.load(Ordering::Acquire) && Instant::now()<deadline {thread::yield_now();}
+            assert!(BUSY.load(Ordering::Acquire));
+            assert!(r.codex_jobs.try_lock().is_ok() && r.authority.try_lock().is_ok());
+            r.expire_orchestration("parent");
+            external.execute_batch("ROLLBACK")?;
+            assert!(writer.join().unwrap().is_err());
+            assert!(external.query_row("SELECT state='queued' AND body IS NOT NULL FROM orchestration_messages WHERE child=?",[id],|row|row.get::<_,bool>(0))?);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ui_initial_bind_changes_revision_before_completion()->Result<()>{
+        with_busy_child(|r,_,_,c,_,initial|{
+            let tree=r.orchestration_tree()?;
+            assert_eq!(tree["children"][0]["launchUnknown"],true);
+            crate::codex_runtime::simulated_turn(&r.db,c,initial,"native",||{
+                assert!(r.orchestration_revision()>tree["revision"].as_u64().unwrap());
+                assert!(r.orchestration_tree()?["children"][0]["launchUnknown"].is_null());
+                Ok(())
+            })?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ui_corrected_result_follows_later_turn()->Result<()>{
+        use crate::codex_runtime::simulated_completion;
+        with_busy_child(|r,scope,id,c,mail,initial|{
+            r.restricted(scope,"orchestration_send",&json!({"sessionId":id,"text":"second","idempotencyKey":"two"}))?;
+            let first=simulated_completion(&r.db,c,initial,"first")?;
+            let report=|turn:&str,body:&str|r.messaging(scope,"orchestration_report",
+                &json!({"turnId":turn,"status":"partial","result":body,"idempotencyKey":turn}),Some(mail));
+            assert!(report(&first,"--password synthetic").is_err());
+            let mut next=None;
+            mail.dispatch(c,&first,|_,_|Ok(()),|intent|{next=Some(intent);Ok(())})?;
+            let second=simulated_completion(&r.db,c,next.unwrap(),"second")?;
+            report(&second,"B")?;
+            let read=|after:i64|r.restricted(scope,"orchestration_results",&json!({"sessionId":id,"after":after,"maxBytes":8192}));
+            let page=read(0)?;
+            assert_eq!(page["items"][0]["turnId"],second);
+            let cursor=page["nextCursor"].as_i64().unwrap();
+            let detail=rpc(r,"orchestration_detail",json!({"id":id,"after":0,"limit":16}))?;
+            assert_eq!(detail["items"].as_array().unwrap().last().unwrap()["resultCursor"],cursor);
+            let child=||r.orchestration_tree().map(|tree|tree["children"][0].clone());
+            assert_eq!(child()?["latestResult"],cursor);
+            assert!(child()?["reviewedResult"].is_null());
+            let review=|n|rpc(r,"orchestration_review_result",json!({"id":id,"generation":detail["generation"],"cursor":n}));
+            assert!(review(cursor-1).is_err());
+            report(&first,"A")?;
+            review(cursor)?;
+            assert_eq!(child()?["reviewedResult"],cursor);
+            let corrected=read(cursor)?;
+            assert_eq!(corrected["items"][0]["turnId"],first);
+            let latest=corrected["nextCursor"].as_i64().unwrap();
+            assert!(latest>cursor);
+            assert_eq!(child()?["latestResult"],latest);
+            review(latest)?;
+            review(cursor)?;
+            *r.db.lock().unwrap()=Store::open(&r.data_dir.join("runner.sqlite"))?;
+            assert_eq!(child()?["reviewedResult"],latest);
             Ok(())
         })
     }

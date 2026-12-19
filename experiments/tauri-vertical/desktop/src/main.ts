@@ -178,7 +178,7 @@ const programSeen = new Map<string, string>();
 const orchestration = new Orchestration();
 let attentionTree: Orchestration['tree'] = null;
 const renderFamilies = orchestrationPanel($('#orchestration-tree'), {
-  request, session: id => views.get(id)?.session, open: id => selectSession(id),
+  request, session: id => views.get(id)?.session, open: id => selectSession(id, false),
   revoke(id) {
     const s = views.get(id)?.session;
     const change = s && orchestration.change(runner, s, 0);

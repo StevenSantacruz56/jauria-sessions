@@ -1054,7 +1054,7 @@ mod tests {
         drop(a);
         assert_eq!(others(&path), before, "no other schema object is created or changed");
         let db = Connection::open(&path).unwrap();
-        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 8);
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 9);
         assert_eq!(db.query_row("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name IN ('sessions','events')", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
         assert_eq!(db.query_row("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='agent_attention'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         assert_eq!(db.query_row("SELECT count(*) FROM sqlite_master WHERE name LIKE 'storage_%'", [], |r| r.get::<_, i64>(0)).unwrap(), 6);

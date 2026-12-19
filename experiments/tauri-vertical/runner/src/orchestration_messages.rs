@@ -141,7 +141,7 @@ pub fn report(db:&Connection,child:&str,generation:i64,args:&Value)->Result<Valu
     let id=crate::native_sessions::new_uuid()?;
     // A corrected report may replace a content-free rejection for this turn.
     let changed=db.execute("INSERT INTO orchestration_results(id,child,turn,status,body,key_hash,digest) VALUES(?,?,?,?,?,?,?)
-        ON CONFLICT(turn) DO UPDATE SET id=excluded.id,status=excluded.status,body=excluded.body,
+        ON CONFLICT(turn) DO UPDATE SET cursor=excluded.cursor,id=excluded.id,status=excluded.status,body=excluded.body,
         key_hash=excluded.key_hash,digest=excluded.digest,created=unixepoch()
         WHERE orchestration_results.digest='withheld' AND orchestration_results.child=excluded.child",
         params![id,child,turn,args["status"].as_str(),body,key,digest])?;
@@ -179,6 +179,19 @@ pub fn results(db:&Connection,child:&str,mut after:i64,mut bytes:usize)->Result<
     Ok(json!({"items":items,"nextCursor":after,"truncated":truncated}))
 }
 
+pub const REVIEWS:&str="CREATE TABLE orchestration_reviews(
+ child TEXT PRIMARY KEY NOT NULL REFERENCES orchestration_links(child_id),
+ cursor INTEGER NOT NULL CHECK(cursor>0))";
+
+pub fn review(db:&Connection,id:&str,cursor:i64)->Result<bool>{
+    let body:String=db.query_row("SELECT body FROM orchestration_results WHERE child=? AND cursor=?
+        AND digest!='withheld' AND body IS NOT NULL AND created>unixepoch()-86400",params![id,cursor],|r|r.get(0))?;
+    ensure!(!sensitive(&body),"Resultado retenido");
+    Ok(db.execute("INSERT INTO orchestration_reviews(child,cursor) VALUES(?,?)
+        ON CONFLICT(child) DO UPDATE SET cursor=excluded.cursor WHERE excluded.cursor>orchestration_reviews.cursor",
+        params![id,cursor])?>0)
+}
+
 pub fn annotate(db:&Connection,row:&mut Value)->Result<()> {
     let id=row["id"].as_str().unwrap();
     let (unknown,held,pending)=db.query_row("SELECT
@@ -186,7 +199,13 @@ pub fn annotate(db:&Connection,row:&mut Value)->Result<()> {
         (SELECT max(cursor) FROM orchestration_results WHERE child=?1 AND digest='withheld'),
         (SELECT count(*) FROM orchestration_messages WHERE child=?1 AND state='queued' AND created>unixepoch()-86400)",
         [&id],|r|Ok((r.get::<_,bool>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,i64>(2)?)))?;
+    let (latest,reviewed)=db.query_row("SELECT
+        (SELECT max(cursor) FROM orchestration_results WHERE child=?1 AND body IS NOT NULL AND digest!='withheld' AND created>unixepoch()-86400),
+        (SELECT cursor FROM orchestration_reviews WHERE child=?1)",[id],
+        |r|Ok((r.get::<_,Option<i64>>(0)?,r.get::<_,Option<i64>>(1)?)))?;
     if permission(db,id)? {row["permissionPending"]=json!(true);}
+    if let Some(cursor)=latest {row["latestResult"]=json!(cursor);}
+    if let Some(cursor)=reviewed {row["reviewedResult"]=json!(cursor);}
     if unknown {row["launchUnknown"]=json!(true);}
     if let Some(cursor)=held {row["withheld"]=json!(cursor);}
     if pending>0 {row["pending"]=json!(pending);}
@@ -214,7 +233,7 @@ pub fn detail(db:&Connection,id:&str,generation:&str,after:i64,limit:i64)->Resul
             item["untrusted"]=json!(true);
             if let Some(body)=row.get::<_,Option<String>>(5)? {
                 if sensitive(&body){item["reason"]=json!("withheld");}
-                else if item["reason"].is_null(){item["result"]=json!(body);}
+                else if item["reason"].is_null(){item["result"]=json!(body);item["resultCursor"]=json!(cursor/2);}
             }
         }
         items.push(item);

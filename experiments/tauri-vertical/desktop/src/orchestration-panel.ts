@@ -1,4 +1,4 @@
-import { cancelPending, childCauses, readDetail, type Request, type Tree } from './orchestration';
+import { cancelPending, childCauses, readDetail, reviewResult, type Request, type Tree } from './orchestration';
 import { providerLabel, statusLabel } from './workspace';
 import { queueLabel } from './sidebar-projects';
 import { isClosed } from './session-lifecycle';
@@ -43,6 +43,7 @@ function review(id: string, title: string, request: Request) {
     try {
       const page = await readDetail(request, id, cursor);
       if (!dialog.open) return;
+      let shown = 0;
       for (const item of page.items) {
         const row = document.createElement('li');
         const result = item.kind === 'result';
@@ -52,6 +53,7 @@ function review(id: string, title: string, request: Request) {
           const body = document.createElement('pre');
           body.textContent = item.result ?? 'Contenido no disponible';
           row.append(body);
+          if (typeof item.result === 'string' && item.resultCursor) shown = Math.max(shown, item.resultCursor);
         }
         if (!result && item.state === 'queued') {
           const cancel = button('Cancelar mensaje', async () => {
@@ -74,6 +76,10 @@ function review(id: string, title: string, request: Request) {
       if (!page.hasMore && document.activeElement === more) close.focus({ preventScroll: true });
       more.hidden = !page.hasMore;
       status.textContent = list.childElementCount ? '' : 'Sin entregas ni resultados.';
+      // Only acknowledge results rendered by this trusted open or pagination action.
+      if (shown) await reviewResult(request, id, page.generation, shown).catch(() => {
+        status.textContent = 'No se pudo registrar la revisión.';
+      });
     } catch { status.textContent = 'No se pudo consultar el detalle.'; more.textContent = 'Reintentar'; }
     finally { more.removeAttribute('aria-disabled'); }
   }

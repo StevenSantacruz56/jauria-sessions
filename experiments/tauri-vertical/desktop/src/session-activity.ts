@@ -42,6 +42,7 @@ export function activityFacts(session: WorkspaceSession & { transport?: string }
   if (permission) facts.push({ kind: 'needs', label: 'Necesita tu decisión', reason: alert?.allRequestsSeen ? seenPending : 'Permiso pendiente', origin: structured ? 'solicitud estructurada de Codex' : 'origen sin confirmar' });
   for (const cause of keys.filter(k => k.includes(':orchestration:'))) {
     const reason = cause.endsWith(':permission') ? 'Permiso pendiente' : cause.includes(':withheld:') ? 'Resultado retenido por posible secreto'
+      : cause.includes(':orchestration:result:') ? 'Resultado pendiente de revisión'
       : cause.endsWith(':launch') ? 'Lanzamiento incierto' : 'Entrega incierta';
     facts.push({ cause, kind: 'needs', label: 'Revisar hija', reason, origin: 'orquestación de sesiones' });
   }

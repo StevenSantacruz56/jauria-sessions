@@ -97,6 +97,7 @@ fn bridge_fields(op: &str) -> Option<&'static [&'static str]> {
     Some(match op {
         "orchestration_tree" => &[],
         "orchestration_detail" => &["id","after","limit"],
+        "orchestration_review_result" => &["id","generation","cursor"],
         "orchestration_cancel_pending" => &["id","messageId","generation"],
         "orchestration_set" => &["id","generation","enabled","maxChildren"],
         "status" | "telemetry" | "refresh_quotas" | "get_settings" => &[],
@@ -136,7 +137,7 @@ fn validate(op: &str, args: &Value) -> Result<()> {
         let id = args["id"].as_str().ok_or("Falta id")?;
         if id.is_empty() || id.len() > 80 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { return Err("ID inválido".into()); }
     }
-    if matches!(op,"orchestration_detail"|"orchestration_cancel_pending") { rpc_contract::ui_args(op,args)?; }
+    if matches!(op,"orchestration_detail"|"orchestration_review_result"|"orchestration_cancel_pending") { rpc_contract::ui_args(op,args)?; }
     if op=="orchestration_set" { rpc_contract::orchestration_args(args)?; }
     if op == "set_settings" && args["maxConcurrentSessions"].as_u64().is_none_or(|n| !(1..=8).contains(&n)) {
         return Err("El límite de sesiones debe ser un entero entre 1 y 8".into());
@@ -903,7 +904,7 @@ mod rpc_contract_tests {
     }
     #[test]
     fn bridge_never_accepts_a_key_the_runner_rejects() {
-        let ops = ["orchestration_detail","orchestration_cancel_pending","orchestration_set","orchestration_tree","status","telemetry","refresh_quotas","get_settings","set_settings","rename_session","native_binding","resume_native","purge_history","compact_history",
+        let ops = ["orchestration_detail","orchestration_review_result","orchestration_cancel_pending","orchestration_set","orchestration_tree","status","telemetry","refresh_quotas","get_settings","set_settings","rename_session","native_binding","resume_native","purge_history","compact_history",
             "start_codex","codex_state","codex_request","codex_resume","codex_turn","codex_command","codex_interrupt","codex_permission","start","input","resize","stop","interrupt","events","session_events","history_usage","terminal_live","mark_seen"];
         for op in ops {
             let runner = rpc_contract::allowed_args(op).unwrap_or_else(|| panic!("runner does not know {op}"));
