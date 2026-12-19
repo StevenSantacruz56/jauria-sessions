@@ -203,6 +203,30 @@ try {
         assert.ok(await resume.isEnabled());
       });
 
+      await t.test('Codex resumes while the interrupted generation still has a pending history read', async () => {
+        const page = await open({ open: 1, closed: 0, nativeTurns: ['pending'], archive: 'pages', holdFirstHistory: 'pending',
+          sessions: [{ id: 'pending', title: 'Pendiente', cwd: '/synthetic/app', kind: 'codex', transport: 'app-server',
+            status: 'interrupted', codex: { generation: 4, nativeThreadId: 'thread', status: 'interrupted' } }],
+          history: [{ sessionId: 'pending', kind: 'provider', data: JSON.stringify({ method: 'notice', params: { text: 'historial recuperado' } }) }] });
+        await page.locator('#session-list .session-item[data-session-id="pending"]').click();
+        const card = page.locator('.pane-recovery:visible');
+        await card.getByRole('button', { name: 'Continuar conversación' }).click();
+        await card.waitFor({ state: 'hidden' });
+        await page.evaluate(() => {
+          const w = (window as any).workbench;
+          if (w.sessions.find((s: any) => s.id === 'pending').codex.generation !== 5 ||
+              w.calls.lastIndexOf('status') < w.calls.indexOf('codex_resume')) throw Error('Resume still pending');
+          w.releaseHistory();
+        });
+        await page.locator('.codex-conversation:visible .codex-conversation-entry pre').filter({ hasText: 'historial recuperado' }).waitFor();
+        await page.locator('.codex-conversation:visible textarea:enabled').waitFor();
+        assert.deepEqual(await page.evaluate(() => {
+          const w = (window as any).workbench;
+          return [w.reads.filter(([, id]: string[]) => id === 'pending').length,
+            w.calls.filter((op: string) => ['codex_resume', 'codex_turn', 'codex_permission', 'input', 'mark_seen'].includes(op)), w.unexpected];
+        }), [2, ['codex_resume'], []]);
+      });
+
       for (const mode of ['manual', 'automatic']) await t.test(`Codex blocks input and restores missed output once on ${mode} retry`, async () => {
         const page = await open({ open: 1, closed: 0, nativeTurns: ['retry'], archive: 'pages', failHistory: 'retry', persistentAttention: 'retry', sessions: [{
           id: 'retry', title: 'Reintento', cwd: '/synthetic/app', kind: 'codex', transport: 'app-server', status: 'interrupted',

@@ -1662,7 +1662,7 @@ async function loadFullHistory(id: string) {
  */
 function loadSessionHistory(id: string, origin: HistoryOrigin): Promise<void> {
   const archive = archives.get(id);
-  if (!lazyHistory || !archive || archive.state === 'done') return Promise.resolve();
+  if (!connected || !lazyHistory || !archive || archive.state === 'done') return Promise.resolve();
   if (archive.promise) return archive.promise;
   const version = loopVersion;
   const title = views.get(id)?.session.title ?? id;
@@ -1670,15 +1670,16 @@ function loadSessionHistory(id: string, origin: HistoryOrigin): Promise<void> {
   let shown = false;
   archive.state = 'loading';
   const failure = `No se pudo recuperar el historial de «${title}»: `;
-  const stale = () => version !== loopVersion || disposed || !view || views.get(id) !== view;
+  const stale = () => !connected || version !== loopVersion || disposed || !view || views.get(id) !== view;
   // A closed session (Historial, Interrumpidas) opens on its last screen: covered while it is replayed.
   const view = views.get(id);
   const closedPty = () => !!view && !isLive(view.session) && view.session.transport !== 'app-server';
   let closed = closedPty();
   if (closed) coverView(view!, 'Cargando historial…');
+  const selected = () => stageView === 'history' ? historyId === id : stageView === 'terminal' && activeView() === view;
   const readPage = () => readHistoryPage(
     () => request<unknown>('session_events', { id, after: archive.seq, limit: historyPageLimit }),
-    () => ({ selected: stageView === 'history' ? historyId === id : stageView === 'terminal' && activeView() === view,
+    () => ({ selected: selected(),
       closed: !!view && isClosed(view.session.status), generation: view?.session.codex?.generation }),
     () => stale() || !!(view?.chat && archive.failed), pendingHistoryRetries, origin);
   let finished = false;
@@ -1699,17 +1700,37 @@ function loadSessionHistory(id: string, origin: HistoryOrigin): Promise<void> {
         }
       }
       const startSeq = archive.seq;
+      let restarted = false;
       for (;;) {
+        if (stale()) return;
         archive.missed = false;
+        const generation = view?.session.codex?.generation;
+        const live = view && isLive(view.session);
         const page = await readPage();
         if (stale()) return;
-        if (page === cancelledHistoryRead) { archive.state = 'idle'; return; }
+        if (page === cancelledHistoryRead) {
+          // Resume may have presented this view while still sharing the old generation's promise.
+          // Keep ownership of the cursor and restart once, without reviving a deselected read.
+          if (view && historyPending(view.session)) {
+            if (view.chat) navigationVisits.add(id);
+            const resumed = !live || generation !== view.session.codex?.generation;
+            if (resumed && !restarted && (origin === 'background' || selected())) {
+              restarted = true;
+              continue;
+            }
+            // A split pane can remain visible after focus moved elsewhere.
+            if (view.chat) archive.failed = true;
+          }
+          archive.state = 'idle';
+          if (archive.failed) refresh();
+          return;
+        }
         if (!validArchivePage(page)) throw new Error('Respuesta de historial inválida.');
         const events = page.events as Event[];
         // Serialized with terminal_live for the same view: one response at a time enters its parser.
         const previous = nativeApplying.get(id);
         if (previous) await previous.catch(() => undefined);
-        if (version !== loopVersion) return;
+        if (stale()) return;
         // A PTY can exit while a gap page is in flight. Cover only on transition so «Mostrar ahora» sticks.
         const wasClosed = closed;
         closed = closedPty();
@@ -1731,7 +1752,7 @@ function loadSessionHistory(id: string, origin: HistoryOrigin): Promise<void> {
         })();
         nativeApplying.set(id, applying);
         try { await applying; } finally { if (nativeApplying.get(id) === applying) nativeApplying.delete(id); }
-        if (version !== loopVersion) return;
+        if (stale()) return;
         for (const event of events) if (event.kind === 'output' || event.kind === 'provider') readBytes += event.data.length;
         if (closed && view) coverProgress(view, `Cargando historial… ${readTotal > 0 ? historyProgress(0, readBytes, readTotal) : historyProgress(startSeq, archive.seq, Math.max(renderedSeq, runner?.lastSeq ?? 0))} %`);
         if (!page.hasMore && !archive.missed) {
@@ -1744,7 +1765,7 @@ function loadSessionHistory(id: string, origin: HistoryOrigin): Promise<void> {
       if ($('#notice-text').textContent?.startsWith(failure)) { archiveUnavailable = false; dismissNotice(); }
       refresh();
     } catch (e) {
-      if (version !== loopVersion) return;
+      if (stale()) return;
       archive.state = 'idle';
       // Keep repeated failures local to the conversation after the first notice.
       if (!archive.failed || !view?.chat) notice(`${failure}${message(e)}`, true);

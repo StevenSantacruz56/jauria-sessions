@@ -20,6 +20,7 @@ export type WorkbenchOptions = {
   bindings?: string[];
   failFirstBinding?: string;
   failHistory?: string;
+  holdFirstHistory?: string;
   /** A structured turn finishes during the failed read, after the initial selection. */
   persistentAttention?: string;
   archive?: 'pages' | 'tail';
@@ -154,6 +155,11 @@ export async function installWorkbench(page: Page, options: WorkbenchOptions = {
         calls.push(a.op);
         if (options.archive && (a.op === 'session_events' || (a.op === 'session_tail_start' && options.archive === 'tail'))) {
           w.workbench.reads.push([a.op, a.args.id]);
+          if (a.op === 'session_events' && options.holdFirstHistory === a.args.id) {
+            options.holdFirstHistory = undefined;
+            await new Promise<void>(resolve => { w.workbench.releaseHistory = resolve; });
+            return { ok: false, error: 'Runner no disponible' };
+          }
           if (a.op === 'session_events' && options.failHistory === a.args.id) {
             if (agent?.alertSeq === 0) finishTurn();
             return { ok: false, error: 'Lectura rechazada' };
